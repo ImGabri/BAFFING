@@ -7,8 +7,7 @@ use azalea_inventory::operations::ClickType;
 use azalea_protocol::packets::game::{
     c_set_display_objective::DisplaySlot, c_set_player_team::Method as TeamMethod,
     s_chat_command::ServerboundChatCommand, s_container_close::ServerboundContainerClose,
-    s_interact::InteractionHand, s_set_carried_item::ServerboundSetCarriedItem,
-    s_sign_update::ServerboundSignUpdate, s_use_item::ServerboundUseItem, ClientboundGamePacket,
+    s_sign_update::ServerboundSignUpdate, ClientboundGamePacket,
 };
 use azalea_protocol::packets::ConnectionProtocol;
 use bevy_app::AppExit;
@@ -157,6 +156,84 @@ const AUCTION_RETRY_AFTER_STUCK_ITEM_MS: u64 = 2000;
 /// slot!" keeps recurring.  After this many retries the bot gives up and goes Idle
 /// instead of looping indefinitely and risking a "Sending packets too fast!" kick.
 const MAX_AUCTION_STUCK_ITEM_RETRIES: u8 = 3;
+/// How long to wait for the bazaar item page after clicking a search result
+/// before clicking it once more (Hypixel sometimes ignores the first click).
+const BAZAAR_ITEM_RECLICK_MS: u64 = 1000;
+
+/// Item UUIDs Hypixel refused with "You cannot auction this item!" (soulbound,
+/// untradeable, ...). COFL keeps re-sending createAuction for them every ~20 s,
+/// and each attempt blocks the command queue for ~9 s, so they are skipped for
+/// the rest of this process. In memory only: a restart retries them once.
+static UNAUCTIONABLE_ITEM_IDS: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+/// Remember that Hypixel refused to auction this item UUID.
+pub fn mark_unauctionable(item_id: &str) -> bool {
+    UNAUCTIONABLE_ITEM_IDS.lock().insert(item_id.to_string())
+}
+
+/// True when Hypixel already refused to auction this item UUID.
+pub fn is_unauctionable(item_id: &str) -> bool {
+    UNAUCTIONABLE_ITEM_IDS.lock().contains(item_id)
+}
+
+/// How long after a sell offer is set up an identical sell request is treated as
+/// a duplicate. COFL decides what to sell from the inventory snapshot, which is
+/// uploaded about once a minute, so for up to ~80 s after the items went into
+/// escrow it keeps recommending the same sell. Each such attempt opened the
+/// bazaar, clicked "Create Sell Offer" with nothing to sell and blocked the queue
+/// for the 5 s GUI watchdog.
+const DUPLICATE_SELL_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// (amount, set up at) of sell offers placed recently, keyed by `sell_offer_key`.
+static RECENT_SELL_OFFERS: once_cell::sync::Lazy<
+    parking_lot::Mutex<HashMap<String, (u64, std::time::Instant)>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+/// Comparable item name: colour codes and the private-use icon glyph COFL
+/// prefixes to some names (e.g. "\u{e003} Fine Sapphire Gemstone") removed.
+fn sell_offer_key(item_name: &str) -> String {
+    remove_mc_colors(item_name)
+        .chars()
+        .filter(|c| !('\u{e000}'..='\u{f8ff}').contains(c))
+        .collect::<String>()
+        .trim()
+        .to_lowercase()
+}
+
+/// Record a sell offer that Hypixel accepted.
+fn note_sell_offer_placed(item_name: &str, amount: u64) {
+    RECENT_SELL_OFFERS.lock().insert(
+        sell_offer_key(item_name),
+        (amount, std::time::Instant::now()),
+    );
+}
+
+/// True when the same item and amount were put up for sale moments ago, so the
+/// items are in escrow and this request can only fail.
+fn is_duplicate_sell(item_name: &str, amount: u64) -> bool {
+    let mut recent = RECENT_SELL_OFFERS.lock();
+    recent.retain(|_, (_, at)| at.elapsed() < DUPLICATE_SELL_WINDOW);
+    recent
+        .get(&sell_offer_key(item_name))
+        .is_some_and(|(placed_amount, _)| *placed_amount == amount)
+}
+
+/// Items of that kind are back in the inventory, so selling them is valid again:
+/// a cancelled sell offer ("Cancelled! Refunded 28x Fine Sapphire Gemstone from
+/// cancelling Sell Offer!") or a claimed buy order ("[Bazaar] Claimed 4x ...").
+fn forget_refunded_sell_offers(clean_message: &str) {
+    let refunded = clean_message.contains("Refunded") && clean_message.contains("Sell Offer");
+    let claimed = clean_message.contains("[Bazaar] Claimed");
+    if !refunded && !claimed {
+        return;
+    }
+    let message = sell_offer_key(clean_message);
+    RECENT_SELL_OFFERS
+        .lock()
+        .retain(|key, _| !message.contains(key.as_str()));
+}
 /// When `auction_slot_blocked` is set after exhausting stuck-item retries,
 /// this flag prevents further SellToAuction attempts until it is cleared
 /// (e.g. by a successful ClaimSold cycle that frees the slot).
@@ -834,8 +911,23 @@ impl BotClient {
             let rt = tokio::runtime::Runtime::new()
                 .expect("Failed to create tokio runtime for bot - this should never happen unless system resources are exhausted");
             rt.block_on(async move {
-                const RECONNECT_DELAY_SECS: u64 = 5;
                 loop {
+                    // Space logins like a player would, across restarts too
+                    // (see login_pacing): the first one after a long pause
+                    // goes at once, a crash loop backs off.
+                    let wait = crate::login_pacing::wait_before_login();
+                    if !wait.is_zero() {
+                        info!(
+                            "[Reconnect] Waiting {}s before logging in (login pacing)",
+                            wait.as_secs()
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                    crate::login_pacing::record_attempt();
+                    let stable_timer = tokio::spawn(async {
+                        tokio::time::sleep(crate::login_pacing::STABLE_AFTER).await;
+                        crate::login_pacing::mark_stable();
+                    });
                     // Rebuild the accelerator plugin each attempt — it only wraps
                     // the shared Notify/info Arcs held by BotClientState.
                     let plugin = PacketAcceleratorPlugin::new(
@@ -877,6 +969,7 @@ impl BotClient {
                             .await
                     };
 
+                    stable_timer.abort();
                     match exit_result {
                         AppExit::Success => info!("Bot client exited (disconnected)"),
                         AppExit::Error(code) => {
@@ -894,13 +987,9 @@ impl BotClient {
                         break;
                     }
 
-                    // Bad disconnect (timeout/kick/network): reconnect after a delay.
-                    warn!(
-                        "[Reconnect] Bot disconnected unexpectedly — reconnecting in {}s",
-                        RECONNECT_DELAY_SECS
-                    );
-                    tokio::time::sleep(tokio::time::Duration::from_secs(RECONNECT_DELAY_SECS))
-                        .await;
+                    // Bad disconnect (timeout/kick/network): reconnect, paced at
+                    // the top of the loop.
+                    warn!("[Reconnect] Bot disconnected unexpectedly — reconnecting");
                 }
             });
         });
@@ -2026,6 +2115,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             let clean_message =
                 crate::bot::handlers::BotEventHandlers::remove_color_codes(&message);
 
+            forget_refunded_sell_offers(&clean_message);
+
             if clean_message.contains("You purchased") && clean_message.contains("coins!") {
                 // "You purchased <item> for <price> coins!"
                 if let Some((item_name, price)) = parse_purchased_message(&clean_message) {
@@ -2247,6 +2338,32 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         });
                     }
                 }
+            } else if clean_message.starts_with("You cannot auction this item")
+                && *state.bot_state.read() == BotState::Selling
+            {
+                // Hypixel refuses this item outright (soulbound/untradeable). Continuing
+                // the flow only clicks through price/duration/confirm into a 5 s watchdog
+                // timeout, and COFL re-requests it forever. Abort now and remember it.
+                state.auction_sell_aborted.store(true, Ordering::Relaxed);
+                let item = state.auction_item_name.read().clone();
+                match state.auction_item_id.read().as_deref() {
+                    Some(id) => {
+                        mark_unauctionable(id);
+                        warn!(
+                            "[Auction] ABORTING: Hypixel won't auction \"{}\" ({}) — skipping it until restart",
+                            item, id
+                        );
+                    }
+                    None => warn!(
+                        "[Auction] ABORTING: Hypixel won't auction \"{}\" (no item id to remember)",
+                        item
+                    ),
+                }
+                let window_id = *state.last_window_id.read();
+                if window_id > 0 {
+                    send_raw_close(&bot, window_id, &state.handlers);
+                }
+                *state.bot_state.write() = BotState::Idle;
             } else if clean_message.contains("You already have an item in the auction slot") {
                 // Hypixel rejected our item placement — there was already an item in the slot.
                 // Close the window (returning the stuck item to inventory) and retry the flow,
@@ -3312,6 +3429,18 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
 
             send_raw_chat_command(bot, &chat_command);
 
+            // The bot's own reaction time: flip arrived → /viewauction sent.
+            // Everything after this is network + Hypixel, already covered by
+            // the "/viewauction → …" timing lines.
+            if let Some(received_at) = flip.received_at {
+                let reaction = received_at.elapsed();
+                crate::state::reaction_timing::record(reaction);
+                info!(
+                    "[Timing] flip received → /viewauction sent: {:.2}ms",
+                    reaction.as_secs_f64() * 1000.0
+                );
+            }
+
             // Store raw COFL purchaseAt timestamp.  It is only converted to a
             // local Instant later — and only when the auction turns out to be a
             // bed (grace-period) and bedtiming mode is enabled.
@@ -3518,6 +3647,17 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // The server may reject the order, but it's better to try
             // (the limit flag may be stale) than to silently drop a sell
             // recommendation that would have freed inventory space.
+            if is_duplicate_sell(item_name, *amount) {
+                // Never goes busy, so the queue completes it after its 250 ms
+                // idle check instead of the old ~5.5 s watchdog round trip.
+                info!(
+                    "[Bazaar] Skipping duplicate SELL {}x \"{}\" — the same offer was set up <{}s ago (items are in escrow)",
+                    amount,
+                    item_name,
+                    DUPLICATE_SELL_WINDOW.as_secs()
+                );
+                return;
+            }
             if state.bazaar_at_limit.load(Ordering::Relaxed) {
                 info!("[Bazaar] Attempting SELL order for \"{}\" despite at_limit flag (sell orders are critical)", item_name);
             }
@@ -4435,6 +4575,30 @@ async fn handle_window_interaction(
                         info!("[Bazaar] Found item at slot {}", i);
                         // Click the instant the item is detected — no fixed delay.
                         click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
+
+                        // Hypixel ignores ~9% of these clicks (29 of 322 in live logs,
+                        // timing identical to the ones that work) and the item page never
+                        // opens, which used to cost the full 5 s GUI watchdog. Re-click
+                        // once after 1 s, like a player would, if nothing has happened.
+                        let retry_at = tokio::time::Instant::now()
+                            + tokio::time::Duration::from_millis(BAZAAR_ITEM_RECLICK_MS);
+                        while tokio::time::Instant::now() < retry_at {
+                            if *state.last_window_id.read() != window_id {
+                                return; // item page (or something else) opened
+                            }
+                            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+                        }
+                        if *state.last_window_id.read() == window_id
+                            && *state.bazaar_step.read() == BazaarStep::SearchResults
+                            && *state.bot_state.read() == BotState::Bazaar
+                        {
+                            warn!(
+                                "[Bazaar] Item page did not open {}ms after clicking slot {} — clicking once more",
+                                BAZAAR_ITEM_RECLICK_MS, i
+                            );
+                            click_window_slot(bot, &state.last_window_id, window_id, i as i16)
+                                .await;
+                        }
                     }
                     None => {
                         warn!(
@@ -4513,6 +4677,9 @@ async fn handle_window_interaction(
                     let price_per_unit = *state.bazaar_price_per_unit.read();
                     let total_value = amount as f64 * price_per_unit;
                     log_bazaar_order_placed(is_buy_order, &item, total_value);
+                    if !is_buy_order {
+                        note_sell_offer_placed(&item, amount);
+                    }
                     let _ = state.event_tx.send(BotEvent::BazaarOrderPlaced {
                         item_name: item,
                         amount,
@@ -4737,11 +4904,40 @@ async fn handle_window_interaction(
         }
         BotState::ClaimingPurchased => {
             if window_title.contains("Auction House") {
-                // Hardcoded slot 13 for "Your Bids" navigation — matches TypeScript clickWindow(bot, 13)
+                // Wait for ContainerSetContent to arrive and populate slots
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                info!("[ClaimPurchased] Auction House opened - clicking slot 13 (Your Bids)");
-                click_window_slot(bot, &state.last_window_id, window_id, 13).await;
-            } else if window_title.contains("Your Bids") {
+                let menu = bot.menu().expect("client inventory unavailable");
+                let slots = menu.slots();
+                // Find the bids button by name like ClaimSold does for Manage
+                // Auctions. The hardcoded slot 13 (from the TypeScript layout)
+                // timed out on every claim in a "Co-op Auction House" (9 of 9 on
+                // 2026-11-26): that layout does not put the button there.
+                if let Some(i) = find_slot_by_name(&slots, "View Bids")
+                    .or_else(|| find_slot_by_name(&slots, "Your Bids"))
+                    .or_else(|| find_slot_by_name(&slots, "Bids"))
+                {
+                    info!("[ClaimPurchased] Clicking bids button at slot {}", i);
+                    click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
+                } else {
+                    // Log what the window does hold, so the next log tells us the
+                    // real button name instead of another silent timeout.
+                    let names: Vec<String> = slots
+                        .iter()
+                        .take(36)
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            get_item_display_name_from_slot(s)
+                                .map(|n| format!("{}={}", i, remove_mc_colors(&n)))
+                        })
+                        .collect();
+                    warn!(
+                        "[ClaimPurchased] No bids button found by name in \"{}\"; clicking slot 13. Slots: {}",
+                        window_title,
+                        names.join(", ")
+                    );
+                    click_window_slot(bot, &state.last_window_id, window_id, 13).await;
+                }
+            } else if window_title.contains("Bids") {
                 info!("[ClaimPurchased] Your Bids opened - looking for Claim All or Sold item");
                 // Wait for ContainerSetContent to arrive and populate slots
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
@@ -6501,37 +6697,17 @@ async fn handle_window_interaction(
                 match cookie_slot {
                     Some(idx) => {
                         info!("[Cookie] Found cookie at player inventory index {} — equipping and consuming", idx);
-                        // Convert player-range-relative index to hotbar slot (0-8).
-                        // Player slots: 0-26 = main inventory, 27-35 = hotbar (slots 36-44 in menu).
-                        // If cookie is already in hotbar (idx >= 27), select that hotbar slot.
-                        // Otherwise, move it to hotbar slot 0 first.
-                        let hotbar_slot: u16 = if idx >= 27 {
-                            // Already in hotbar — map to hotbar index 0-8
-                            (idx - 27) as u16
-                        } else {
-                            // Cookie is in main inventory — need to swap it to hotbar.
-                            // Open player inventory (container 0), click cookie slot, then hotbar slot 0.
-                            let inv_slot = (*player_range.start() + idx) as i16;
-                            // Pick up cookie
-                            click_window_slot(bot, &state.last_window_id, 0, inv_slot).await;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                            // Place in hotbar slot 0 (slot 36 in player inventory container)
-                            click_window_slot(bot, &state.last_window_id, 0, 36).await;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                            0
-                        };
-
-                        // Select the hotbar slot
-                        bot.write_packet(ServerboundSetCarriedItem { slot: hotbar_slot });
-                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-                        // Right-click to open the cookie GUI
-                        bot.write_packet(ServerboundUseItem {
-                            hand: InteractionHand::MainHand,
-                            seq: 0,
-                            y_rot: 0.0,
-                            x_rot: 0.0,
-                        });
+                        // Player slots: 0-26 = main inventory, 27-35 = hotbar.
+                        // A main-inventory cookie is moved to hotbar slot 0 first.
+                        if let Err(e) = use_inventory_item(bot, state, idx).await {
+                            warn!("[Cookie] Could not right-click the cookie: {e}");
+                            let _ = state.event_tx.send(BotEvent::ChatMessage(format!(
+                                "§f[§4BAF§f]: §c[AutoCookie] Could not use the cookie: {e}"
+                            )));
+                            *state.cookie_step.write() = CookieStep::Initial;
+                            *state.bot_state.write() = BotState::Idle;
+                            return;
+                        }
                         info!("[Cookie] Right-clicked cookie — waiting for cookie GUI");
 
                         // Transition to ConsumingCookie so the next OpenScreen event
@@ -7418,6 +7594,11 @@ fn extract_grace_seconds_from_lore(lore: &[String]) -> Option<i64> {
             .unwrap_or(&clean);
         if let Some(secs) = parse_bed_remaining_secs_from_text(tail) {
             return Some(secs as i64);
+        }
+        // Last second of the grace period: Hypixel shows "Can buy in: Soon!"
+        // with no number (seen live 2026-11-26), which logged UNPARSABLE time.
+        if tail.contains("soon") {
+            return Some(1);
         }
     }
     None
@@ -8312,6 +8493,36 @@ fn send_raw_shift_click(bot: &Client, window_id: u8, slot: i16) {
     if !click_gate(window_id, slot) {
         return;
     }
+    let predicted = if *LEGACY_CLICK_SHAPE {
+        None
+    } else {
+        predicted_shift_click(bot, window_id, slot)
+    };
+    if let Some(click) = predicted {
+        // vanilla runs quickMoveStack on its own menu first, so the packet
+        // names the source slot and every destination slot it filled
+        let packet = match bot.with_registry_holder(|reg| ServerboundContainerClick {
+            container_id: window_id as i32,
+            state_id: click.state_id,
+            slot_num: slot,
+            button_num: 0,
+            click_type: ClickType::QuickMove,
+            changed_slots: click
+                .changed_slots
+                .iter()
+                .map(|(index, item)| (*index, vanilla_stack::hashed_stack(item, reg)))
+                .collect(),
+            carried_item: vanilla_stack::hashed_stack(&click.carried, reg),
+        }) {
+            Ok(packet) => packet,
+            Err(error) => {
+                error!("Cannot build shift-click without the active registry holder: {error}");
+                return;
+            }
+        };
+        write_raw_shift_click(bot, window_id, slot, packet);
+        return;
+    }
     let snapshot = if *LEGACY_CLICK_SHAPE {
         None
     } else {
@@ -8358,6 +8569,66 @@ fn send_raw_shift_click(bot: &Client, window_id: u8, slot: i16) {
             }
         },
     };
+    write_raw_shift_click(bot, window_id, slot, packet);
+}
+
+/// A shift-click on the open menu predicted like vanilla's
+/// `handleContainerInput`: `quickMoveStack` on what the client shows, so
+/// `changed_slots` holds the emptied source and the filled destinations.
+/// `None` when azalea does not have `window_id` open.
+fn predicted_shift_click(
+    bot: &Client,
+    window_id: u8,
+    slot: i16,
+) -> Option<azalea_client::inventory::PredictedClick> {
+    use azalea::entity::inventory::Inventory;
+    use azalea_client::inventory::{predict_click, ClickPrediction, PredictedClick};
+    use azalea_inventory::operations::{ClickOperation, QuickMoveClick};
+
+    bot.query_self::<(&Inventory, Option<&mut ClickPrediction>), _>(|(inventory, prediction)| {
+        let mut prediction = prediction?;
+        if inventory.id != window_id as i32 {
+            return None;
+        }
+        let view = prediction.view(inventory);
+        if !super::vanilla_menu::is_chest_menu(view.menu()) {
+            return Some(predict_click(
+                inventory,
+                &mut prediction,
+                &ClickOperation::QuickMove(QuickMoveClick::Left { slot: slot as u16 }),
+                &Default::default(),
+            ));
+        }
+        // azalea fills the player inventory in the wrong order for a chest,
+        // see vanilla_menu
+        let before = view.menu().slots();
+        let container_slots = *view.menu().player_slots_range().start();
+        let mut after = before.clone();
+        super::vanilla_menu::chest_shift_click(&mut after, container_slots, slot as usize);
+        let mut changed_slots = Vec::new();
+        for (index, (old, new)) in before.iter().zip(after.iter()).enumerate() {
+            if old != new {
+                changed_slots.push((index as u16, new.clone()));
+                prediction.slots.insert(index as u16, new.clone());
+            }
+        }
+        prediction.carried = Some(view.carried.clone());
+        Some(PredictedClick {
+            state_id: inventory.state_id,
+            changed_slots,
+            carried: view.carried,
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+fn write_raw_shift_click(
+    bot: &Client,
+    window_id: u8,
+    slot: i16,
+    packet: azalea_protocol::packets::game::s_container_click::ServerboundContainerClick,
+) {
     let in_game = std::cell::Cell::new(true);
     if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
         if !raw_game_write_allowed(raw_conn.state, "shift-click") {
@@ -8384,34 +8655,184 @@ fn send_raw_shift_click(bot: &Client, window_id: u8, slot: i16) {
     info!("Raw shift-clicked slot {} in window {}", slot, window_id);
 }
 
-/// Move the player-inventory item at player-range-relative index `rel_idx` into a
-/// hotbar slot, select it, and right-click to use it (opens the Abiphone).
-async fn select_and_use_item(bot: &Client, state: &BotClientState, rel_idx: usize) {
-    let player_start = *bot
+/// The id of the menu azalea has open: 0 when only the player's inventory is
+/// up, `None` outside game state (no inventory then).
+fn open_menu_id(bot: &Client) -> Option<i32> {
+    bot.component::<azalea::entity::inventory::Inventory>()
+        .ok()
+        .map(|inventory| inventory.id)
+}
+
+/// The cursor a vanilla client would show: azalea's pending click guess, or
+/// the server's cursor when there is none.
+fn predicted_cursor_empty(bot: &Client) -> bool {
+    use azalea::entity::inventory::Inventory;
+    use azalea_client::inventory::ClickPrediction;
+
+    bot.query_self::<(&Inventory, Option<&ClickPrediction>), _>(|(inventory, prediction)| {
+        let carried = prediction
+            .and_then(|p| p.carried.clone())
+            .unwrap_or_else(|| inventory.carried.clone());
+        !carried.is_present()
+    })
+    .unwrap_or(true)
+}
+
+/// Write `container_close(window_id)` straight to the socket, in game state
+/// only. Returns whether it went out.
+fn write_container_close(bot: &Client, window_id: u8) -> bool {
+    let sent = std::cell::Cell::new(false);
+    if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
+        if !raw_game_write_allowed(raw_conn.state, "container close") {
+            return;
+        }
+        match raw_conn.write(ServerboundContainerClose {
+            container_id: window_id as i32,
+        }) {
+            Ok(()) => sent.set(true),
+            Err(e) => error!(
+                "raw container close write failed (window {}): {e}",
+                window_id
+            ),
+        }
+    }) {
+        error!("Cannot send raw container close without an active connection: {error}");
+    }
+    sent.get()
+}
+
+/// Vanilla's `closeContainer` sends the close and then runs
+/// `clientSideCloseContainer`: the open menu becomes the inventory menu again,
+/// with an empty cursor and no click guesses. azalea never sees a raw close,
+/// so without this `bot.menu()` kept returning the closed chest, and every
+/// window-0 click computed from it used the chest's slot numbers.
+///
+/// Only when azalea still has exactly `window_id` open: a newer menu the
+/// server opened meanwhile is not ours to close.
+fn apply_clientside_close(bot: &Client, window_id: u8) {
+    use azalea::entity::inventory::Inventory;
+    use azalea_client::inventory::ClientsideCloseContainerEvent;
+
+    let mut ecs = bot.ecs.write();
+    let still_open = ecs
+        .get::<Inventory>(bot.entity)
+        .is_some_and(|inventory| inventory.id == window_id as i32 && inventory.id != 0);
+    if still_open {
+        ecs.trigger(ClientsideCloseContainerEvent { entity: bot.entity });
+    }
+}
+
+/// Close whatever container is open, so what follows happens with only the
+/// player's inventory up. A vanilla client has one screen at a time: it
+/// cannot click its own inventory, pick a hotbar slot or right-click an item
+/// while a chest screen is open. Returns false when one is still open.
+/// A pause of `base_ms` stretched by 0-60%, for the GUI steps a player
+/// paces by eye: the same gap to the millisecond every time is a pattern no
+/// player produces.
+fn human_pause(base_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(base_ms + rand::random_range(0..=base_ms * 3 / 5))
+}
+
+async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool {
+    let Some(id) = open_menu_id(bot) else {
+        return false;
+    };
+    if id == 0 {
+        return true;
+    }
+    let id = id as u8;
+    if handlers.current_window_id() == Some(id) {
+        send_raw_close(bot, id, handlers);
+    } else if write_container_close(bot, id) {
+        // azalea holds a container our tracking forgot; vanilla's screen
+        // would still be up, so it is closed the same way
+        apply_clientside_close(bot, id);
+    }
+    tokio::time::sleep(human_pause(300)).await;
+    open_menu_id(bot) == Some(0)
+}
+
+/// Bring the main-inventory stack at `rel_idx` (0-26) to hotbar slot 0 the
+/// way a player does it: open the inventory (client-side, no packet), pick
+/// the stack up, put it on hotbar slot 0, put whatever was there back where
+/// the stack came from, and close the inventory, which sends
+/// `container_close(0)`.
+///
+/// The old two-click move left the swapped-out stack on the cursor, never
+/// closed window 0, and ran while the shop window was still open.
+async fn move_to_first_hotbar_slot(
+    bot: &Client,
+    state: &BotClientState,
+    rel_idx: usize,
+) -> std::result::Result<(), String> {
+    let main_start = bot
         .menu()
-        .expect("client inventory unavailable")
-        .player_slots_range()
-        .start();
-    let hotbar_slot: u16 = if rel_idx >= 27 {
-        // Already in the hotbar (indices 27-35 → hotbar 0-8).
-        (rel_idx - 27) as u16
+        .map(|menu| *menu.player_slots_range().start())
+        .map_err(|_| "no inventory (not in game)".to_string())?;
+    let source = (main_start + rel_idx) as i16;
+    // window 0 numbering: hotbar slot 0 is menu slot 36
+    let hotbar_first: i16 = 36;
+
+    for (n, slot) in [source, hotbar_first, source].into_iter().enumerate() {
+        // the third click only puts back what hotbar slot 0 held
+        if n == 2 && predicted_cursor_empty(bot) {
+            break;
+        }
+        if open_menu_id(bot) != Some(0) {
+            return Err("a container opened while moving the item".to_string());
+        }
+        click_window_slot(bot, &state.last_window_id, 0, slot).await;
+        tokio::time::sleep(human_pause(300)).await;
+    }
+    if !predicted_cursor_empty(bot) {
+        warn!("[UseItem] Cursor still holds a stack after the move; closing returns it");
+    }
+    write_container_close(bot, 0);
+    tokio::time::sleep(human_pause(200)).await;
+    Ok(())
+}
+
+/// Right-click the item in player slot `rel_idx` (0-26 main inventory, 27-35
+/// hotbar) the way vanilla does.
+///
+/// Pressing a hotbar key only changes the selected slot; the next tick's
+/// `ensureHasSentCarriedItem` sends `set_carried_item` if, and only if, it
+/// changed. `startUseItem` then sends `use_item` with the next
+/// block-prediction sequence and the player's real rotation. The raw packets
+/// this replaced sent `set_carried_item` even when nothing changed, and
+/// `use_item` with sequence 0 (vanilla starts at 1) and rotation 0/0, which
+/// the server applies, snapping the head to 0/0 on every use.
+async fn use_inventory_item(
+    bot: &Client,
+    state: &BotClientState,
+    rel_idx: usize,
+) -> std::result::Result<(), String> {
+    if !close_open_container(bot, &state.handlers).await {
+        return Err("a container is still open".to_string());
+    }
+    let hotbar_slot = if rel_idx >= 27 {
+        (rel_idx - 27) as u8
     } else {
-        // In the main inventory: pick it up and drop it into hotbar slot 0 (slot 36).
-        let inv_slot = (player_start + rel_idx) as i16;
-        click_window_slot(bot, &state.last_window_id, 0, inv_slot).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        click_window_slot(bot, &state.last_window_id, 0, 36).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        move_to_first_hotbar_slot(bot, state, rel_idx).await?;
         0
     };
-    bot.write_packet(ServerboundSetCarriedItem { slot: hotbar_slot });
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    bot.write_packet(ServerboundUseItem {
-        hand: InteractionHand::MainHand,
-        seq: 0,
-        y_rot: 0.0,
-        x_rot: 0.0,
-    });
+    if hotbar_slot > 8 || connection_state(bot) != Some(ConnectionProtocol::Game) {
+        return Err("not in game".to_string());
+    }
+    bot.set_selected_hotbar_slot(hotbar_slot);
+    tokio::time::sleep(human_pause(500)).await;
+    if connection_state(bot) != Some(ConnectionProtocol::Game) || open_menu_id(bot) != Some(0) {
+        return Err("left game or a container opened before the right-click".to_string());
+    }
+    if let Ok(hit) = bot.hit_result() {
+        if !hit.miss() {
+            // vanilla sends use_item_on / interact for what the crosshair is
+            // on; azalea does the same
+            debug!("[UseItem] Crosshair is on a block or entity, not air");
+        }
+    }
+    bot.start_use_item();
+    Ok(())
 }
 
 /// Entry point spawned from the purchase handler. Confirms the buy is a drill with
@@ -8487,7 +8908,7 @@ async fn drill_parts_inner(
     let (abi_idx, abi_name) = find_in_player_inv(bot, |n| n.contains("abiphone"))
         .ok_or_else(|| "no abiphone in inventory".to_string())?;
     info!("[DrillParts] Opening {}", abi_name);
-    select_and_use_item(bot, state, abi_idx).await;
+    use_inventory_item(bot, state, abi_idx).await?;
 
     // 2. Wait for the contacts screen and find Jotraeline Greatforge by name.
     let jot_slot = wait_for_slot_named(
@@ -8577,39 +8998,20 @@ async fn drill_parts_inner(
 /// #01E34397, one packet category up.
 fn send_raw_close(bot: &Client, window_id: u8, handlers: &BotEventHandlers) {
     if handlers.current_window_id() != Some(window_id) {
+        // Leave the tracking alone: when another window is tracked, it is the
+        // one the server has open now, and forgetting it let the next command
+        // go out over an open container (SafeClose saw nothing to close).
         debug!(
             "Not closing window {} (currently tracked open window: {:?}) — \
              server-side close/rebuild already unwound it",
             window_id,
             handlers.current_window_id()
         );
-        handlers.clear_window_tracking();
         return;
     }
-    if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
-        if !raw_game_write_allowed(raw_conn.state, "container close") {
-            return;
-        }
-        if let Err(e) = raw_conn.write(ServerboundContainerClose {
-            container_id: window_id as i32,
-        }) {
-            error!(
-                "raw container close write failed (window {}): {e}",
-                window_id
-            );
-        }
-    }) {
-        error!("Cannot send raw container close without an active connection: {error}");
+    if write_container_close(bot, window_id) {
+        apply_clientside_close(bot, window_id);
     }
-    // Vanilla drops the closed menu and its unanswered click guesses with it,
-    // and the inventory menu it returns to has an empty cursor. azalea does
-    // not see this close, so reset the guesses here.
-    let _ =
-        bot.query_self::<Option<&mut azalea_client::inventory::ClickPrediction>, _>(|prediction| {
-            if let Some(mut prediction) = prediction {
-                prediction.reset(Some(azalea_inventory::ItemStack::Empty));
-            }
-        });
     handlers.clear_window_tracking();
     debug!("Raw-closed window {}", window_id);
 }
@@ -9075,6 +9477,75 @@ fn extract_viewauction_uuid(msg: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod unauctionable_tests {
+    use super::{is_unauctionable, mark_unauctionable};
+
+    #[test]
+    fn refused_item_ids_are_remembered_per_id() {
+        let id = "test-unauctionable-0f1e2d3c";
+        assert!(!is_unauctionable(id));
+        assert!(mark_unauctionable(id), "first mark inserts");
+        assert!(!mark_unauctionable(id), "second mark is a no-op");
+        assert!(is_unauctionable(id));
+        assert!(!is_unauctionable("test-some-other-item"));
+    }
+}
+
+#[cfg(test)]
+mod duplicate_sell_tests {
+    use super::{
+        forget_refunded_sell_offers, is_duplicate_sell, note_sell_offer_placed, sell_offer_key,
+    };
+
+    #[test]
+    fn key_ignores_colours_icon_glyph_and_case() {
+        assert_eq!(
+            sell_offer_key("\u{e003} §aFine Sapphire Gemstone"),
+            "fine sapphire gemstone"
+        );
+        assert_eq!(
+            sell_offer_key("Enchanted Baked Potato"),
+            "enchanted baked potato"
+        );
+    }
+
+    #[test]
+    fn same_item_and_amount_right_after_setup_is_a_duplicate() {
+        note_sell_offer_placed("\u{e003} Test Dup Gemstone", 28);
+        assert!(is_duplicate_sell("\u{e003} Test Dup Gemstone", 28));
+        assert!(
+            is_duplicate_sell("Test Dup Gemstone", 28),
+            "glyph-free name matches"
+        );
+        assert!(
+            !is_duplicate_sell("Test Dup Gemstone", 29),
+            "different amount is a new sell"
+        );
+        assert!(!is_duplicate_sell("Test Other Gemstone", 28));
+    }
+
+    #[test]
+    fn refund_or_claim_makes_the_item_sellable_again() {
+        note_sell_offer_placed("Test Refund Fragment", 33);
+        forget_refunded_sell_offers("[Bazaar] Putting goods in escrow...");
+        assert!(
+            is_duplicate_sell("Test Refund Fragment", 33),
+            "unrelated chat keeps it"
+        );
+        forget_refunded_sell_offers(
+            "[Bazaar] Cancelled! Refunded 33x Test Refund Fragment from cancelling Sell Offer!",
+        );
+        assert!(!is_duplicate_sell("Test Refund Fragment", 33));
+
+        note_sell_offer_placed("Test Claim Book", 4);
+        forget_refunded_sell_offers(
+            "[Bazaar] Claimed 4x Test Claim Book worth 1,000 coins bought for 250 each!",
+        );
+        assert!(!is_duplicate_sell("Test Claim Book", 4));
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     #[test]
@@ -9476,6 +9947,11 @@ mod tests {
         assert_eq!(
             extract_grace_seconds_from_lore(&live_grace_lore("Can buy in: 05s")),
             Some(5)
+        );
+        // Final second: no number, just "Soon!" (live lore 2026-11-26).
+        assert_eq!(
+            extract_grace_seconds_from_lore(&live_grace_lore("Can buy in: Soon!")),
+            Some(1)
         );
         // The price line must not be read as the countdown.
         assert_eq!(extract_price_from_lore(&lore), Some(15_625_000));
