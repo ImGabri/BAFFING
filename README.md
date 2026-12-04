@@ -21,8 +21,62 @@ A high-performance, Rust-powered macro that automates auction house sniping, baz
 
 ---
 
+## Changes in this fork
+
+This fork tracks [TreXito/frikadellen-baf-121](https://github.com/TreXito/frikadellen-baf-121) (merged up to upstream `3006598`) and adds the changes below.
+
+### Faster AH buying
+- **Buys jump the queue:** `PurchaseAuction` now goes ahead of every other queued command (panel actions, listings, claims, order management). Buys still run in the order they arrive.
+- **Less waiting in the queue:** fixed 50/250 ms sleeps and a 20 ms polling loop are replaced by a wake-up the moment a buy is queued. A buy also interrupts a command that can be interrupted.
+- **Less work per flip:** the buy is queued before the console line and flip tracker update, bed-timing regexes are compiled once, and each COFL message is parsed once instead of twice.
+- **Reaction time measured:** the time from receiving a flip to sending `/viewauction` is logged (`[Timing] flip received → /viewauction sent`) and kept for the last 200 buys. The web panel shows the median and p90 in a new **Reaction** tile.
+
+### Fixes
+- "Can buy in: Soon!" is read as the last second of the grace period.
+- Items Hypixel refuses to auction are skipped instead of retried forever.
+- Duplicate bazaar sell requests for items already in escrow are skipped.
+- If a bazaar search result doesn't open the item page, it is clicked once more.
+- The "Your Bids" button is found by name, so it works in the co-op Auction House.
+- The stealth day closes when the remaining budget is only a few seconds, instead of getting stuck.
+
+### Humanization
+- The pauses around item right-clicks (cookie, Abiphone) vary by a random 0–60% instead of being fixed.
+
+### Quieter logs
+- 50 KB inventory payloads are no longer written to the info log.
+- Azalea's once-per-login event queue warning is hidden.
+
+### Panel and code cleanup
+- New `web_gui_bind` option (default `0.0.0.0`) sets the address the panel listens on. Use `127.0.0.1` to keep it local. It is also in the panel's Config tab.
+- `main.rs` and `bot/client.rs` are split into smaller files, and bazaar/lore regexes are compiled once.
+- The launcher script is renamed to `run.sh`, and unneeded files are cleaned up.
+
+### Server scripts (`tools/server/`)
+Scripts for running the bot 24/7 on a Linux VPS:
+
+| File | Install to | What it does |
+|------|-----------|--------------|
+| `baf-ctl` | `/usr/local/bin/baf` (and `/usr/local/bin/baf-ctl`) | The `baf` command: `baf` (open console), `baf start`, `baf stop`, `baf restart`, `baf status`, `baf profit`, `baf allowme`, `baf allow <ip>`, `baf allowed` |
+| `baf.service` | `/etc/systemd/system/` | Runs the bot in a `screen` session named `baf`, restarts it 30 s after a crash and stops after 5 crashes in 10 minutes |
+| `baf-panel-firewall` | `/usr/local/sbin/` | Lets only the IPs in `/etc/baf-panel-allow` open the web panel (port 8080) |
+| `baf-panel-firewall.service` | `/etc/systemd/system/` | Applies that firewall at boot, before the bot starts |
+| `baf-panel-allow.example` | `/etc/baf-panel-allow` | Template for the allow list (one IP or CIDR per line) |
+
+The bot is expected in `/root/baf/` (binary `frikadellen_baf` next to `config.toml`). After copying the files:
+
+```bash
+systemctl daemon-reload
+systemctl enable --now baf-panel-firewall baf
+baf allowme   # let the network you're SSH'd in from open the panel
+```
+
+Then open `http://<server-ip>:8080`. Everyone on the same Wi-Fi shares one public IP, so one line per network is enough.
+
+---
+
 ## Table of Contents
 
+- [Changes in this fork](#changes-in-this-fork)
 - [Features](#features)
 - [Installation](#installation)
 - [Quick Start — Your First Run](#quick-start--your-first-run)
