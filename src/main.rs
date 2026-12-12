@@ -1128,6 +1128,7 @@ async fn main() -> Result<()> {
     bot_client.set_auto_cookie_hours(config.auto_cookie);
     bot_client.bedtiming = config.bedtiming_enabled();
     bot_client.skip = config.skip_enabled();
+    bot_client.bed_skip = config.bed_skip_enabled();
     bot_client.bed_spam_click_delay = config.bed_spam_click_delay;
     bot_client.bed_pre_click_ms = config.bed_pre_click_ms;
     bot_client.bazaar_order_cancel_minutes_per_million =
@@ -4370,14 +4371,19 @@ async fn main() -> Result<()> {
                         bazaar_pause_until_ws.fetch_max(deadline, Ordering::Relaxed);
 
                         let flag = bazaar_flips_paused_ws.clone();
-                        // Close any open window so the bot is free for AH flips, and
-                        // drop out of interruptible states immediately.
-                        bot_client_for_ws.close_current_window();
+                        // Free the bot for AH flips: forget the open window and drop
+                        // to Idle, unless an Auction House workflow is mid-flight. Its
+                        // next window may already be on the wire, and opening it while
+                        // Idle is what once ran a claim window through the buy flow.
                         let current_state = bot_client_for_ws.state();
-                        if current_state != frikadellen_baf::types::BotState::Purchasing
-                            && current_state != frikadellen_baf::types::BotState::Startup
-                        {
+                        if current_state.yields_to_ah_countdown() {
+                            bot_client_for_ws.close_current_window();
                             bot_client_for_ws.set_state(frikadellen_baf::types::BotState::Idle);
+                        } else {
+                            debug!(
+                                "[BazaarFlips] AH countdown: leaving {:?} to finish",
+                                current_state
+                            );
                         }
 
                         // Only the unpaused→paused transition prints and spawns the

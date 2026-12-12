@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use azalea::app::PluginGroup;
 use azalea::prelude::*;
 use azalea_client::client_chat::ChatPacket;
+use azalea_client::connection::{GamePacketHook, RawConnection};
 use azalea_client::inventory::{MenuOpenedEvent, SetContainerContentEvent};
 use azalea_inventory::operations::ClickType;
 use azalea_protocol::packets::game::{
@@ -14,7 +15,7 @@ use bevy_app::AppExit;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -144,6 +145,294 @@ fn next_container_id(window_id: u8) -> u8 {
         window_id + 1
     }
 }
+
+/// Bed skip sends its Buy + Confirm pair this long after COFL's `purchaseAt`,
+/// by the local clock, so the pair reaches Hypixel after the grace period has
+/// ended.
+///
+/// The Confirm half goes to the window the Buy click is expected to open, so it
+/// is only safe on a Buy click Hypixel accepts. On 16 timed bed buys
+/// (juvenile-linux, 2026-11-11..14) the auction lifted ~5 ms after
+/// `purchaseAt`. Leaving 15 ms after it, plus the one-way trip, keeps ~10 ms for
+/// clock error. That costs the first tick only when a server tick falls between
+/// the lift and the pair's arrival (~25% at a 5 ms RTT); the Buy-only bed
+/// clicks before the pair still take that tick, and the pair's Confirm still
+/// beats the reactive one. Aiming earlier would bracket the lift instead, and
+/// every pair that lands before it would put a click into a window that never
+/// opens, the click class behind the 2026-12-01 Watchdog ban.
+const BED_SKIP_AFTER_PURCHASE_AT_MS: u64 = 15;
+/// How far `purchaseAt` may disagree with the bed's own "M:SS" countdown before
+/// bed skip stops trusting it with a Confirm pre-click. The countdown is whole
+/// seconds, so this only catches a timestamp or a system clock that is off by
+/// more than a second; the margin above covers the milliseconds.
+const BED_SKIP_COUNTDOWN_TOLERANCE_MS: u64 = 1500;
+/// Round trip assumed for the settle wait before any ping has been measured.
+const BED_SKIP_DEFAULT_RTT_MS: u64 = 150;
+/// Farthest ahead a `purchaseAt` can aim a pair: the bed loop gives up 70 s
+/// after it starts, so a pair planned later would never go out.
+const BED_SKIP_MAX_AHEAD_MS: u64 = 70_000;
+
+/// Set when a bed skip pair reached Hypixel before the bed lifted, so its
+/// Confirm went to a window that never opened. Bed skip then stays off until it
+/// is turned back on by hand: once is a mistimed `purchaseAt` or clock, twice is
+/// a pattern, and every one of those clicks is the kind that preceded the
+/// 2026-12-01 Watchdog ban. `trip_bed_skip` also writes `bed_skip = false` to
+/// config.toml, because the bot re-execs itself on every rest break, account
+/// switch and stall, and a static would come back false each time.
+static BED_SKIP_TRIPPED: AtomicBool = AtomicBool::new(false);
+/// A bed skip pair's Buy and Confirm went out for the current purchase. Holds
+/// the instant the pair was sent; taken by the Confirm Purchase handler, and
+/// cleared at purchase start.
+static BED_SKIP_PAIR: parking_lot::Mutex<Option<tokio::time::Instant>> =
+    parking_lot::const_mutex(None);
+/// How many Buy clicks the bed loop had sent for the current purchase when bed
+/// skip's pair went out (0 = no pair out). A grace-period reply to the Nth Buy
+/// click counts from 1, so this is the reply count at which at least one reply
+/// came from the pair's Buy or a later one: the pair arrived during the grace
+/// period.
+static BED_SKIP_PAIR_BUY_NTH: AtomicU32 = AtomicU32::new(0);
+/// "This BIN sale is still in its grace period!" replies seen for the current
+/// purchase. Hypixel sends one per Buy click it refuses during the grace
+/// period; counting under-reports if it drops or merges any, never over-reports.
+static BED_SKIP_GRACE_REPLIES: AtomicU32 = AtomicU32::new(0);
+
+/// Turn bed skip off, once, say why, and write `bed_skip = false` so the setting
+/// survives the bot re-execing itself.
+fn trip_bed_skip(state: &BotClientState, why: &str) {
+    if BED_SKIP_TRIPPED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // The trip static does not survive `restart_process` (rest breaks, account
+    // switches, stalls), config.toml does. Off the poll loop: this runs from the
+    // bed loop and from the packet handler.
+    tokio::task::spawn_blocking(|| {
+        if let Err(e) =
+            crate::config::ConfigLoader::new().update_property(|config| config.bed_skip = false)
+        {
+            warn!("[AH] Bed skip: could not write bed_skip = false to config.toml: {e}");
+        }
+    });
+    warn!(
+        "[AH] Bed skip: {}. Bed skip is off until you turn it back on (bed_skip = false written to config.toml): check purchaseAt and the system clock (NTP)",
+        why
+    );
+    let _ = state.event_tx.send(BotEvent::ChatMessage(
+        "\u{00A7}f[\u{00A7}4BAF\u{00A7}f]: \u{00A7}cBed skip turned itself off: a Buy + Confirm pair reached Hypixel before the bed lifted. Check the system clock (NTP), then turn bed_skip back on.".to_string(),
+    ));
+}
+
+/// The pair's own settle window, from the instant it was sent: long enough for
+/// an accepted pair to open Confirm Purchase, be handled, and have its escrow
+/// message arrive, so a late window is not taken for a refused Buy. Two round
+/// trips plus a second is deliberately generous: the check it feeds turns bed
+/// skip off until it is turned back on by hand, so it fires on a bed that is
+/// really still up, not on a slow server.
+fn bed_skip_settle_after_send(sent_at: tokio::time::Instant) -> tokio::time::Instant {
+    let rtt_ms = crate::hypixel_ping::latest_live_ping_ms()
+        .unwrap_or(BED_SKIP_DEFAULT_RTT_MS)
+        .max(BED_SKIP_DEFAULT_RTT_MS);
+    sent_at + tokio::time::Duration::from_millis(bed_skip_settle_ms(rtt_ms))
+}
+
+/// Last instant a bed skip pair's Confirm can still land, from the instant the
+/// pair was sent. The Confirm rides in the same flush as the pair's Buy and
+/// names the window that Buy opens, so it is applied with that Buy or not at
+/// all: one trip covers it, plus the miss margin the nugget rule already
+/// allows. When an earlier Buy-only bed click opened the window instead, the
+/// pair's Buy is refused and its Confirm lands on that open window, which is
+/// the case this waits for.
+///
+/// Deliberately not [`bed_skip_settle_after_send`]: that window is generous
+/// because it feeds a trip that turns the feature off, and reusing it would
+/// make the one recovery click an accepted bed needs arrive a second late.
+fn bed_skip_pair_confirm_due(sent_at: tokio::time::Instant) -> tokio::time::Instant {
+    let rtt_ms = crate::hypixel_ping::latest_live_ping_ms()
+        .unwrap_or(BED_SKIP_DEFAULT_RTT_MS)
+        .max(BED_SKIP_DEFAULT_RTT_MS);
+    sent_at + tokio::time::Duration::from_millis(rtt_ms.saturating_add(CONFIRM_PRECLICK_MISS_MS))
+}
+
+/// When the Confirm Purchase handler may send its reactive click if the pair's
+/// Confirm never landed. Normally that is [`CONFIRM_PRECLICK_MISS_MS`] after the
+/// window opened. When a bed skip pair is out, it can still be in flight: an
+/// earlier Buy-only bed click may have opened this window, and the pair's
+/// Confirm then lands one trip after the pair was sent
+/// ([`bed_skip_pair_confirm_due`]).
+fn confirm_miss_at(
+    opened_at: tokio::time::Instant,
+    pair_due_at: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let base = opened_at + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS);
+    match pair_due_at {
+        Some(due_at) => base.max(due_at),
+        None => base,
+    }
+}
+
+/// Start of a purchase: no pre-click is out yet, and nothing carries over from
+/// the last one. A pair whose Confirm the handler never took belongs to a view
+/// that closed without a purchase; say so, since its Confirm went to a window
+/// that never opened.
+fn reset_bed_skip_before_purchase() {
+    if BED_SKIP_PAIR.lock().take().is_some() {
+        info!(
+            "[AH] Bed skip: the last pair's Confirm never reached a Confirm Purchase window (that view closed without a buy)"
+        );
+    }
+    BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
+    BED_SKIP_GRACE_REPLIES.store(0, Ordering::Relaxed);
+}
+
+/// Milliseconds from now until bed skip sends its pair, given how far away
+/// `purchaseAt` is. `None` when `purchaseAt` is not in the future (a bed still
+/// showing after it means this clock or the timestamp is off) or is beyond
+/// [`BED_SKIP_MAX_AHEAD_MS`].
+fn bed_skip_send_in_ms(purchase_at_in_ms: i64) -> Option<u64> {
+    u64::try_from(purchase_at_in_ms)
+        .ok()
+        .filter(|&ms| ms > 0 && ms <= BED_SKIP_MAX_AHEAD_MS)
+        .map(|ms| ms + BED_SKIP_AFTER_PURCHASE_AT_MS)
+}
+
+/// Whether `purchaseAt` agrees with the countdown the bed item shows. A bed
+/// without a readable countdown does not veto.
+fn purchase_at_matches_countdown(purchase_at_in_ms: u64, countdown_secs: Option<u64>) -> bool {
+    countdown_secs.is_none_or(|secs| {
+        purchase_at_in_ms.abs_diff(secs.saturating_mul(1000)) <= BED_SKIP_COUNTDOWN_TOLERANCE_MS
+    })
+}
+
+/// How long after the pair a bed that is still up proves the pair came too
+/// early. An accepted pair replaces the view one round trip later, plus a server
+/// tick; this waits two of them plus a second, so neither a lag spike nor a slow
+/// Confirm Purchase is taken for a miss. Waiting costs nothing: Buy-only bed
+/// clicks go on meanwhile. See [`bed_skip_settle_after_send`]; the Confirm
+/// Purchase handler uses the tighter [`bed_skip_pair_confirm_due`], so a pair
+/// that really missed still gets its recovery click on the nugget rule's
+/// timescale.
+fn bed_skip_settle_ms(rtt_ms: u64) -> u64 {
+    rtt_ms.saturating_mul(2).saturating_add(1_000)
+}
+
+/// When bed skip sends the Buy + Confirm pair for one timed bed.
+#[derive(Debug, Clone, Copy)]
+struct BedSkipPlan {
+    send_at: tokio::time::Instant,
+}
+
+/// A pair whose Confirm went out, waiting to see whether Hypixel took it.
+#[derive(Debug, Clone, Copy)]
+struct BedSkipSent {
+    settle_until: tokio::time::Instant,
+    confirm_window: u8,
+}
+
+/// Plan bed skip's pair for the bed in slot 31 of the open view. `None` means
+/// Buy-only bed clicks, exactly as without bed skip.
+fn plan_bed_skip(bot: &Client, purchase_at_in_ms: Option<i64>) -> Option<BedSkipPlan> {
+    use azalea::entity::inventory::Inventory;
+
+    if BED_SKIP_TRIPPED.load(Ordering::Relaxed) {
+        info!("[AH] Bed skip: off until restart after an early pair, Buy clicks only");
+        return None;
+    }
+    let Some(diff) = purchase_at_in_ms else {
+        info!("[AH] Bed skip: no purchaseAt for this bed, Buy clicks only");
+        return None;
+    };
+    let Some(send_in_ms) = bed_skip_send_in_ms(diff) else {
+        if diff <= 0 {
+            warn!(
+                "[AH] Bed skip: bed still up {}ms after purchaseAt, not trusting it with a Confirm pre-click",
+                diff.unsigned_abs()
+            );
+        } else {
+            warn!(
+                "[AH] Bed skip: purchaseAt is {}ms away, past the bed wait, Buy clicks only",
+                diff
+            );
+        }
+        return None;
+    };
+    let countdown_secs = bot.component::<Inventory>().ok().and_then(|inv| {
+        inv.menu()
+            .slots()
+            .get(31)
+            .and_then(parse_bed_remaining_secs)
+    });
+    if !purchase_at_matches_countdown(diff as u64, countdown_secs) {
+        warn!(
+            "[AH] Bed skip: purchaseAt is {}ms away but the bed shows {}s, not trusting it with a Confirm pre-click",
+            diff,
+            countdown_secs.unwrap_or_default()
+        );
+        return None;
+    }
+    info!(
+        "[AH] Bed skip: Buy + Confirm pair in {}ms ({}ms after purchaseAt)",
+        send_in_ms, BED_SKIP_AFTER_PURCHASE_AT_MS
+    );
+    // Measured from this instant, a few hundred microseconds after the
+    // SystemTime::now() the offset came from. Nothing between here and the send
+    // moves the target.
+    Some(BedSkipPlan {
+        send_at: tokio::time::Instant::now() + tokio::time::Duration::from_millis(send_in_ms),
+    })
+}
+
+/// Send bed skip's Buy click on slot 31 and its Confirm click on the window
+/// that Buy opens, under one borrow of the world, like the in-frame nugget
+/// skip: both reach Hypixel in one flush and are handled in one tick.
+///
+/// Returns `None`, with nothing sent, when the auction view is no longer the
+/// open container. azalea moves `Inventory::id` to a new window inside the
+/// OpenScreen packet handler, before it queues the `Event::Packet` that starts
+/// the Confirm Purchase handler. So while this holds the world lock and the
+/// view is still open, that handler has not started, and it reads the
+/// `skip_click_sent` set here: it never adds a second confirm click to this
+/// pair's. Otherwise `(buy sent, confirm sent)`.
+fn send_bed_skip_pair(bot: &Client, state: &BotClientState, window_id: u8) -> Option<(bool, bool)> {
+    use azalea::entity::inventory::Inventory;
+
+    let confirm_window = next_container_id(window_id);
+    let (buy, confirm) = {
+        let mut ecs = bot.ecs.write();
+        if ecs.get::<Inventory>(bot.entity).map(|inv| inv.id) != Some(window_id as i32) {
+            return None;
+        }
+        let buy = write_click(&mut ecs, bot.entity, window_id, 31);
+        let confirm = buy
+            .is_ok()
+            .then(|| write_click(&mut ecs, bot.entity, confirm_window, 11));
+        if matches!(confirm, Some(Ok(_))) {
+            state.skip_click_sent.store(true, Ordering::Release);
+            *BED_SKIP_PAIR.lock() = Some(tokio::time::Instant::now());
+        }
+        (buy, confirm)
+    };
+    let buy_sent = report_click(window_id, 31, buy);
+    let confirm_sent = confirm.is_some_and(|c| report_click(confirm_window, 11, c));
+    Some((buy_sent, confirm_sent))
+}
+
+/// How long a hand-sent `/viewauction` arms the Idle auto-buy. Hypixel opens
+/// the view within one round trip, so a few seconds covers any lag spike.
+const MANUAL_VIEWAUCTION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a chat command opens an auction view by hand (`/viewauction <uuid>`).
+fn is_viewauction_command(message: &str) -> bool {
+    message
+        .trim_start()
+        .get(..13)
+        .is_some_and(|head| head.eq_ignore_ascii_case("/viewauction "))
+}
+
+/// Whether a BIN Auction View that opened while Idle was asked for by hand:
+/// a `/viewauction` went out within [`MANUAL_VIEWAUCTION_TTL`] of `now`.
+fn manual_viewauction_armed(armed_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    armed_at.is_some_and(|t| now.saturating_duration_since(t) <= MANUAL_VIEWAUCTION_TTL)
+}
+
 /// Brief delay after closing a stale window so Hypixel processes the
 /// container-close packet before the next command is sent.
 const WINDOW_CLOSE_DELAY_MS: u64 = 150;
@@ -419,23 +708,22 @@ struct PacketAcceleratorBridge {
     slot_data_notify: Arc<tokio::sync::Notify>,
 }
 
-/// Bevy Plugin that registers ECS-level observers for instant packet detection.
+/// Bevy Plugin that registers ECS-level observers for instant packet detection,
+/// and the packet hook that sends the buy click inside the frame.
 pub struct PacketAcceleratorPlugin {
     bridge: PacketAcceleratorBridge,
+    state: BotClientState,
 }
 
 impl PacketAcceleratorPlugin {
-    fn new(
-        window_open_notify: Arc<tokio::sync::Notify>,
-        window_open_info: Arc<RwLock<Option<WindowOpenInfo>>>,
-        slot_data_notify: Arc<tokio::sync::Notify>,
-    ) -> Self {
+    fn new(state: BotClientState) -> Self {
         Self {
             bridge: PacketAcceleratorBridge {
-                window_open_notify,
-                window_open_info,
-                slot_data_notify,
+                window_open_notify: state.window_open_notify.clone(),
+                window_open_info: state.window_open_info.clone(),
+                slot_data_notify: state.slot_data_notify.clone(),
             },
+            state,
         }
     }
 }
@@ -445,6 +733,175 @@ impl bevy_app::Plugin for PacketAcceleratorPlugin {
         app.insert_resource(self.bridge.clone());
         app.add_observer(on_menu_opened);
         app.add_observer(on_container_set_content);
+        let state = self.state.clone();
+        app.insert_resource(GamePacketHook(Arc::new(
+            move |ecs: &mut bevy_ecs::world::World,
+                  entity: bevy_ecs::entity::Entity,
+                  packet: &ClientboundGamePacket| {
+                instant_buy_on_packet(&state, ecs, entity, packet)
+            },
+        )));
+    }
+}
+
+/// [`BotClientState::instant_buy`]: no purchase armed.
+const INSTANT_BUY_OFF: i32 = -1;
+/// [`BotClientState::instant_buy`]: `/viewauction` sent, the view has not opened.
+const INSTANT_BUY_AWAIT_VIEW: i32 = 0;
+
+/// What the in-frame buy click does with one packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstantBuyStep {
+    /// Not ours, or nothing decided yet.
+    Ignore,
+    /// The auction view opened: wait for slot 31 in this container.
+    AwaitSlot(i32),
+    /// Slot 31 of the view may have changed: read it.
+    ReadSlot(u8),
+    /// Not a BIN view we asked for, or it went away: leave it to the handlers.
+    Disarm,
+}
+
+/// Decide what one packet means for an armed in-frame buy. `stage` is
+/// [`BotClientState::instant_buy`]; `view_title` turns an OpenScreen title into
+/// the parsed window title, and is only called for an OpenScreen.
+fn instant_buy_step(
+    stage: i32,
+    packet: &ClientboundGamePacket,
+    view_title: impl FnOnce(&azalea_chat::FormattedText) -> String,
+) -> InstantBuyStep {
+    if stage == INSTANT_BUY_OFF {
+        return InstantBuyStep::Ignore;
+    }
+    match packet {
+        // The first window after /viewauction decides, like the fast path.
+        ClientboundGamePacket::OpenScreen(open) => {
+            if stage == INSTANT_BUY_AWAIT_VIEW
+                && (1..=u8::MAX as i32).contains(&open.container_id)
+                && view_title(&open.title).contains("Auction View")
+            {
+                InstantBuyStep::AwaitSlot(open.container_id)
+            } else {
+                InstantBuyStep::Disarm
+            }
+        }
+        ClientboundGamePacket::ContainerSetContent(p) if stage > 0 && p.container_id == stage => {
+            InstantBuyStep::ReadSlot(stage as u8)
+        }
+        ClientboundGamePacket::ContainerSetSlot(p)
+            if stage > 0 && p.container_id == stage && p.slot == 31 =>
+        {
+            InstantBuyStep::ReadSlot(stage as u8)
+        }
+        ClientboundGamePacket::ContainerClose(_) if stage > 0 => InstantBuyStep::Disarm,
+        _ => InstantBuyStep::Ignore,
+    }
+}
+
+/// Send the buy click from inside the frame that delivers the BIN view's slot 31.
+///
+/// Runs from azalea's [`GamePacketHook`], right after each game packet is
+/// handled and with the world already updated. The tokio fast path that used to
+/// do this woke on the observer's notify and then waited for the frame to
+/// finish, once per ECS lock it took (menu, prediction, registries, connection):
+/// 5 ms on average, 16 ms at p99, 50 ms worst. Here the click is queued on the
+/// connection while the frame still runs, so it reaches the writer thread
+/// within microseconds of the slot data.
+///
+/// Same gates as the fast path: a purchase armed it, the first window to open
+/// is an "Auction View", the first item in slot 31 is a gold_nugget, and
+/// `fast_buy_clicked` is claimed before any click. Anything else disarms it and
+/// leaves the window to the Event::Packet handlers (bed timing, potato,
+/// feather). Locks shared with tokio tasks are only tried, never waited on: a
+/// task can hold one while it waits for this frame's ECS lock.
+fn instant_buy_on_packet(
+    state: &BotClientState,
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    packet: &ClientboundGamePacket,
+) {
+    let stage = state.instant_buy.load(Ordering::Acquire);
+    let purchasing = || {
+        state
+            .bot_state
+            .try_read()
+            .is_some_and(|s| *s == BotState::Purchasing)
+    };
+    let window_id = match instant_buy_step(stage, packet, |title| {
+        state.handlers.parse_window_title(&title.to_string())
+    }) {
+        InstantBuyStep::Ignore => return,
+        InstantBuyStep::Disarm => {
+            state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+            return;
+        }
+        InstantBuyStep::AwaitSlot(window_id) => {
+            if !purchasing() {
+                state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+                return;
+            }
+            if let Some(mut opened) = state.bin_view_open_time.try_write() {
+                opened.get_or_insert_with(std::time::Instant::now);
+            }
+            state.instant_buy.store(window_id, Ordering::Release);
+            return;
+        }
+        InstantBuyStep::ReadSlot(window_id) => window_id,
+    };
+
+    let slot_31 = {
+        use azalea::entity::inventory::Inventory;
+        let Some(inventory) = ecs.get::<Inventory>(entity) else {
+            return;
+        };
+        if inventory.id != window_id as i32 {
+            return;
+        }
+        match inventory.menu().slots().get(31) {
+            Some(stack) if stack.is_present() => stack.kind().to_string().to_lowercase(),
+            _ => return,
+        }
+    };
+
+    // The first item in slot 31 decides, as on the fast path.
+    state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+    if !slot_31.contains("gold_nugget") || !purchasing() {
+        return;
+    }
+    if state.fast_buy_clicked.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let buy = write_click(ecs, entity, window_id, 31);
+    let confirm_window = next_container_id(window_id);
+    let pre_click =
+        (state.skip && buy.is_ok()).then(|| write_click(ecs, entity, confirm_window, 11));
+    if buy.is_err() {
+        // Let the fallback paths try: nothing went out.
+        state.fast_buy_clicked.store(false, Ordering::Release);
+    }
+    if state.skip {
+        state
+            .skip_click_sent
+            .store(matches!(pre_click, Some(Ok(_))), Ordering::Release);
+    }
+
+    // Logging waits until both clicks are queued.
+    if let Some(t0) = state.purchase_start_time.try_read().and_then(|t| *t) {
+        info!(
+            "[Timing] /viewauction → in-frame buy click: {:.1}ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    report_click(window_id, 31, buy);
+    if let Some(pre_click) = pre_click {
+        report_click(confirm_window, 11, pre_click);
+        info!(
+            "[AH] In-frame skip: pre-clicked confirm slot 11 on window {} (same burst)",
+            confirm_window
+        );
+    } else if buy.is_ok() {
+        info!("[AH] In-frame: gold_nugget confirmed — buy click sent");
     }
 }
 
@@ -554,6 +1011,8 @@ pub struct BotClient {
     pub bedtiming: bool,
     /// Enable skip-click: pre-click confirm on predicted Confirm Purchase window.
     pub skip: bool,
+    /// Enable bed skip: send one Buy + Confirm pair just after a timed bed lifts.
+    pub bed_skip: bool,
     /// Interval in milliseconds for grace-period bed/gold_nugget click loops.
     pub bed_spam_click_delay: u64,
     /// Item name to sell via bazaar "Sell Instantly" when inventory is full
@@ -741,6 +1200,7 @@ impl BotClient {
             auto_cookie_hours: Arc::new(RwLock::new(0)),
             bedtiming: false,
             skip: false,
+            bed_skip: false,
             bed_spam_click_delay: 100,
             insta_sell_item: Arc::new(RwLock::new(None)),
             bed_pre_click_ms: 100,
@@ -852,10 +1312,12 @@ impl BotClient {
             last_buy_via_bed: Arc::new(RwLock::new(None)),
             grace_period_spam_active: Arc::new(AtomicBool::new(false)),
             pending_purchase_at_ms: Arc::new(RwLock::new(None)),
+            manual_viewauction_at: Arc::new(RwLock::new(None)),
             bed_timing_active: Arc::new(AtomicBool::new(false)),
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
             fast_buy_clicked: Arc::new(AtomicBool::new(false)),
+            instant_buy: Arc::new(AtomicI32::new(INSTANT_BUY_OFF)),
             slot_data_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_info: Arc::new(RwLock::new(None)),
@@ -863,6 +1325,7 @@ impl BotClient {
             auto_cookie_hours: self.auto_cookie_hours.clone(),
             bedtiming: self.bedtiming,
             skip: self.skip,
+            bed_skip: self.bed_skip,
             bed_spam_click_delay: self.bed_spam_click_delay,
             cookie_time_secs: Arc::new(RwLock::new(0)),
             cookie_step: Arc::new(RwLock::new(CookieStep::Initial)),
@@ -928,13 +1391,9 @@ impl BotClient {
                         tokio::time::sleep(crate::login_pacing::STABLE_AFTER).await;
                         crate::login_pacing::mark_stable();
                     });
-                    // Rebuild the accelerator plugin each attempt — it only wraps
-                    // the shared Notify/info Arcs held by BotClientState.
-                    let plugin = PacketAcceleratorPlugin::new(
-                        handler_state_clone.window_open_notify.clone(),
-                        handler_state_clone.window_open_info.clone(),
-                        handler_state_clone.slot_data_notify.clone(),
-                    );
+                    // Rebuild the accelerator plugin each attempt: it only wraps
+                    // the shared Arcs held by BotClientState.
+                    let plugin = PacketAcceleratorPlugin::new(handler_state_clone.clone());
                     let exit_result = {
                         let mut join_opts = azalea::JoinOpts::default();
                         // Route the game connection AND the Mojang session
@@ -1613,6 +2072,11 @@ pub struct BotClientState {
     /// local `Instant` only when a bed (grace-period) is detected in the BIN
     /// Auction View **and** bedtiming mode is enabled.
     pub pending_purchase_at_ms: Arc<RwLock<Option<i64>>>,
+    /// When a hand-sent `/viewauction` (web panel, console, COFL `execute`) last
+    /// went out. A BIN Auction View that opens while Idle is only run through the
+    /// buy flow if it follows one of these within [`MANUAL_VIEWAUCTION_TTL`];
+    /// any other Idle auction view (a claim cut short, a stray click) is left alone.
+    pub manual_viewauction_at: Arc<RwLock<Option<std::time::Instant>>>,
     /// Set to true while the bot is waiting for a bed (grace-period) to expire so
     /// the 5-second GUI watchdog does not incorrectly auto-close the BIN Auction View.
     pub bed_timing_active: Arc<AtomicBool>,
@@ -1630,6 +2094,10 @@ pub struct BotClientState {
     /// and skip-click.  The Event::Packet handle_window_interaction checks this
     /// to avoid sending duplicate clicks.  Reset at the start of each purchase.
     pub fast_buy_clicked: Arc<AtomicBool>,
+    /// Stage of the in-frame buy click for the purchase in flight
+    /// ([`INSTANT_BUY_OFF`], [`INSTANT_BUY_AWAIT_VIEW`], or the auction view's
+    /// container id while slot 31 is still empty). See [`instant_buy_on_packet`].
+    pub instant_buy: Arc<AtomicI32>,
     /// Notified when ContainerSetSlot / ContainerSetContent arrives so the purchase
     /// handler can react instantly instead of polling every 10ms.
     pub slot_data_notify: Arc<tokio::sync::Notify>,
@@ -1647,6 +2115,8 @@ pub struct BotClientState {
     pub bedtiming: bool,
     /// Enable skip-click: pre-click confirm on predicted Confirm Purchase window.
     pub skip: bool,
+    /// Enable bed skip: send one Buy + Confirm pair just after a timed bed lifts.
+    pub bed_skip: bool,
     /// Interval in milliseconds for grace-period bed/gold_nugget click loops.
     pub bed_spam_click_delay: u64,
     /// Measured remaining cookie time in seconds (set during CheckingCookie).
@@ -1798,10 +2268,12 @@ impl Default for BotClientState {
             last_buy_via_bed: Arc::new(RwLock::new(None)),
             grace_period_spam_active: Arc::new(AtomicBool::new(false)),
             pending_purchase_at_ms: Arc::new(RwLock::new(None)),
+            manual_viewauction_at: Arc::new(RwLock::new(None)),
             bed_timing_active: Arc::new(AtomicBool::new(false)),
             skip_click_sent: Arc::new(AtomicBool::new(false)),
             escrow_seen: Arc::new(AtomicBool::new(false)),
             fast_buy_clicked: Arc::new(AtomicBool::new(false)),
+            instant_buy: Arc::new(AtomicI32::new(INSTANT_BUY_OFF)),
             slot_data_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_notify: Arc::new(tokio::sync::Notify::new()),
             window_open_info: Arc::new(RwLock::new(None)),
@@ -1809,6 +2281,7 @@ impl Default for BotClientState {
             auto_cookie_hours: Arc::new(RwLock::new(0)),
             bedtiming: false,
             skip: false,
+            bed_skip: false,
             bed_spam_click_delay: 100,
             cookie_time_secs: Arc::new(RwLock::new(0)),
             cookie_step: Arc::new(RwLock::new(CookieStep::Initial)),
@@ -2205,6 +2678,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         .grace_period_spam_active
                         .store(false, Ordering::Relaxed);
                     state.skip_click_sent.store(false, Ordering::Relaxed);
+                    reset_bed_skip_before_purchase();
                     *state.purchase_start_time.write() = None;
                     *state.pending_purchase_at_ms.write() = None;
                     state.bed_timing_active.store(false, Ordering::Relaxed);
@@ -2504,6 +2978,21 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     });
                 }
             } else if clean_message.contains("This BIN sale is still in its grace period!") {
+                // Every grace refusal below the pair's Buy number can be an
+                // earlier Buy-only bed click; the Nth and later ones cannot. So
+                // reaching N means bed skip's Buy arrived before the lift, and
+                // its Confirm went to a window that never opened. This holds
+                // however the bed loop ends, including the contested losses
+                // where the settle check never gets to look.
+                let replies = BED_SKIP_GRACE_REPLIES.fetch_add(1, Ordering::AcqRel) + 1;
+                let pair_buy_nth = BED_SKIP_PAIR_BUY_NTH.load(Ordering::Acquire);
+                if pair_buy_nth > 0 && replies >= pair_buy_nth {
+                    BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
+                    trip_bed_skip(
+                        &state,
+                        "Hypixel refused a Buy click sent after the pair as still in its grace period, so the pair reached it before the lift and its Confirm went to a window that never opened",
+                    );
+                }
                 // Hypixel rejected the buy click because the BIN is in its grace period,
                 // but slot 31 already shows gold_nugget (not a bed).  Keep clicking every
                 // 100 ms until the Confirm Purchase window opens — matches
@@ -3361,6 +3850,8 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
     // Increment the command generation counter so the GUI watchdog knows a new
     // command has started and should not auto-close windows from a previous command.
     state.command_generation.fetch_add(1, Ordering::SeqCst);
+    // A purchase arms the in-frame buy click below; any newer command ends it.
+    state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
 
     info!("Executing command: {:?}", command.command_type);
 
@@ -3384,6 +3875,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Send chat message to Minecraft
             info!("Sending chat message: {}", message);
             if message.starts_with('/') {
+                if is_viewauction_command(message) {
+                    // Arm the Idle auto-buy for the view this opens.
+                    *state.manual_viewauction_at.write() = Some(std::time::Instant::now());
+                }
                 send_chat_command(bot, message);
             } else {
                 bot.write_chat_packet(message);
@@ -3449,11 +3944,25 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Reset fast-buy flag before setting state to Purchasing.
             state.fast_buy_clicked.store(false, Ordering::Relaxed);
             state.escrow_seen.store(false, Ordering::Relaxed);
+            // No pre-click is out for this purchase yet. A `true` left by an
+            // earlier one whose Confirm window never opened (an early bed skip
+            // pair, a lost race) would make the Confirm Purchase handler hold
+            // back its click for this purchase.
+            state.skip_click_sent.store(false, Ordering::Relaxed);
+            reset_bed_skip_before_purchase();
 
             // Set state to purchasing
             *state.bot_state.write() = BotState::Purchasing;
+            // The view is at least one round trip away, so arming after the send
+            // cannot miss it.
+            state
+                .instant_buy
+                .store(INSTANT_BUY_AWAIT_VIEW, Ordering::Release);
 
             // ---- Fast-path purchase task ----
+            // Fallback for the in-frame click (`instant_buy_on_packet`), which
+            // normally claims `fast_buy_clicked` first, in the frame that
+            // delivers slot 31. This task then finds the claim and stops.
             // Spawn a task that waits on the ECS observer's window_open_notify
             // (fires during apply_deferred, 20-70ms BEFORE Event::Packet delivers
             // the OpenScreen event).  When the BIN Auction View opens, this task
@@ -3623,16 +4132,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_is_buy_order.write() = true;
             *state.bazaar_step.write() = BazaarStep::Initial;
 
-            // Use itemTag when available (skips search results page), else title-case itemName
-            let search_term = item_tag
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or_else(|| item_name.as_str());
-            let cmd = if item_tag.is_some() {
-                format!("/bz {}", search_term)
-            } else {
-                format!("/bz {}", crate::utils::to_title_case(search_term))
-            };
+            // Use itemTag when available (skips search results page), else the
+            // title-cased itemName without colour codes.
+            let cmd = format!(
+                "/bz {}",
+                crate::utils::bazaar_search_term(item_name, item_tag.as_deref())
+            );
             info!("Sending bazaar buy order command: {}", cmd);
             send_chat_command(bot, &cmd);
             *state.bot_state.write() = BotState::Bazaar;
@@ -3668,16 +4173,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_is_buy_order.write() = false;
             *state.bazaar_step.write() = BazaarStep::Initial;
 
-            // Use itemTag when available, else title-case itemName
-            let search_term = item_tag
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or_else(|| item_name.as_str());
-            let cmd = if item_tag.is_some() {
-                format!("/bz {}", search_term)
-            } else {
-                format!("/bz {}", crate::utils::to_title_case(search_term))
-            };
+            // Use itemTag when available, else the title-cased itemName without
+            // colour codes.
+            let cmd = format!(
+                "/bz {}",
+                crate::utils::bazaar_search_term(item_name, item_tag.as_deref())
+            );
             info!("Sending bazaar sell order command: {}", cmd);
             send_chat_command(bot, &cmd);
             *state.bot_state.write() = BotState::Bazaar;
@@ -3916,15 +4417,35 @@ async fn handle_window_interaction(
 
     let mut bot_state = *state.bot_state.read();
 
-    // Auto-buy: if a BIN Auction View opens while the bot is idle — e.g. the
-    // operator manually ran `/viewauction <uuid>` from the panel chat — promote to
-    // Purchasing so the standard buy flow below runs on it. Gated to Idle/GracePeriod
-    // so it never hijacks windows opened for claiming sold/purchased items (those run
-    // in ClaimingSold/ClaimingPurchased) or any other active workflow.
-    if matches!(bot_state, BotState::Idle | BotState::GracePeriod)
-        && (window_title.contains("BIN Auction View") || window_title.contains("Auction View"))
+    // Auto-buy: if a BIN Auction View opens while the bot is idle right after the
+    // operator ran `/viewauction <uuid>` by hand (panel, console, COFL execute),
+    // promote to Purchasing so the standard buy flow below runs on it.
+    //
+    // Being Idle is not enough on its own. On 2026-12-01 a claim clicked an
+    // expired auction, COFL's countdown dropped the bot to Idle 52 ms later, and
+    // the claim's own auction view opened while Idle and was "bought": slot 31
+    // collected the item, and the skip pre-click went to a confirm window that
+    // never opened. A 30-day Watchdog ban followed. So the view must follow a
+    // hand-sent `/viewauction`, and the arm is used up by the first view.
+    let is_auction_view =
+        window_title.contains("BIN Auction View") || window_title.contains("Auction View");
+    let manual_view = is_auction_view
+        && matches!(bot_state, BotState::Idle | BotState::GracePeriod)
         && !is_my_auctions_window_title(window_title)
+        && manual_viewauction_armed(
+            state.manual_viewauction_at.write().take(),
+            std::time::Instant::now(),
+        );
+    if is_auction_view
+        && matches!(bot_state, BotState::Idle | BotState::GracePeriod)
+        && !manual_view
     {
+        warn!(
+            "[AH] '{}' (window {}) opened while {:?} without a /viewauction asking for it, leaving it alone",
+            window_title, window_id, bot_state
+        );
+    }
+    if manual_view {
         info!(
             "[AH] Auto-buy: '{}' opened while {:?} — running buy flow on manually-opened auction",
             window_title, bot_state
@@ -3938,6 +4459,8 @@ async fn handle_window_interaction(
         *state.last_buy_via_bed.write() = None;
         state.fast_buy_clicked.store(false, Ordering::Relaxed);
         state.escrow_seen.store(false, Ordering::Relaxed);
+        state.skip_click_sent.store(false, Ordering::Relaxed);
+        reset_bed_skip_before_purchase();
         bot_state = BotState::Purchasing;
     }
 
@@ -4066,6 +4589,11 @@ async fn handle_window_interaction(
                     } else {
                         state.bed_spam_click_delay.max(1)
                     };
+                    // Bed skip's pair, while it is still to come.
+                    let mut bed_skip_plan: Option<BedSkipPlan> = None;
+                    // Bed skip's pair after its Confirm went out, until Hypixel
+                    // has had time to take it.
+                    let mut bed_skip_sent: Option<BedSkipSent> = None;
 
                     if state.bedtiming {
                         // Bedtiming mode: use COFL purchaseAt timing for bed auctions.
@@ -4087,16 +4615,25 @@ async fn handle_window_interaction(
                         } else {
                             state.bed_pre_click_ms
                         };
-                        // Convert the raw epoch-ms timestamp to a remaining-ms delta.
-                        let remaining_ms_from_purchase_at = state.pending_purchase_at_ms.read()
+                        // Signed ms from now until COFL's purchaseAt.
+                        let purchase_at_in_ms: Option<i64> = state
+                            .pending_purchase_at_ms
+                            .read()
                             .and_then(|purchase_at_ms| {
                                 let now_ms = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .ok()
                                     .map(|d| d.as_millis() as i64)?;
-                                let diff = purchase_at_ms - now_ms;
-                                if diff <= 0 { None } else { Some(diff as u64) }
-                            })
+                                Some(purchase_at_ms - now_ms)
+                            });
+                        // Only the millisecond purchaseAt can aim a Confirm click; the
+                        // bed's own "M:SS" countdown fallback below is whole seconds.
+                        if state.bed_skip {
+                            bed_skip_plan = plan_bed_skip(bot, purchase_at_in_ms);
+                        }
+                        // Convert to a remaining-ms delta.
+                        let remaining_ms_from_purchase_at = purchase_at_in_ms
+                            .and_then(|diff| if diff <= 0 { None } else { Some(diff as u64) })
                             // Fallback: COFL's `flip` message almost never carries a
                             // `purchaseAt`, so without this the bed branch has NO timing
                             // signal and degrades to reactive clicking (which loses the
@@ -4177,6 +4714,10 @@ async fn handle_window_interaction(
                     // ~5-clicks-per-500ms throttle budget.
                     let mut recent_clicks: std::collections::VecDeque<tokio::time::Instant> =
                         std::collections::VecDeque::with_capacity(CLICK_BUDGET);
+                    // Buy clicks sent for this purchase, so a grace-period reply
+                    // can be told from one sent after bed skip's pair.
+                    let mut bed_buys_sent: u32 = 0;
+                    BED_SKIP_GRACE_REPLIES.store(0, Ordering::Relaxed);
                     loop {
                         if tokio::time::Instant::now() >= bed_deadline {
                             warn!("[AH] Bed timing: grace period did not end — giving up");
@@ -4251,20 +4792,87 @@ async fn handle_window_interaction(
                                 {
                                     recent_clicks.pop_front();
                                 }
-                                // Fire at the 20ms burst cadence, but only while we still
-                                // have throttle budget left in the current 500ms window.
-                                let cadence_ok = last_bed_click.is_none_or(|t| {
-                                    now.duration_since(t)
-                                        >= tokio::time::Duration::from_millis(click_interval_ms)
-                                });
-                                let budget_ok = recent_clicks.len() < CLICK_BUDGET;
-                                if cadence_ok && budget_ok {
-                                    debug!("[AH] Bed timing: grace period active, pre-clicking slot 31");
-                                    if *state.last_window_id.read() == window_id {
-                                        send_raw_click(bot, window_id, 31);
+                                // Bed skip: the bed still being up this long after the
+                                // pair means the pair reached Hypixel before the lift, and
+                                // its Confirm went to a window that never opened.
+                                // `skip_click_sent` stays set: if this view is bought after
+                                // all, the Confirm Purchase handler then waits for the
+                                // escrow message instead of risking a second escrow.
+                                if let Some(sent) = bed_skip_sent.take_if(|s| now >= s.settle_until)
+                                {
+                                    trip_bed_skip(
+                                        state,
+                                        &format!(
+                                            "bed still up after the pair, its Confirm went to window {} which never opened",
+                                            sent.confirm_window
+                                        ),
+                                    );
+                                }
+                                if bed_skip_plan.take_if(|p| now >= p.send_at).is_some() {
+                                    // One pair, sent no matter how it goes: later bed clicks
+                                    // are Buy-only.
+                                    if recent_clicks.len() + 2 > CLICK_BUDGET {
+                                        info!("[AH] Bed skip: no click budget left for the pair, Buy clicks only");
+                                    } else if *state.last_window_id.read() == window_id {
+                                        // No threshold from a pair that did not send.
+                                        BED_SKIP_PAIR_BUY_NTH.store(0, Ordering::Relaxed);
+                                        match send_bed_skip_pair(bot, state, window_id) {
+                                            Some((buy_sent, confirm_sent)) => {
+                                                if buy_sent {
+                                                    last_bed_click = Some(now);
+                                                    recent_clicks.push_back(now);
+                                                    bed_buys_sent += 1;
+                                                }
+                                                if confirm_sent {
+                                                    recent_clicks.push_back(now);
+                                                    let confirm_window = next_container_id(window_id);
+                                                    // Only the Nth reply on can be the
+                                                    // pair's Buy (or a click after it);
+                                                    // the N-1 before it are not.
+                                                    BED_SKIP_PAIR_BUY_NTH
+                                                        .store(bed_buys_sent, Ordering::Release);
+                                                    info!(
+                                                        "[AH] Bed skip: Buy + Confirm pair sent (confirm on window {})",
+                                                        confirm_window
+                                                    );
+                                                    bed_skip_sent = Some(BedSkipSent {
+                                                        settle_until: bed_skip_settle_after_send(
+                                                            now,
+                                                        ),
+                                                        confirm_window,
+                                                    });
+                                                } else {
+                                                    // BED_SKIP_PAIR is unset, so the
+                                                    // handler clicks this window itself.
+                                                    info!("[AH] Bed skip: the Confirm pre-click did not go out, Confirm Purchase will click it");
+                                                }
+                                            }
+                                            None => debug!(
+                                                "[AH] Bed skip: view {} no longer open, pair not sent",
+                                                window_id
+                                            ),
+                                        }
                                     }
-                                    last_bed_click = Some(now);
-                                    recent_clicks.push_back(now);
+                                } else {
+                                    // Fire at the 20ms burst cadence, but only while we still
+                                    // have throttle budget left in the current 500ms window,
+                                    // keeping two clicks of it for a bed skip pair to come.
+                                    let reserved = if bed_skip_plan.is_some() { 2 } else { 0 };
+                                    let cadence_ok = last_bed_click.is_none_or(|t| {
+                                        now.duration_since(t)
+                                            >= tokio::time::Duration::from_millis(click_interval_ms)
+                                    });
+                                    let budget_ok = recent_clicks.len() + reserved < CLICK_BUDGET;
+                                    if cadence_ok && budget_ok {
+                                        debug!("[AH] Bed timing: grace period active, pre-clicking slot 31");
+                                        if *state.last_window_id.read() == window_id
+                                            && send_raw_click(bot, window_id, 31)
+                                        {
+                                            bed_buys_sent += 1;
+                                        }
+                                        last_bed_click = Some(now);
+                                        recent_clicks.push_back(now);
+                                    }
                                 }
                             } else {
                                 debug!(
@@ -4288,8 +4896,14 @@ async fn handle_window_interaction(
                                 return;
                             }
                         }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(DETECT_POLL_MS))
-                            .await;
+                        // Wake for a bed skip pair on time, not up to one poll late.
+                        let now = tokio::time::Instant::now();
+                        let poll_until = now + tokio::time::Duration::from_millis(DETECT_POLL_MS);
+                        let wake_at = match bed_skip_plan {
+                            Some(p) if p.send_at > now => p.send_at.min(poll_until),
+                            _ => poll_until,
+                        };
+                        tokio::time::sleep_until(wake_at).await;
                     }
                 } else if slot_31_kind.contains("gold_nugget") {
                     // ---- Buyable auction (SAFE: gold_nugget confirmed) ----
@@ -4315,18 +4929,15 @@ async fn handle_window_interaction(
                         // Buy click on the confirmed window/slot 31.
                         send_raw_click(bot, window_id, 31);
 
-                        if state.skip {
-                            // Same-burst click-ahead (gold_nugget present ⇒ the buy
-                            // click opens the confirm window). Lands an RTT early when
-                            // the server opens the window in time; otherwise the
-                            // Confirm Purchase handler clicks on window-open.
-                            let next_wid = next_container_id(window_id);
-                            info!("[AH] Skip: pre-clicking confirm slot 11 on window {} (same burst, fallback)", next_wid);
-                            let pre_clicked = send_raw_click(bot, next_wid, 11);
-                            state.skip_click_sent.store(pre_clicked, Ordering::Relaxed);
-                        } else {
-                            info!("[AH] gold_nugget confirmed — buy click sent (fallback)");
-                        }
+                        // No skip pre-click on this path. A gold_nugget in slot 31
+                        // does not promise a confirm window: on your own auction it
+                        // is "Collect", which closes the view instead, and a sold-out
+                        // auction closes it too. The pre-click then lands in a
+                        // container that never existed, the click that preceded the
+                        // 2026-12-01 Watchdog ban. The Confirm Purchase handler
+                        // clicks slot 11 once the window really opens.
+                        state.skip_click_sent.store(false, Ordering::Relaxed);
+                        info!("[AH] gold_nugget confirmed — buy click sent (fallback)");
                     }
                 } else if !slot_31_kind.contains("air") {
                     // ---- Non-buyable auction ----
@@ -4393,15 +5004,23 @@ async fn handle_window_interaction(
                 // vanilla client produces. So: one click, then wait for the server
                 // to close the window.
                 let skip_was_sent = state.skip_click_sent.swap(false, Ordering::Relaxed);
+                let bed_skip_pair_sent_at = BED_SKIP_PAIR.lock().take();
                 if !skip_was_sent {
                     send_raw_click(bot, window_id, 11);
                 }
 
                 let opened_at = tokio::time::Instant::now();
-                let settle_deadline =
-                    opened_at + tokio::time::Duration::from_millis(CONFIRM_PURCHASE_SETTLE_MS);
-                let preclick_miss_at =
-                    opened_at + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS);
+                let preclick_miss_at = confirm_miss_at(
+                    opened_at,
+                    bed_skip_pair_sent_at.map(bed_skip_pair_confirm_due),
+                );
+                // Keep the 250 ms of poll time after the miss deadline, so a pair
+                // that pushed it out can still be topped up by the one click.
+                let settle_deadline = (opened_at
+                    + tokio::time::Duration::from_millis(CONFIRM_PURCHASE_SETTLE_MS))
+                .max(
+                    preclick_miss_at + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS),
+                );
                 let mut reactive_click_sent = !skip_was_sent;
                 while state.handlers.current_window_id() == Some(window_id)
                     && tokio::time::Instant::now() < settle_deadline
@@ -4420,6 +5039,16 @@ async fn handle_window_interaction(
                         );
                         send_raw_click(bot, window_id, 11);
                         reactive_click_sent = true;
+                        // A bed skip pair's Confirm lands one trip after it was
+                        // sent, and that wait is in `preclick_miss_at`: needing
+                        // this click means the pair's Buy was refused before the
+                        // lift, so the pair reached Hypixel before it.
+                        if bed_skip_pair_sent_at.is_some() {
+                            trip_bed_skip(
+                                state,
+                                "the pair's Confirm never landed, so the pair came before the bed lifted",
+                            );
+                        }
                     }
                     tokio::time::sleep(tokio::time::Duration::from_millis(CONFIRM_POLL_MS)).await;
                 }
@@ -7857,18 +8486,34 @@ async fn click_window_slot(
     send_raw_click(bot, window_id, slot);
 }
 
+/// Apply the vanilla chat-box rules to an outgoing command, logging when that
+/// changed it: the caller handed over text a real client cannot send, which
+/// Hypixel answers with an "Illegal characters in chat" kick.
+fn vanilla_command(content: &str) -> String {
+    let clean = crate::utils::vanilla_chat_text(content);
+    if clean != content {
+        warn!(
+            "[Chat] Rewrote {:?} to {:?}: a vanilla client cannot send that text",
+            content, clean
+        );
+    }
+    clean
+}
+
 /// Send a chat command via `write_packet(ServerboundChatCommand)`, which uses
 /// the ECS trigger/observer path.  This is fine for non-critical commands.
 ///
 /// `content` should include the leading `/` (e.g. `"/viewauction <uuid>"`).
 /// The function strips it before putting the command string into the packet.
+/// Text a vanilla client cannot send (`§`, control characters) is removed first.
 fn send_chat_command(bot: &Client, content: &str) {
+    let content = vanilla_command(content);
     let command = content.strip_prefix('/').unwrap_or_else(|| {
         debug!(
             "send_chat_command called without leading '/' — sending as-is: {}",
             content
         );
-        content
+        content.as_str()
     });
     // azalea drops a game packet outside game state and logs it under its own
     // (muted) target. Say so here: the caller believes the command went out.
@@ -7989,12 +8634,13 @@ fn send_ping_request(bot: &Client) {
 }
 
 fn send_raw_chat_command(bot: &Client, content: &str) {
+    let content = vanilla_command(content);
     let command = content.strip_prefix('/').unwrap_or_else(|| {
         debug!(
             "send_raw_chat_command called without leading '/' — sending as-is: {}",
             content
         );
-        content
+        content.as_str()
     });
     let cmd_packet = ServerboundChatCommand {
         command: command.to_string(),
@@ -8106,10 +8752,10 @@ fn bed_window_change(open_id: i32, bed_window: u8) -> Option<BedWindowChange> {
 /// from the server's state of the open menu, and predicts nothing.
 ///
 /// Returns `None` before the inventory exists (before login), which falls
-/// back to the legacy packet shape. The ECS guard is released on return, so
-/// the caller can lock the world and the connection afterwards.
+/// back to the legacy packet shape.
 fn predicted_left_click(
-    bot: &Client,
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
     window_id: u8,
     slot: i16,
 ) -> Option<azalea_client::inventory::PredictedClick> {
@@ -8118,41 +8764,40 @@ fn predicted_left_click(
     use azalea_inventory::operations::{ClickOperation, PickupClick};
     use azalea_inventory::ItemStack;
 
-    bot.query_self::<(&Inventory, Option<&mut ClickPrediction>), _>(|(inventory, prediction)| {
-        match prediction {
-            Some(mut prediction) if inventory.id == window_id as i32 => predict_click(
-                inventory,
-                &mut prediction,
-                &ClickOperation::Pickup(PickupClick::Left {
-                    slot: Some(slot as u16),
-                }),
-                &Default::default(),
-            ),
-            _ => {
-                let clicked = inventory
-                    .menu()
-                    .slots()
-                    .get(slot as usize)
-                    .cloned()
-                    .unwrap_or(ItemStack::Empty);
-                let pickup = matches!(inventory.carried, ItemStack::Empty) && clicked.is_present();
-                PredictedClick {
-                    state_id: inventory.state_id,
-                    changed_slots: if pickup {
-                        vec![(slot as u16, ItemStack::Empty)]
-                    } else {
-                        Vec::new()
-                    },
-                    carried: if pickup {
-                        clicked
-                    } else {
-                        inventory.carried.clone()
-                    },
-                }
+    let mut query = ecs.query::<(&Inventory, Option<&mut ClickPrediction>)>();
+    let (inventory, prediction) = query.get_mut(ecs, entity).ok()?;
+    Some(match prediction {
+        Some(mut prediction) if inventory.id == window_id as i32 => predict_click(
+            inventory,
+            &mut prediction,
+            &ClickOperation::Pickup(PickupClick::Left {
+                slot: Some(slot as u16),
+            }),
+            &Default::default(),
+        ),
+        _ => {
+            let clicked = inventory
+                .menu()
+                .slots()
+                .get(slot as usize)
+                .cloned()
+                .unwrap_or(ItemStack::Empty);
+            let pickup = matches!(inventory.carried, ItemStack::Empty) && clicked.is_present();
+            PredictedClick {
+                state_id: inventory.state_id,
+                changed_slots: if pickup {
+                    vec![(slot as u16, ItemStack::Empty)]
+                } else {
+                    Vec::new()
+                },
+                carried: if pickup {
+                    clicked
+                } else {
+                    inventory.carried.clone()
+                },
             }
         }
     })
-    .ok()
 }
 
 /// Monotonic milliseconds since process start.
@@ -8269,25 +8914,69 @@ fn click_gate(window_id: u8, slot: i16) -> bool {
 /// `HashedStack::from_item_stack`: vanilla hashes the patch after dropping
 /// entries equal to the item's defaults, azalea hashes the raw wire patch.
 ///
-/// Returns `true` when the click went out. `false` only when an opt-in spacing
-/// floor (`BAF_CLICK_GAP_MS`, off by default) suppressed it.
+/// Returns `true` when the click went out. `false` when an opt-in spacing
+/// floor (`BAF_CLICK_GAP_MS`, off by default) suppressed it, or there is no
+/// in-game connection.
+///
+/// Takes the ECS lock once for the whole click ([`write_click`]); it used to
+/// take it four times, and each one waited for the running frame to finish.
 fn send_raw_click(bot: &Client, window_id: u8, slot: i16) -> bool {
+    let result = write_click(&mut bot.ecs.write(), bot.entity, window_id, slot);
+    report_click(window_id, slot, result)
+}
+
+/// Why [`write_click`] did not send a click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickNotSent {
+    /// The opt-in spacing floor suppressed it.
+    Gated,
+    /// The connection is not in the game protocol state.
+    NotInGame,
+    /// No connection, or no registries to hash the items with.
+    Unavailable,
+}
+
+/// Build a vanilla-shaped left click on `slot` of `window_id` from the client
+/// state in `ecs` and queue it on the connection, all under one borrow of the
+/// world. Callers either hold the ECS lock ([`send_raw_click`]) or run inside
+/// the frame ([`instant_buy_on_packet`]). It does not log on success, so the
+/// caller can queue several clicks before paying for log output
+/// ([`report_click`]).
+///
+/// Returns the state id echoed in the packet.
+fn write_click(
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    window_id: u8,
+    slot: i16,
+) -> Result<u32, ClickNotSent> {
+    use azalea_client::local_player::WorldHolder;
     use azalea_protocol::packets::game::s_container_click::{
         HashedStack, ServerboundContainerClick,
     };
 
+    // Before the gate and the prediction, so a click that cannot go out
+    // neither counts as sent nor moves the predicted slots.
+    match ecs.get::<RawConnection>(entity) {
+        None => return Err(ClickNotSent::Unavailable),
+        Some(conn) if !raw_game_write_allowed(conn.state, "click") => {
+            return Err(ClickNotSent::NotInGame)
+        }
+        Some(_) => {}
+    }
+
     if !click_gate(window_id, slot) {
-        return false;
+        return Err(ClickNotSent::Gated);
     }
 
     let prediction = if *LEGACY_CLICK_SHAPE {
         None
     } else {
-        predicted_left_click(bot, window_id, slot)
+        predicted_left_click(ecs, entity, window_id, slot)
     };
     // Echoed into the packet and logged, so a stale azalea-tracked state_id is
     // visible in the log instead of being an invisible assumption.
-    let echoed_state_id = prediction.as_ref().map(|p| p.state_id).unwrap_or(0);
+    let echoed_state_id = prediction.as_ref().map_or(0, |p| p.state_id);
 
     let packet = match prediction {
         None => ServerboundContainerClick {
@@ -8299,56 +8988,70 @@ fn send_raw_click(bot: &Client, window_id: u8, slot: i16) -> bool {
             changed_slots: Default::default(),
             carried_item: HashedStack(None),
         },
-        Some(click) => match bot.with_registry_holder(|reg| ServerboundContainerClick {
-            container_id: window_id as i32,
-            state_id: click.state_id,
-            slot_num: slot,
-            button_num: 0,
-            click_type: ClickType::Pickup,
-            changed_slots: click
-                .changed_slots
-                .iter()
-                .map(|(index, item)| (*index, vanilla_stack::hashed_stack(item, reg)))
-                .collect(),
-            carried_item: vanilla_stack::hashed_stack(&click.carried, reg),
-        }) {
-            Ok(packet) => packet,
-            Err(error) => {
-                error!("Cannot build click without the active registry holder: {error}");
-                return false;
+        Some(click) => {
+            let Some(world_holder) = ecs.get::<WorldHolder>(entity) else {
+                error!("Cannot build click without the active registry holder");
+                return Err(ClickNotSent::Unavailable);
+            };
+            let world = world_holder.shared.read();
+            let reg = &world.registries;
+            ServerboundContainerClick {
+                container_id: window_id as i32,
+                state_id: click.state_id,
+                slot_num: slot,
+                button_num: 0,
+                click_type: ClickType::Pickup,
+                changed_slots: click
+                    .changed_slots
+                    .iter()
+                    .map(|(index, item)| (*index, vanilla_stack::hashed_stack(item, reg)))
+                    .collect(),
+                carried_item: vanilla_stack::hashed_stack(&click.carried, reg),
             }
-        },
+        }
     };
-    let in_game = std::cell::Cell::new(true);
-    if let Err(error) = bot.with_raw_connection_mut(|mut raw_conn| {
-        if !raw_game_write_allowed(raw_conn.state, "click") {
-            in_game.set(false);
-            return;
-        }
-        if let Err(e) = raw_conn.write(packet) {
-            error!(
-                "raw click write failed (window {} slot {}): {e}",
-                window_id, slot
-            );
-        }
-    }) {
-        error!("Cannot send raw click without an active connection: {error}");
-        return false;
-    }
-    if !in_game.get() {
-        warn!(
-            "Not clicking slot {} in window {}: the connection left game state",
-            slot, window_id
+
+    let Some(mut conn) = ecs.get_mut::<RawConnection>(entity) else {
+        return Err(ClickNotSent::Unavailable);
+    };
+    if let Err(e) = conn.write(packet) {
+        error!(
+            "raw click write failed (window {} slot {}): {e}",
+            window_id, slot
         );
-        return false;
     }
-    // If azalea's tracked state_id is itself always 0, the echo is cosmetic and
-    // the desync signal lives somewhere else.
-    info!(
-        "Raw-clicked slot {} in window {} (state_id {})",
-        slot, window_id, echoed_state_id
-    );
-    true
+    Ok(echoed_state_id)
+}
+
+/// Log the outcome of a [`write_click`]; `true` when the click went out.
+fn report_click(window_id: u8, slot: i16, result: Result<u32, ClickNotSent>) -> bool {
+    match result {
+        Ok(state_id) => {
+            // If azalea's tracked state_id is itself always 0, the echo is
+            // cosmetic and the desync signal lives somewhere else.
+            info!(
+                "Raw-clicked slot {} in window {} (state_id {})",
+                slot, window_id, state_id
+            );
+            true
+        }
+        // click_gate already logged it.
+        Err(ClickNotSent::Gated) => false,
+        Err(ClickNotSent::NotInGame) => {
+            warn!(
+                "Not clicking slot {} in window {}: the connection left game state",
+                slot, window_id
+            );
+            false
+        }
+        Err(ClickNotSent::Unavailable) => {
+            error!(
+                "Cannot send raw click on slot {} in window {} without an active connection",
+                slot, window_id
+            );
+            false
+        }
+    }
 }
 
 // ═══════════════════════════ Drill part-out ═══════════════════════════
@@ -9704,6 +10407,228 @@ mod tests {
         assert_eq!(super::next_container_id(100), 1);
         // Defensive: anything above 100 also restarts at 1.
         assert_eq!(super::next_container_id(255), 1);
+    }
+
+    #[test]
+    fn bed_skip_pair_goes_out_after_purchase_at_never_before() {
+        use super::{bed_skip_send_in_ms, BED_SKIP_AFTER_PURCHASE_AT_MS, BED_SKIP_MAX_AHEAD_MS};
+        assert_eq!(
+            bed_skip_send_in_ms(1_000),
+            Some(1_000 + BED_SKIP_AFTER_PURCHASE_AT_MS)
+        );
+        assert_eq!(
+            bed_skip_send_in_ms(1),
+            Some(1 + BED_SKIP_AFTER_PURCHASE_AT_MS)
+        );
+        // A bed still up at or after purchaseAt: the timestamp or this clock is
+        // off, so no Confirm pre-click is aimed with it.
+        assert_eq!(bed_skip_send_in_ms(0), None);
+        assert_eq!(bed_skip_send_in_ms(-40), None);
+        assert_eq!(bed_skip_send_in_ms(i64::MIN), None);
+        // A garbage far-future purchaseAt can't overflow the send instant.
+        assert_eq!(
+            bed_skip_send_in_ms(BED_SKIP_MAX_AHEAD_MS as i64),
+            Some(BED_SKIP_MAX_AHEAD_MS + BED_SKIP_AFTER_PURCHASE_AT_MS)
+        );
+        assert_eq!(bed_skip_send_in_ms(BED_SKIP_MAX_AHEAD_MS as i64 + 1), None);
+        assert_eq!(bed_skip_send_in_ms(i64::MAX), None);
+    }
+
+    #[test]
+    fn bed_skip_needs_purchase_at_to_agree_with_the_bed_countdown() {
+        use super::purchase_at_matches_countdown;
+        // No readable countdown does not veto.
+        assert!(purchase_at_matches_countdown(42_000, None));
+        // "0:42" with purchaseAt 42.4 s or 41.2 s away: whole-second rounding.
+        assert!(purchase_at_matches_countdown(42_400, Some(42)));
+        assert!(purchase_at_matches_countdown(41_200, Some(42)));
+        // Right at the tolerance either way.
+        assert!(purchase_at_matches_countdown(43_500, Some(42)));
+        assert!(purchase_at_matches_countdown(40_500, Some(42)));
+        // A purchaseAt (or clock) off by seconds is not trusted.
+        assert!(!purchase_at_matches_countdown(43_501, Some(42)));
+        assert!(!purchase_at_matches_countdown(10_000, Some(42)));
+        assert!(!purchase_at_matches_countdown(42_000, Some(5)));
+    }
+
+    #[test]
+    fn bed_skip_waits_two_round_trips_and_a_margin_before_calling_a_miss() {
+        use super::bed_skip_settle_ms;
+        assert_eq!(bed_skip_settle_ms(0), 1_000);
+        assert_eq!(bed_skip_settle_ms(5), 1_010);
+        assert_eq!(bed_skip_settle_ms(150), 1_300);
+        // The Confirm Purchase handler waits this out before its reactive click,
+        // so it stays near two round trips.
+        assert!(bed_skip_settle_ms(150) < 1_500);
+        assert_eq!(bed_skip_settle_ms(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn confirm_miss_waits_one_trip_for_a_bed_skip_pair_still_in_flight() {
+        use super::{
+            bed_skip_pair_confirm_due, bed_skip_settle_after_send, confirm_miss_at,
+            BED_SKIP_DEFAULT_RTT_MS, CONFIRM_PRECLICK_MISS_MS,
+        };
+        let opened = tokio::time::Instant::now();
+        let base = opened + tokio::time::Duration::from_millis(CONFIRM_PRECLICK_MISS_MS);
+        // No pair: unchanged from the nugget pre-click rule.
+        assert_eq!(confirm_miss_at(opened, None), base);
+        // The pair's Confirm rides with its refused Buy, so it is applied at
+        // most one trip after the pair was sent: the bound is exactly that,
+        // plus the miss margin, and the reactive click is held to it. Not to the
+        // trip's settle window, which is generous on purpose.
+        let sent = opened - tokio::time::Duration::from_millis(100);
+        let due = bed_skip_pair_confirm_due(sent);
+        // Never sooner than one trip plus the miss margin; a live ping only
+        // pushes it out.
+        assert!(
+            due.duration_since(sent)
+                >= tokio::time::Duration::from_millis(
+                    BED_SKIP_DEFAULT_RTT_MS + CONFIRM_PRECLICK_MISS_MS
+                )
+        );
+        assert_eq!(confirm_miss_at(opened, Some(due)), due);
+        assert!(due > opened, "a pair sent 100 ms ago can still land");
+        assert!(
+            due < bed_skip_settle_after_send(sent),
+            "the handler's bound must be tighter than the trip's settle window"
+        );
+        // Past one trip the pair has resolved either way: back to the base.
+        let old = opened - tokio::time::Duration::from_secs(30);
+        assert_eq!(
+            confirm_miss_at(opened, Some(bed_skip_pair_confirm_due(old))),
+            base
+        );
+    }
+
+    #[test]
+    fn instant_buy_takes_the_first_auction_view_then_reads_its_slot_31() {
+        use super::{instant_buy_step, InstantBuyStep, INSTANT_BUY_AWAIT_VIEW, INSTANT_BUY_OFF};
+        use azalea::registry::builtin::MenuKind;
+        use azalea_chat::FormattedText;
+        use azalea_inventory::ItemStack;
+        use azalea_protocol::packets::game::{
+            c_container_close::ClientboundContainerClose,
+            c_container_set_content::ClientboundContainerSetContent,
+            c_container_set_slot::ClientboundContainerSetSlot,
+            c_open_screen::ClientboundOpenScreen, ClientboundGamePacket as P,
+        };
+
+        let open = |container_id| {
+            P::OpenScreen(ClientboundOpenScreen {
+                container_id,
+                menu_type: MenuKind::Generic9x6,
+                title: FormattedText::from("ignored, the title closure decides"),
+            })
+        };
+        let content = |container_id| {
+            P::ContainerSetContent(ClientboundContainerSetContent {
+                container_id,
+                state_id: 1,
+                items: Vec::new(),
+                carried_item: ItemStack::Empty,
+            })
+        };
+        let set_slot = |container_id, slot| {
+            P::ContainerSetSlot(ClientboundContainerSetSlot {
+                container_id,
+                state_id: 2,
+                slot,
+                item_stack: ItemStack::Empty,
+            })
+        };
+        let close = P::ContainerClose(ClientboundContainerClose { container_id: 12 });
+        let step = |stage, packet: &P, title: &str| {
+            let title = title.to_string();
+            instant_buy_step(stage, packet, move |_| title)
+        };
+        let bin_view = "BIN Auction View";
+
+        // Not armed: nothing is ours.
+        assert_eq!(
+            step(INSTANT_BUY_OFF, &open(12), bin_view),
+            InstantBuyStep::Ignore
+        );
+        assert_eq!(
+            step(INSTANT_BUY_OFF, &content(12), bin_view),
+            InstantBuyStep::Ignore
+        );
+
+        // Armed: the first window decides.
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(12), bin_view),
+            InstantBuyStep::AwaitSlot(12)
+        );
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(12), "Auction View"),
+            InstantBuyStep::AwaitSlot(12)
+        );
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(12), "Auction House"),
+            InstantBuyStep::Disarm
+        );
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &open(0), bin_view),
+            InstantBuyStep::Disarm
+        );
+        // Slot data before the view opened is someone else's.
+        assert_eq!(
+            step(INSTANT_BUY_AWAIT_VIEW, &content(12), bin_view),
+            InstantBuyStep::Ignore
+        );
+
+        // The view is open: only its own content and its slot 31 count.
+        assert_eq!(
+            step(12, &content(12), bin_view),
+            InstantBuyStep::ReadSlot(12)
+        );
+        assert_eq!(
+            step(12, &set_slot(12, 31), bin_view),
+            InstantBuyStep::ReadSlot(12)
+        );
+        assert_eq!(
+            step(12, &set_slot(12, 30), bin_view),
+            InstantBuyStep::Ignore
+        );
+        assert_eq!(step(12, &content(13), bin_view), InstantBuyStep::Ignore);
+        assert_eq!(step(12, &set_slot(0, 31), bin_view), InstantBuyStep::Ignore);
+        // A second window or a close before slot 31 arrived ends it.
+        assert_eq!(step(12, &open(13), bin_view), InstantBuyStep::Disarm);
+        assert_eq!(step(12, &close, bin_view), InstantBuyStep::Disarm);
+
+        // The title is only parsed for an OpenScreen.
+        assert_eq!(
+            instant_buy_step(12, &content(12), |_| unreachable!("title parsed")),
+            InstantBuyStep::ReadSlot(12)
+        );
+    }
+
+    #[test]
+    fn only_a_hand_sent_viewauction_arms_the_idle_auto_buy() {
+        use super::is_viewauction_command as is_view;
+        assert!(is_view("/viewauction fbec42c4675540d589ee28345f6cb515"));
+        assert!(is_view("/ViewAuction fbec42c4675540d589ee28345f6cb515"));
+        assert!(is_view("  /viewauction abc"));
+        assert!(!is_view("/viewauction"));
+        assert!(!is_view("/ah"));
+        assert!(!is_view("/viewauctions abc"));
+        assert!(!is_view("/tip SuburbanCelery smash"));
+        assert!(!is_view("/bz §cred Gift"));
+    }
+
+    /// Live 2026-12-01 05:44:37: a claim's own expired-auction view opened while
+    /// Idle with no `/viewauction` behind it and was run through the buy flow.
+    #[test]
+    fn idle_auction_view_needs_a_recent_viewauction() {
+        use super::{manual_viewauction_armed as armed, MANUAL_VIEWAUCTION_TTL};
+        let now = std::time::Instant::now();
+        assert!(!armed(None, now), "nothing armed: a claim or stray view");
+        assert!(armed(Some(now), now));
+        assert!(armed(Some(now - MANUAL_VIEWAUCTION_TTL), now));
+        assert!(!armed(
+            Some(now - MANUAL_VIEWAUCTION_TTL - std::time::Duration::from_millis(1)),
+            now
+        ));
     }
 
     /// Live 2026-11-16 02:03:22: the third bed click on window 9 opened
