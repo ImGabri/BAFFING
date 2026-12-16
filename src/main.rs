@@ -664,12 +664,18 @@ async fn main() -> Result<()> {
     // has started (search for "wait out the remaining rest break"). The panel
     // must stay reachable for the whole break: the break is a full process
     // restart, and a panel that dies for hours with the bot is exactly what it
-    // exists to prevent. Here we only read how long is left (before deleting
-    // the marker) and clear the marker.
+    // exists to prevent. Here we only read how long is left.
+    //
+    // A marker for an unfinished break stays on disk until the wait is over.
+    // Deleting it here meant any restart during the break (`baf restart`, an
+    // update, a crash, a reboot) forgot the break and logged straight in.
+    // Finished breaks and markers of another account are removed right away.
     let pending_break_secs = pending_rest_break_secs(&ingame_name);
     let pending_maintenance =
         pending_break_secs.is_some() && pending_break_is_maintenance(&ingame_name);
-    clear_rest_break_marker();
+    if pending_break_secs.is_none() {
+        clear_rest_break_marker();
+    }
 
     info!(
         "Configuration loaded for player: {} (account {}/{})",
@@ -1512,6 +1518,11 @@ async fn main() -> Result<()> {
         if let Some(url) = config.active_webhook_url() {
             frikadellen_baf::webhook::send_webhook_rest_break_end(&ingame_name, url).await;
         }
+    }
+
+    // The break has been served in full: only now may the marker go.
+    if pending_break_secs.is_some() {
+        clear_rest_break_marker();
     }
 
     // Drop flips that piled up while the process was offline for a rest break.
