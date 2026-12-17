@@ -1029,6 +1029,9 @@ pub struct BotClient {
     /// competitive enough").  Cleared before each confirm-click so only the
     /// response to the *current* placement attempt is captured.
     bazaar_order_rejected: Arc<AtomicBool>,
+    /// ManageOrders has clicked an order and is waiting for the outcome. An AH
+    /// buy may interrupt the command only while this is false.
+    order_click_in_flight: Arc<AtomicBool>,
     /// Cached player-inventory JSON (serialised Window object).
     /// Updated on every ContainerSetContent / ContainerSetSlot for the player
     /// inventory window (id 0) so that getInventory can be answered instantly,
@@ -1195,6 +1198,8 @@ pub enum BotEvent {
     /// The tracker should remove any orders not in this list.
     BazaarOrdersSnapshot {
         ingame_orders: Vec<(String, bool, u64, f64)>,
+        /// Orders in the window that were waiting to be claimed.
+        claimable: usize,
     },
     /// "You cannot view this auction!" was received — no active booster cookie.
     /// The bot cannot function; the user must manually buy a cookie.
@@ -1229,6 +1234,7 @@ impl BotClient {
             auction_slot_blocked: Arc::new(AtomicBool::new(false)),
             auction_stuck_item_retries: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             bazaar_order_rejected: Arc::new(AtomicBool::new(false)),
+            order_click_in_flight: Arc::new(AtomicBool::new(false)),
             cached_inventory_json: Arc::new(RwLock::new(None)),
             auto_cookie_hours: Arc::new(RwLock::new(0)),
             bedtiming: false,
@@ -1342,6 +1348,7 @@ impl BotClient {
             auction_at_limit: self.auction_at_limit.clone(),
             auction_slot_blocked: self.auction_slot_blocked.clone(),
             bazaar_order_rejected: self.bazaar_order_rejected.clone(),
+            order_click_in_flight: self.order_click_in_flight.clone(),
             purchase_start_time: self.purchase_start_time.clone(),
             bin_view_open_time: self.bin_view_open_time.clone(),
             last_buy_speed_ms: Arc::new(RwLock::new(None)),
@@ -1697,6 +1704,11 @@ impl BotClient {
     /// Returns true if the bazaar order limit has been hit and not yet cleared.
     pub fn is_bazaar_at_limit(&self) -> bool {
         self.bazaar_at_limit.load(Ordering::Relaxed)
+    }
+
+    /// True while ManageOrders is in the middle of claiming or cancelling.
+    pub fn is_order_click_in_flight(&self) -> bool {
+        self.order_click_in_flight.load(Ordering::Acquire)
     }
 
     /// Returns true if the bazaar daily sell value limit has been hit.
@@ -2090,6 +2102,8 @@ pub struct BotClientState {
     /// competitive enough").  Cleared before each confirm-click so only the
     /// response to the *current* placement attempt is captured.
     pub bazaar_order_rejected: Arc<AtomicBool>,
+    /// See `BotClient::order_click_in_flight`.
+    pub order_click_in_flight: Arc<AtomicBool>,
     /// Time when /viewauction was sent. Used for internal timing diagnostics.
     /// Shared with `BotClient` so main.rs can set it when the flip arrives.
     pub purchase_start_time: Arc<RwLock<Option<std::time::Instant>>>,
@@ -2304,6 +2318,7 @@ impl Default for BotClientState {
             auction_at_limit: Arc::new(AtomicBool::new(false)),
             auction_slot_blocked: Arc::new(AtomicBool::new(false)),
             bazaar_order_rejected: Arc::new(AtomicBool::new(false)),
+            order_click_in_flight: Arc::new(AtomicBool::new(false)),
             purchase_start_time: Arc::new(RwLock::new(None)),
             bin_view_open_time: Arc::new(RwLock::new(None)),
             last_buy_speed_ms: Arc::new(RwLock::new(None)),
@@ -3655,9 +3670,23 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         // Line 1 is the typed value, lines 2-4 echo what Hypixel
                         // pre-filled, exactly what vanilla's SignEditScreen sends.
                         let lines = sign_text::update_lines(pos, slot, text_to_write);
-                        info!("[Bazaar] Sign lines sent: {:?}", lines);
-                        let packet = ServerboundSignUpdate { pos, slot, lines };
-                        bot.write_packet(packet);
+                        // Typing takes a moment. Spawned so packet handling is not
+                        // held up, and dropped if an AH buy took over meanwhile.
+                        let bot = bot.clone();
+                        let state = state.clone();
+                        let generation = state.command_generation.load(Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(human_pause(BAZAAR_SIGN_PAUSE_MS)).await;
+                            if *state.bot_state.read() != BotState::Bazaar
+                                || state.command_generation.load(Ordering::SeqCst) != generation
+                            {
+                                debug!("[Bazaar] Sign abandoned: another command took over");
+                                return;
+                            }
+                            info!("[Bazaar] Sign lines sent: {:?}", lines);
+                            let packet = ServerboundSignUpdate { pos, slot, lines };
+                            bot.write_packet(packet);
+                        });
                     } else if bot_state == BotState::Selling {
                         // Auction sign handler — matches TypeScript's setAuctionDuration and
                         // bot._client.once('open_sign_entity') for price in sellHandler.ts
@@ -4352,6 +4381,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 }
             }
             *state.manage_orders_cancelled.write() = 0;
+            state.order_click_in_flight.store(false, Ordering::Release);
             // NOTE: inventory_full is intentionally NOT cleared here.  Clearing
             // it caused a tight loop where ManageOrders would reset the flag,
             // try to collect a BUY order, fail ("no space"), re-set the flag,
@@ -5233,7 +5263,7 @@ async fn handle_window_interaction(
 
                 if let Some(i) = order_button_slot {
                     // Final guard before clicking — reject if a newer window has taken over.
-                    if *state.last_window_id.read() != window_id {
+                    if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
                         debug!(
                             "[Bazaar] Window {} superseded before order-button click, aborting",
                             window_id
@@ -5245,7 +5275,6 @@ async fn handle_window_interaction(
                         order_btn_name, i
                     );
                     *state.bazaar_step.write() = BazaarStep::SelectOrderType;
-                    // Click the instant the button is detected — no fixed delay.
                     click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
                     return;
                 }
@@ -5273,11 +5302,10 @@ async fn handle_window_interaction(
 
                 match found {
                     Some(i) => {
-                        if *state.last_window_id.read() != window_id {
+                        if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
                             return;
                         }
                         info!("[Bazaar] Found item at slot {}", i);
-                        // Click the instant the item is detected — no fixed delay.
                         click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
 
                         // Hypixel ignores ~9% of these clicks (29 of 322 in live logs,
@@ -5359,8 +5387,10 @@ async fn handle_window_interaction(
                     return;
                 }
 
+                if !bazaar_pause(state, window_id, BAZAAR_CONFIRM_PAUSE_MS).await {
+                    return;
+                }
                 info!("[Bazaar] Confirm screen: clicking slot {}", CONFIRM_SLOT);
-                // Click the instant slot 13 is detected — no fixed delay.
                 click_window_slot(bot, &state.last_window_id, window_id, CONFIRM_SLOT as i16).await;
 
                 // NOT a padding delay: this is the rejection window. The
@@ -5427,7 +5457,7 @@ async fn handle_window_interaction(
                 amount_slot,
                 is_buy_order && current_step == BazaarStep::SelectOrderType,
             ) {
-                if *state.last_window_id.read() != window_id {
+                if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
                     return;
                 }
                 info!(
@@ -5444,7 +5474,7 @@ async fn handle_window_interaction(
                 current_step == BazaarStep::SelectOrderType
                     || current_step == BazaarStep::SetAmount,
             ) {
-                if *state.last_window_id.read() != window_id {
+                if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
                     return;
                 }
                 info!("[Bazaar] Price screen: clicking Custom Price at slot {}", i);
@@ -6357,7 +6387,9 @@ async fn handle_window_interaction(
                 // dynamically.  Hypixel may rearrange slots across updates, so we
                 // search by name instead of relying on a hardcoded slot index.
                 tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                if *state.last_window_id.read() != window_id {
+                if *state.last_window_id.read() != window_id
+                    || *state.bot_state.read() != BotState::ManagingOrders
+                {
                     return;
                 }
                 let slots = bot.menu().expect("client inventory unavailable").slots();
@@ -6389,7 +6421,10 @@ async fn handle_window_interaction(
                 if check_manage_orders_deadline(bot, state, window_id) {
                     return;
                 }
-                if *state.last_window_id.read() != window_id {
+                // An AH buy may have taken over during the wait.
+                if *state.last_window_id.read() != window_id
+                    || *state.bot_state.read() != BotState::ManagingOrders
+                {
                     return;
                 }
 
@@ -6413,16 +6448,22 @@ async fn handle_window_interaction(
                 );
                 let mut sell_orders: Vec<OrderEntry> = Vec::new();
                 let mut buy_orders: Vec<OrderEntry> = Vec::new();
+                let mut claimable_seen = 0usize;
 
                 for (i, item) in slots.iter().enumerate() {
                     if let Some(name) = get_item_display_name_from_slot(item) {
                         let lore = get_item_lore_from_slot(item);
                         let name_key = normalize_bazaar_order_text(&name);
-                        if persistent_processed.read().contains(&name_key) {
-                            continue;
-                        }
                         let identity = parse_bazaar_order_identity(&name, &lore);
                         if !should_treat_as_bazaar_order_slot(&name, identity.as_ref()) {
+                            continue;
+                        }
+                        // Counted before the processed filter: an order whose
+                        // claim click did nothing is still waiting.
+                        if is_order_claimable_from_lore(&lore) {
+                            claimable_seen += 1;
+                        }
+                        if persistent_processed.read().contains(&name_key) {
                             continue;
                         }
                         let is_buy = identity
@@ -6476,9 +6517,10 @@ async fn handle_window_interaction(
                         let clean = clean_order_item_name(name, identity);
                         ingame_orders.push((clean, is_buy, *order_amount, *unit_price));
                     }
-                    let _ = state
-                        .event_tx
-                        .send(BotEvent::BazaarOrdersSnapshot { ingame_orders });
+                    let _ = state.event_tx.send(BotEvent::BazaarOrdersSnapshot {
+                        ingame_orders,
+                        claimable: claimable_seen,
+                    });
                 }
 
                 // In collect-only mode, ONLY click claimable orders.  Open
@@ -6647,6 +6689,14 @@ async fn handle_window_interaction(
                             order_filled_amount,
                         ));
 
+                        // From here the claim must finish before an AH buy runs.
+                        {
+                            let current = state.bot_state.read();
+                            if *current != BotState::ManagingOrders {
+                                return;
+                            }
+                            state.order_click_in_flight.store(true, Ordering::Release);
+                        }
                         info!(
                             "[ManageOrders] Clicking order at slot {}: \"{}\"",
                             i, order_name
@@ -9527,6 +9577,21 @@ fn apply_clientside_close(bot: &Client, window_id: u8) {
 fn human_pause(base_ms: u64) -> std::time::Duration {
     std::time::Duration::from_millis(base_ms + rand::random_range(0..=base_ms * 3 / 5))
 }
+
+/// Wait before acting on a bazaar window, as a player who has to find the
+/// button does. Returns false when the window was replaced or another command
+/// (an AH buy) took over meanwhile; the caller must then not click.
+async fn bazaar_pause(state: &BotClientState, window_id: u8, base_ms: u64) -> bool {
+    let generation = state.command_generation.load(Ordering::SeqCst);
+    tokio::time::sleep(human_pause(base_ms)).await;
+    *state.last_window_id.read() == window_id
+        && *state.bot_state.read() == BotState::Bazaar
+        && state.command_generation.load(Ordering::SeqCst) == generation
+}
+
+const BAZAAR_CLICK_PAUSE_MS: u64 = 250;
+const BAZAAR_CONFIRM_PAUSE_MS: u64 = 350;
+const BAZAAR_SIGN_PAUSE_MS: u64 = 450;
 
 async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool {
     let Some(id) = open_menu_id(bot) else {

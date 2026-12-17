@@ -334,6 +334,10 @@ fn should_drop_bazaar_command_during_ah_pause(
     match command_type {
         // Never place new bazaar BUY orders while AH flips are incoming.
         frikadellen_baf::types::CommandType::BazaarBuyOrder { .. } => true,
+        // Sells wait too: COFL recommends them again from the next inventory
+        // upload. With a full inventory they go through, for the same reason
+        // as ManageOrders below.
+        frikadellen_baf::types::CommandType::BazaarSellOrder { .. } => !inventory_full,
         // Normally defer ManageOrders during the AH flip window. BUT when the
         // inventory is full the bot won't buy AH flips anyway, and it MUST keep
         // managing orders (collecting fills, freeing order/inventory space) to
@@ -3218,7 +3222,11 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                frikadellen_baf::bot::BotEvent::BazaarOrdersSnapshot { ingame_orders } => {
+                frikadellen_baf::bot::BotEvent::BazaarOrdersSnapshot {
+                    ingame_orders,
+                    claimable,
+                } => {
+                    bazaar_tracker_events.note_scan(claimable);
                     // Reconcile the tracker with the orders actually visible
                     // in the Bazaar Orders window so the web GUI stays in sync.
                     let removed = bazaar_tracker_events.reconcile_with_ingame(&ingame_orders);
@@ -3503,6 +3511,31 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
+                    if effective_is_buy
+                        && bazaar_flip.price_per_unit * (bazaar_flip.amount as f64)
+                            < frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE
+                    {
+                        debug!(
+                            "Skipping BUY bazaar flip — order too small: {}",
+                            bazaar_flip.item_name
+                        );
+                        continue;
+                    }
+
+                    // Never keep buying while filled orders sit unclaimed or the
+                    // inventory is running out of room for AH flips.
+                    if effective_is_buy {
+                        if let Some(reason) =
+                            bazaar_tracker_ws.buy_block_reason(bot_client_for_ws.empty_slot_count())
+                        {
+                            info!(
+                                "[BazaarFlips] Not buying {} — {}",
+                                bazaar_flip.item_name, reason
+                            );
+                            continue;
+                        }
+                    }
+
                     // Skip if bazaar flips are paused due to incoming AH flip (matching bazaarFlipPauser.ts)
                     if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
                         debug!(
@@ -3573,13 +3606,14 @@ async fn main() -> Result<()> {
                     let _ = chat_tx_ws.send(baf_msg);
 
                     // Queue the bazaar command.
-                    // SELL orders always get Critical priority — having items in
-                    // inventory is worse than not having them (items block BUY
-                    // collection and inventory space). BUY orders use Normal.
+                    // SELL orders go before BUY orders: unsold items block BUY
+                    // collection and inventory space. High, not Critical: an AH
+                    // buy can only interrupt a command of lower priority, and a
+                    // dropped sell is recommended again by COFL.
                     let priority = if effective_is_buy {
                         CommandPriority::Normal
                     } else {
-                        CommandPriority::Critical
+                        CommandPriority::High
                     };
                     let command_type = if effective_is_buy {
                         CommandType::BazaarBuyOrder {
@@ -3898,6 +3932,22 @@ async fn main() -> Result<()> {
                                     && bot_client_for_ws.is_inventory_near_full()
                                 {
                                     debug!("Skipping BUY bazaar flip from chat — inventory near full: {}", rec.item_name);
+                                } else if let Some(reason) = bazaar_tracker_ws
+                                    .buy_block_reason(bot_client_for_ws.empty_slot_count())
+                                    .filter(|_| effective_is_buy)
+                                {
+                                    info!(
+                                        "[BazaarFlips] Not buying {} — {}",
+                                        rec.item_name, reason
+                                    );
+                                } else if effective_is_buy
+                                    && rec.price_per_unit * (rec.amount as f64)
+                                        < frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE
+                                {
+                                    debug!(
+                                        "Skipping BUY bazaar flip from chat — order too small: {}",
+                                        rec.item_name
+                                    );
                                 } else if effective_is_buy && bazaar_tracker_ws.has_filled_orders()
                                 {
                                     debug!("Skipping BUY bazaar flip from chat — filled orders pending: {}", rec.item_name);
@@ -3944,7 +3994,7 @@ async fn main() -> Result<()> {
                                     let priority = if effective_is_buy {
                                         CommandPriority::Normal
                                     } else {
-                                        CommandPriority::Critical
+                                        CommandPriority::High
                                     };
                                     let command_type = if effective_is_buy {
                                         CommandType::BazaarBuyOrder {
@@ -4410,7 +4460,13 @@ async fn main() -> Result<()> {
                         // next window may already be on the wire, and opening it while
                         // Idle is what once ran a claim window through the buy flow.
                         let current_state = bot_client_for_ws.state();
-                        if current_state.yields_to_ah_countdown() {
+                        // A bazaar claim already clicked is left to finish: it takes
+                        // about a second, and cutting it off can leave the order
+                        // unclaimed.
+                        let claiming_order = current_state
+                            == frikadellen_baf::types::BotState::ManagingOrders
+                            && bot_client_for_ws.is_order_click_in_flight();
+                        if current_state.yields_to_ah_countdown() && !claiming_order {
                             bot_client_for_ws.close_current_window();
                             bot_client_for_ws.set_state(frikadellen_baf::types::BotState::Idle);
                         } else {
@@ -4973,7 +5029,20 @@ async fn main() -> Result<()> {
                     // Check if a higher-priority command is waiting and the
                     // current command is interruptible.  This lets AH flips
                     // (Critical priority) preempt bazaar operations.
-                    if cmd.interruptible {
+                    // ManageOrders gives way to AH buys too, except while a claim
+                    // is in flight. Only to those: yielding to bazaar sells or
+                    // listings would starve the claims.
+                    let interruptible = match cmd.command_type {
+                        frikadellen_baf::types::CommandType::ManageOrders {
+                            cancel_open: false,
+                            target_item: None,
+                        } => {
+                            command_queue_processor.critical_queued()
+                                && !bot_client_clone.is_order_click_in_flight()
+                        }
+                        _ => cmd.interruptible,
+                    };
+                    if interruptible {
                         if let Some(next) = command_queue_processor.peek_queued() {
                             if next.priority < cmd.priority {
                                 warn!(
@@ -7072,16 +7141,18 @@ mod tests {
         assert!(should_drop_bazaar_command_during_ah_pause(
             &buy, paused, true
         ));
-        // BazaarSellOrder should NOT be dropped during AH pause (only buy orders are dropped)
+        // Sells wait for the window to end, unless the inventory is full.
+        let sell = CommandType::BazaarSellOrder {
+            item_name: "Booster Cookie".into(),
+            item_tag: None,
+            amount: 1,
+            price_per_unit: 1.0,
+        };
+        assert!(should_drop_bazaar_command_during_ah_pause(
+            &sell, paused, false
+        ));
         assert!(!should_drop_bazaar_command_during_ah_pause(
-            &CommandType::BazaarSellOrder {
-                item_name: "Booster Cookie".into(),
-                item_tag: None,
-                amount: 1,
-                price_per_unit: 1.0,
-            },
-            paused,
-            false,
+            &sell, paused, true
         ));
         assert!(!should_drop_bazaar_command_during_ah_pause(
             &CommandType::ClaimSoldItem,

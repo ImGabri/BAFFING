@@ -56,7 +56,30 @@ pub struct BazaarOrderTracker {
     /// re-add an order present in this map (within [`CANCEL_SUPPRESS_SECS`]) so a
     /// just-cancelled order does not flicker back into the web panel.
     pending_cancels: Arc<RwLock<HashMap<(String, bool), Instant>>>,
+    /// What the last reads of the in-game orders window showed.
+    scan: Arc<RwLock<OrderScan>>,
 }
+
+/// Result of reading the in-game orders window. Unlike the `"filled"` status,
+/// which depends on a chat line and is lost when an order is re-added or ages
+/// out, this comes from the window itself.
+#[derive(Default)]
+struct OrderScan {
+    last: Option<Instant>,
+    /// Since when every read has shown at least one order waiting to be claimed.
+    unclaimed_since: Option<Instant>,
+}
+
+/// A filled order still unclaimed after this long means claiming is not working.
+const UNCLAIMED_LIMIT_SECS: u64 = 150;
+/// Orders window not read for this long: the bot cannot know what is unclaimed.
+const SCAN_STALE_SECS: u64 = 300;
+/// Inventory slots bazaar buys must leave free for AH flips and claims.
+pub const BAZAAR_BUY_MIN_FREE_SLOTS: u8 = 10;
+/// Smaller buy orders are skipped. Of 3463 COFL recommendations priced against
+/// the live bazaar, those under 100k were 38% of the orders and 9% of the
+/// potential profit, for the same menu work.
+pub const BAZAAR_BUY_MIN_VALUE: f64 = 100_000.0;
 
 impl BazaarOrderTracker {
     pub fn new() -> Self {
@@ -65,6 +88,7 @@ impl BazaarOrderTracker {
             last_buy_costs: Arc::new(RwLock::new(HashMap::new())),
             bz_list_profits: Arc::new(RwLock::new(HashMap::new())),
             pending_cancels: Arc::new(RwLock::new(HashMap::new())),
+            scan: Arc::new(RwLock::new(OrderScan::default())),
         };
         tracker.load_from_disk();
         tracker
@@ -79,6 +103,7 @@ impl BazaarOrderTracker {
             last_buy_costs: Arc::new(RwLock::new(HashMap::new())),
             bz_list_profits: Arc::new(RwLock::new(HashMap::new())),
             pending_cancels: Arc::new(RwLock::new(HashMap::new())),
+            scan: Arc::new(RwLock::new(OrderScan::default())),
         }
     }
 
@@ -182,6 +207,45 @@ impl BazaarOrderTracker {
     /// is nothing to collect.
     pub fn has_filled_orders(&self) -> bool {
         self.orders.read().iter().any(|o| o.status == "filled")
+    }
+
+    /// Record a read of the in-game orders window.
+    pub fn note_scan(&self, claimable: usize) {
+        self.note_scan_at(claimable, Instant::now());
+    }
+
+    fn note_scan_at(&self, claimable: usize, now: Instant) {
+        let mut scan = self.scan.write();
+        scan.last = Some(now);
+        scan.unclaimed_since = if claimable == 0 {
+            None
+        } else {
+            scan.unclaimed_since.or(Some(now))
+        };
+    }
+
+    /// Why no new bazaar BUY may be placed right now, if anything blocks it.
+    /// Until the orders window has been read once, buying stays blocked.
+    pub fn buy_block_reason(&self, empty_slots: u8) -> Option<&'static str> {
+        self.buy_block_reason_at(empty_slots, Instant::now())
+    }
+
+    fn buy_block_reason_at(&self, empty_slots: u8, now: Instant) -> Option<&'static str> {
+        if empty_slots < BAZAAR_BUY_MIN_FREE_SLOTS {
+            return Some("too few free inventory slots");
+        }
+        let scan = self.scan.read();
+        let older = |t: Instant, secs| now.saturating_duration_since(t).as_secs() >= secs;
+        if scan.last.is_none_or(|t| older(t, SCAN_STALE_SECS)) {
+            return Some("orders window not checked recently");
+        }
+        if scan
+            .unclaimed_since
+            .is_some_and(|t| older(t, UNCLAIMED_LIMIT_SECS))
+        {
+            return Some("a filled order is still unclaimed");
+        }
+        None
     }
 
     /// Remove orders older than `max_age_secs` seconds.
@@ -495,6 +559,37 @@ mod tests {
         assert!(removed.is_some());
         assert_eq!(removed.unwrap().amount, 4);
         assert_eq!(tracker.get_orders().len(), 0);
+    }
+
+    #[test]
+    fn buys_blocked_until_orders_are_read_and_claimed() {
+        use std::time::Duration;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(tracker.buy_block_reason_at(36, t0).is_some());
+        tracker.note_scan_at(1, t0);
+        assert!(tracker.buy_block_reason_at(36, at(100)).is_none());
+        // Still unclaimed on a later read: the clock keeps running.
+        tracker.note_scan_at(1, at(120));
+        assert!(tracker.buy_block_reason_at(36, at(160)).is_some());
+        // Claimed: buying resumes.
+        tracker.note_scan_at(0, at(180));
+        assert!(tracker.buy_block_reason_at(36, at(181)).is_none());
+        // No reads any more: stop.
+        assert!(tracker.buy_block_reason_at(36, at(480)).is_some());
+    }
+
+    #[test]
+    fn buys_blocked_when_inventory_is_low() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.note_scan(0);
+        assert!(tracker
+            .buy_block_reason(BAZAAR_BUY_MIN_FREE_SLOTS)
+            .is_none());
+        assert!(tracker
+            .buy_block_reason(BAZAAR_BUY_MIN_FREE_SLOTS - 1)
+            .is_some());
     }
 
     #[test]
