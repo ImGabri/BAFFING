@@ -522,12 +522,50 @@ fn sell_offer_key(item_name: &str) -> String {
         .to_lowercase()
 }
 
+/// Items put up for sale with no refund or claim of that item since: the
+/// inventory may hold nothing left to sell.
+static LISTED_SINCE_RETURN: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
 /// Record a sell offer that Hypixel accepted.
 fn note_sell_offer_placed(item_name: &str, amount: u64) {
     RECENT_SELL_OFFERS.lock().insert(
         sell_offer_key(item_name),
         (amount, std::time::Instant::now()),
     );
+    LISTED_SINCE_RETURN.lock().insert(sell_offer_key(item_name));
+}
+
+/// Letters and spaces only, for matching an inventory item name against a
+/// COFL item name whatever icons either carries.
+fn letters_key(name: &str) -> String {
+    sell_offer_key(name)
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A sell request with nothing to sell: the item was already listed since the
+/// last refund or claim, and no inventory slot holds it. Hypixel then ignores
+/// "Create Sell Offer" and the window sat until the 5 s GUI watchdog (all 41
+/// stuck bazaar windows on 2026-12-17). Both must hold, so a partial listing
+/// or a stack from elsewhere is still sold.
+fn nothing_left_to_sell(item_name: &str, inventory_names: &[String]) -> bool {
+    if !LISTED_SINCE_RETURN
+        .lock()
+        .contains(&sell_offer_key(item_name))
+    {
+        return false;
+    }
+    let wanted = letters_key(item_name);
+    !wanted.is_empty()
+        && !inventory_names
+            .iter()
+            .any(|name| letters_key(name).contains(&wanted))
 }
 
 /// True when the same item and amount were put up for sale moments ago, so the
@@ -553,6 +591,9 @@ fn forget_refunded_sell_offers(clean_message: &str) {
     RECENT_SELL_OFFERS
         .lock()
         .retain(|key, _| !message.contains(key.as_str()));
+    LISTED_SINCE_RETURN
+        .lock()
+        .retain(|key| !message.contains(key.as_str()));
 }
 /// When `auction_slot_blocked` is set after exhausting stuck-item retries,
 /// this flag prevents further SellToAuction attempts until it is cleared
@@ -4238,6 +4279,23 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                     amount,
                     item_name,
                     DUPLICATE_SELL_WINDOW.as_secs()
+                );
+                return;
+            }
+            let inventory_names: Vec<String> = bot
+                .menu()
+                .map(|menu| {
+                    let slots = menu.slots();
+                    slots[menu.player_slots_range()]
+                        .iter()
+                        .filter_map(get_item_display_name_from_slot)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if nothing_left_to_sell(item_name, &inventory_names) {
+                info!(
+                    "[Bazaar] Skipping SELL \"{}\" — already listed and none left in the inventory",
+                    item_name
                 );
                 return;
             }
@@ -8525,9 +8583,15 @@ fn should_cancel_open_order_due_to_age(
     // Floor at 1.0M so orders under 1M coins still get the base cancel_minutes_per_million
     // timeout (e.g. a 100K order with 5m/M → 5 min, not 0.5 min).
     let millions = (total_value / 1_000_000.0).max(1.0);
-    let cancel_secs = (cancel_minutes_per_million as f64 * millions * 60.0) as u64;
+    let factor = if is_buy { 1.0 } else { SELL_CANCEL_FACTOR };
+    let cancel_secs = (cancel_minutes_per_million as f64 * millions * 60.0 * factor) as u64;
     age_secs >= cancel_secs
 }
+
+/// Sell offers wait this many times longer than buy orders before an age
+/// cancel. COFL relisted 160 of 184 age-cancelled sell offers at the very same
+/// price on 2026-12-17, so the cancel only lost the offer its place in line.
+const SELL_CANCEL_FACTOR: f64 = 4.0;
 
 /// Returns true if the order has a known placement time that is less than
 /// `MIN_ORDER_AGE_BEFORE_CANCEL_SECS` ago.  Used to protect recently-placed
@@ -10398,6 +10462,19 @@ mod duplicate_sell_tests {
             "[Bazaar] Cancelled! Refunded 33x Test Refund Fragment from cancelling Sell Offer!",
         );
         assert!(!is_duplicate_sell("Test Refund Fragment", 33));
+
+        // Nothing left to sell: only once listed, and only without stock.
+        note_sell_offer_placed("\u{e003} Test Left Gemstone", 3);
+        assert!(super::nothing_left_to_sell("Test Left Gemstone", &[]));
+        assert!(!super::nothing_left_to_sell(
+            "Test Left Gemstone",
+            &["⸕ Test Left Gemstone".to_string()]
+        ));
+        assert!(!super::nothing_left_to_sell("Test Unlisted Gemstone", &[]));
+        forget_refunded_sell_offers(
+            "[Bazaar] Cancelled! Refunded 3x Test Left Gemstone from cancelling Sell Offer!",
+        );
+        assert!(!super::nothing_left_to_sell("Test Left Gemstone", &[]));
 
         note_sell_offer_placed("Test Claim Book", 4);
         forget_refunded_sell_offers(
