@@ -81,6 +81,34 @@ pub const BAZAAR_BUY_MIN_FREE_SLOTS: u8 = 10;
 /// potential profit, for the same menu work.
 pub const BAZAAR_BUY_MIN_VALUE: f64 = 100_000.0;
 
+/// The account's bazaar order limit (21, or more with Bazaar Flipper
+/// upgrades), updated from Hypixel's "You reached your maximum of N Bazaar
+/// orders!" message.
+pub static BAZAAR_ORDER_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(21);
+
+/// Order slots kept free of new buy orders, so items that were bought can
+/// always be listed. On 2026-12-18, 61 sell offers were refused at the 21-order
+/// limit in under three hours, leaving bought items stuck in the inventory.
+const SELL_RESERVED_SLOTS: usize = 4;
+
+/// Record the limit named in a "You reached your maximum of N Bazaar orders!"
+/// chat message.
+pub fn note_order_limit_message(message: &str) {
+    if let Some(limit) = parse_order_limit(message) {
+        BAZAAR_ORDER_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn parse_order_limit(message: &str) -> Option<usize> {
+    message
+        .split("maximum of ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| (10..=100).contains(n))
+}
+
 impl BazaarOrderTracker {
     pub fn new() -> Self {
         let tracker = Self {
@@ -233,6 +261,10 @@ impl BazaarOrderTracker {
     fn buy_block_reason_at(&self, empty_slots: u8, now: Instant) -> Option<&'static str> {
         if empty_slots < BAZAAR_BUY_MIN_FREE_SLOTS {
             return Some("too few free inventory slots");
+        }
+        let limit = BAZAAR_ORDER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        if self.order_count() + SELL_RESERVED_SLOTS >= limit {
+            return Some("order slots kept free for sell offers");
         }
         let scan = self.scan.read();
         let older = |t: Instant, secs| now.saturating_duration_since(t).as_secs() >= secs;
@@ -590,6 +622,34 @@ mod tests {
         assert!(tracker
             .buy_block_reason(BAZAAR_BUY_MIN_FREE_SLOTS - 1)
             .is_some());
+    }
+
+    #[test]
+    fn buys_keep_order_slots_free_for_sells() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.note_scan(0);
+        let limit = BAZAAR_ORDER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        for i in 0..limit - SELL_RESERVED_SLOTS - 1 {
+            tracker.add_order(format!("Item {i}"), 1, 1.0, true);
+        }
+        assert!(tracker.buy_block_reason(30).is_none());
+        tracker.add_order("One more".into(), 1, 1.0, false);
+        assert_eq!(
+            tracker.buy_block_reason(30),
+            Some("order slots kept free for sell offers")
+        );
+    }
+
+    #[test]
+    fn order_limit_is_read_from_chat() {
+        assert_eq!(
+            parse_order_limit("[Bazaar] You reached your maximum of 28 Bazaar orders!"),
+            Some(28)
+        );
+        assert_eq!(
+            parse_order_limit("[Bazaar] You reached your maximum of Bazaar orders!"),
+            None
+        );
     }
 
     #[test]

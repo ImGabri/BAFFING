@@ -528,13 +528,49 @@ static LISTED_SINCE_RETURN: once_cell::sync::Lazy<
     parking_lot::Mutex<std::collections::HashSet<String>>,
 > = once_cell::sync::Lazy::new(Default::default);
 
+/// Price per unit of our live sell offer for an item, and the lowest price
+/// COFL has recommended for that item since the offer went up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SellPrices {
+    listed: f64,
+    recommended: Option<f64>,
+}
+
+static SELL_PRICES: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::HashMap<String, SellPrices>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
 /// Record a sell offer that Hypixel accepted.
-fn note_sell_offer_placed(item_name: &str, amount: u64) {
+fn note_sell_offer_placed(item_name: &str, amount: u64, price_per_unit: f64) {
     RECENT_SELL_OFFERS.lock().insert(
         sell_offer_key(item_name),
         (amount, std::time::Instant::now()),
     );
     LISTED_SINCE_RETURN.lock().insert(sell_offer_key(item_name));
+    SELL_PRICES.lock().insert(
+        sell_offer_key(item_name),
+        SellPrices {
+            listed: price_per_unit,
+            recommended: None,
+        },
+    );
+}
+
+/// Record a COFL sell recommendation, whether or not it is acted on. Once it
+/// is below our live offer, that offer has been undercut and relisting it at
+/// the new price wins the front of the queue back.
+pub fn note_sell_recommendation(item_name: &str, price_per_unit: f64) {
+    if let Some(prices) = SELL_PRICES.lock().get_mut(&sell_offer_key(item_name)) {
+        prices.recommended = Some(
+            prices
+                .recommended
+                .map_or(price_per_unit, |p| p.min(price_per_unit)),
+        );
+    }
+}
+
+fn sell_prices(item_name: &str) -> Option<SellPrices> {
+    SELL_PRICES.lock().get(&sell_offer_key(item_name)).copied()
 }
 
 /// Letters and spaces only, for matching an inventory item name against a
@@ -3190,6 +3226,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 && clean_message.contains("Bazaar orders")
             {
                 warn!("[Bazaar] Order limit reached — pausing bazaar flips until a slot frees up");
+                crate::bazaar_tracker::note_order_limit_message(&clean_message);
                 state.bazaar_at_limit.store(true, Ordering::Relaxed);
             } else if clean_message.contains("[Bazaar]")
                 && (clean_message.contains("coins from selling")
@@ -5470,7 +5507,7 @@ async fn handle_window_interaction(
                     let total_value = amount as f64 * price_per_unit;
                     log_bazaar_order_placed(is_buy_order, &item, total_value);
                     if !is_buy_order {
-                        note_sell_offer_placed(&item, amount);
+                        note_sell_offer_placed(&item, amount, price_per_unit);
                     }
                     let _ = state.event_tx.send(BotEvent::BazaarOrderPlaced {
                         item_name: item,
@@ -8583,15 +8620,37 @@ fn should_cancel_open_order_due_to_age(
     // Floor at 1.0M so orders under 1M coins still get the base cancel_minutes_per_million
     // timeout (e.g. a 100K order with 5m/M → 5 min, not 0.5 min).
     let millions = (total_value / 1_000_000.0).max(1.0);
-    let factor = if is_buy { 1.0 } else { SELL_CANCEL_FACTOR };
-    let cancel_secs = (cancel_minutes_per_million as f64 * millions * 60.0 * factor) as u64;
-    age_secs >= cancel_secs
+    let base_secs = (cancel_minutes_per_million as f64 * millions * 60.0) as u64;
+    if is_buy {
+        age_secs >= base_secs
+    } else {
+        sell_cancel_due(age_secs, base_secs, sell_prices(&item_name))
+    }
 }
 
-/// Sell offers wait this many times longer than buy orders before an age
-/// cancel. COFL relisted 160 of 184 age-cancelled sell offers at the very same
-/// price on 2026-12-17, so the cancel only lost the offer its place in line.
-const SELL_CANCEL_FACTOR: f64 = 4.0;
+/// Sell offers with no record of their price (placed before a restart) wait
+/// this many times longer than buy orders before an age cancel.
+const SELL_CANCEL_FACTOR: u64 = 4;
+
+/// A sell offer that was never undercut is still cancelled after this long, in
+/// case a lower recommendation was missed.
+const SELL_STALE_CANCEL_SECS: u64 = 3600;
+
+/// Cancel a sell offer for age only when that can get a better spot in the
+/// queue. On 2026-12-18, 79 of 98 age-cancelled sell offers were put back at
+/// exactly the same price, which only lost their place in line and cost a
+/// dozen clicks each. So: cancel at the normal age once COFL has recommended
+/// a lower price than ours, otherwise wait for `SELL_STALE_CANCEL_SECS`.
+fn sell_cancel_due(age_secs: u64, base_secs: u64, prices: Option<SellPrices>) -> bool {
+    match prices {
+        Some(SellPrices {
+            listed,
+            recommended: Some(rec),
+        }) if rec < listed => age_secs >= base_secs,
+        Some(_) => age_secs >= (base_secs * SELL_CANCEL_FACTOR).max(SELL_STALE_CANCEL_SECS),
+        None => age_secs >= base_secs * SELL_CANCEL_FACTOR,
+    }
+}
 
 /// Returns true if the order has a known placement time that is less than
 /// `MIN_ORDER_AGE_BEFORE_CANCEL_SECS` ago.  Used to protect recently-placed
@@ -10420,7 +10479,8 @@ mod unauctionable_tests {
 #[cfg(test)]
 mod duplicate_sell_tests {
     use super::{
-        forget_refunded_sell_offers, is_duplicate_sell, note_sell_offer_placed, sell_offer_key,
+        forget_refunded_sell_offers, is_duplicate_sell, note_sell_offer_placed,
+        note_sell_recommendation, sell_cancel_due, sell_offer_key, sell_prices, SellPrices,
     };
 
     #[test]
@@ -10436,8 +10496,52 @@ mod duplicate_sell_tests {
     }
 
     #[test]
+    fn sell_offers_are_cancelled_only_when_undercut_or_stale() {
+        let listed = |recommended| {
+            Some(SellPrices {
+                listed: 100.0,
+                recommended,
+            })
+        };
+        // Undercut: the normal age applies.
+        assert!(!sell_cancel_due(299, 300, listed(Some(99.9))));
+        assert!(sell_cancel_due(300, 300, listed(Some(99.9))));
+        // Not undercut (no or a higher recommendation): wait an hour.
+        assert!(!sell_cancel_due(1200, 300, listed(None)));
+        assert!(!sell_cancel_due(1200, 300, listed(Some(100.0))));
+        assert!(sell_cancel_due(3600, 300, listed(None)));
+        // Big offers keep their longer 4x timeout.
+        assert!(!sell_cancel_due(3600, 1200, listed(None)));
+        assert!(sell_cancel_due(4800, 1200, listed(None)));
+        // Price unknown (placed before a restart): 4x the normal age.
+        assert!(!sell_cancel_due(1199, 300, None));
+        assert!(sell_cancel_due(1200, 300, None));
+
+        note_sell_offer_placed("Test Undercut Shard", 2, 50.0);
+        note_sell_recommendation("§aTest Undercut Shard", 50.5);
+        note_sell_recommendation("Test Undercut Shard", 49.9);
+        note_sell_recommendation("Test Undercut Shard", 50.2);
+        assert_eq!(
+            sell_prices("Test Undercut Shard"),
+            Some(SellPrices {
+                listed: 50.0,
+                recommended: Some(49.9)
+            })
+        );
+        // A new offer starts with no recommendation.
+        note_sell_offer_placed("Test Undercut Shard", 2, 49.9);
+        assert_eq!(
+            sell_prices("Test Undercut Shard").unwrap().recommended,
+            None
+        );
+        // Recommendations for items we are not selling are ignored.
+        note_sell_recommendation("Test Not Listed Shard", 1.0);
+        assert_eq!(sell_prices("Test Not Listed Shard"), None);
+    }
+
+    #[test]
     fn same_item_and_amount_right_after_setup_is_a_duplicate() {
-        note_sell_offer_placed("\u{e003} Test Dup Gemstone", 28);
+        note_sell_offer_placed("\u{e003} Test Dup Gemstone", 28, 100.0);
         assert!(is_duplicate_sell("\u{e003} Test Dup Gemstone", 28));
         assert!(
             is_duplicate_sell("Test Dup Gemstone", 28),
@@ -10452,7 +10556,7 @@ mod duplicate_sell_tests {
 
     #[test]
     fn refund_or_claim_makes_the_item_sellable_again() {
-        note_sell_offer_placed("Test Refund Fragment", 33);
+        note_sell_offer_placed("Test Refund Fragment", 33, 100.0);
         forget_refunded_sell_offers("[Bazaar] Putting goods in escrow...");
         assert!(
             is_duplicate_sell("Test Refund Fragment", 33),
@@ -10464,7 +10568,7 @@ mod duplicate_sell_tests {
         assert!(!is_duplicate_sell("Test Refund Fragment", 33));
 
         // Nothing left to sell: only once listed, and only without stock.
-        note_sell_offer_placed("\u{e003} Test Left Gemstone", 3);
+        note_sell_offer_placed("\u{e003} Test Left Gemstone", 3, 100.0);
         assert!(super::nothing_left_to_sell("Test Left Gemstone", &[]));
         assert!(!super::nothing_left_to_sell(
             "Test Left Gemstone",
@@ -10476,7 +10580,7 @@ mod duplicate_sell_tests {
         );
         assert!(!super::nothing_left_to_sell("Test Left Gemstone", &[]));
 
-        note_sell_offer_placed("Test Claim Book", 4);
+        note_sell_offer_placed("Test Claim Book", 4, 100.0);
         forget_refunded_sell_offers(
             "[Bazaar] Claimed 4x Test Claim Book worth 1,000 coins bought for 250 each!",
         );

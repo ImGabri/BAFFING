@@ -3483,6 +3483,12 @@ async fn main() -> Result<()> {
                     // BUY from SELL.  SELL orders should almost never be dropped
                     // because they empty inventory and free bazaar slots.
                     let effective_is_buy = bazaar_flip.effective_is_buy_order();
+                    if !effective_is_buy {
+                        frikadellen_baf::bot::note_sell_recommendation(
+                            &bazaar_flip.item_name,
+                            bazaar_flip.price_per_unit,
+                        );
+                    }
 
                     // Skip if at the Bazaar order limit (21 orders).
                     // SELL orders are still accepted: they are queued and a
@@ -3923,6 +3929,12 @@ async fn main() -> Result<()> {
                             let bot_state = bot_client_for_ws.state();
                             if !matches!(bot_state, frikadellen_baf::types::BotState::Startup) {
                                 let effective_is_buy = rec.effective_is_buy_order();
+                                if !effective_is_buy {
+                                    frikadellen_baf::bot::note_sell_recommendation(
+                                        &rec.item_name,
+                                        rec.price_per_unit,
+                                    );
+                                }
 
                                 // Gate checks that only apply to BUY orders.
                                 // SELL orders bypass these because they empty
