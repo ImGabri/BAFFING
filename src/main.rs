@@ -3227,6 +3227,12 @@ async fn main() -> Result<()> {
                     claimable,
                 } => {
                     bazaar_tracker_events.note_scan(claimable);
+                    let open_buys = ingame_orders.iter().filter(|o| o.1).count();
+                    frikadellen_baf::webhook::digest_order_status(
+                        open_buys,
+                        ingame_orders.len() - open_buys,
+                        claimable,
+                    );
                     // Reconcile the tracker with the orders actually visible
                     // in the Bazaar Orders window so the web GUI stays in sync.
                     let removed = bazaar_tracker_events.reconcile_with_ingame(&ingame_orders);
@@ -6220,7 +6226,9 @@ async fn main() -> Result<()> {
         frikadellen_baf::webhook::spawn_bazaar_digest_flusher(
             url.to_string(),
             ingame_name.clone(),
-            60,
+            // One post per 10 minutes; the order status in it is refreshed by
+            // every order check (about once a minute).
+            600,
         );
     }
 

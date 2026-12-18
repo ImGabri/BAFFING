@@ -663,6 +663,31 @@ struct BazaarDigest {
     latest_purse: Option<u64>,
 }
 
+/// What the orders window showed at the last check (about once a minute),
+/// reported with each digest. Not reset between digests.
+#[derive(Default, Clone, Copy)]
+struct BazaarStatus {
+    open_buys: usize,
+    open_sells: usize,
+    unclaimed: usize,
+    checked_at: Option<u64>,
+}
+
+static BAZAAR_STATUS: Lazy<std::sync::Mutex<BazaarStatus>> =
+    Lazy::new(|| std::sync::Mutex::new(BazaarStatus::default()));
+
+/// Record the latest read of the in-game orders window for the digest.
+pub fn digest_order_status(open_buys: usize, open_sells: usize, unclaimed: usize) {
+    if let Ok(mut st) = BAZAAR_STATUS.lock() {
+        *st = BazaarStatus {
+            open_buys,
+            open_sells,
+            unclaimed,
+            checked_at: Some(now_unix()),
+        };
+    }
+}
+
 impl BazaarDigest {
     fn is_empty(&self) -> bool {
         self.placed == 0 && self.collected == 0 && self.cancelled == 0
@@ -749,6 +774,17 @@ async fn post_bazaar_digest(
         serde_json::json!({"name": "✅ Collected", "value": format!("```fix\n{}\n```", d.collected), "inline": true}),
         serde_json::json!({"name": "🚫 Cancelled", "value": format!("```fix\n{}\n```", d.cancelled), "inline": true}),
     ];
+    let status = BAZAAR_STATUS.lock().map(|st| *st).unwrap_or_default();
+    if let Some(at) = status.checked_at {
+        fields.push(serde_json::json!({
+            "name": "📋 Orders now",
+            "value": format!(
+                "```fix\nBUY {} / SELL {} / waiting to claim {}\n```checked <t:{}:R>",
+                status.open_buys, status.open_sells, status.unclaimed, at
+            ),
+            "inline": false
+        }));
+    }
     if d.has_profit {
         let sign = if net >= 0 { "+" } else { "-" };
         fields.push(serde_json::json!({
@@ -760,7 +796,7 @@ async fn post_bazaar_digest(
     let payload = serde_json::json!({
         "embeds": [{
             "title": "📦 Bazaar Activity",
-            "description": format!("Summary of the last {}s • <t:{}:R>", window_secs, now_unix()),
+            "description": format!("Summary of the last {} min • <t:{}:R>", window_secs / 60, now_unix()),
             "color": color,
             "fields": fields,
             "footer": {
