@@ -569,6 +569,28 @@ pub fn note_sell_recommendation(item_name: &str, price_per_unit: f64) {
     }
 }
 
+/// Item and price from COFL's "Your sell-order for 64x Enchanted Ink Sac has
+/// been undercut by an order of 400x at 15,000.0 per unit (-1,899.9)." On
+/// 2026-12-18, 27 sell offers were reported undercut like this within about a
+/// minute but no lower recommendation followed, so they sat an hour.
+pub fn parse_sell_undercut(message: &str) -> Option<(String, f64)> {
+    let text = remove_mc_colors(message);
+    let rest = text.split("Your sell-order for ").nth(1)?;
+    let (amount_and_item, rest) = rest.split_once(" has been undercut")?;
+    let (_, item) = amount_and_item.split_once("x ")?;
+    let price = rest
+        .split(" at ")
+        .nth(1)?
+        .split(" per unit")
+        .next()?
+        .replace(',', "")
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let item = item.trim();
+    (!item.is_empty() && price > 0.0).then(|| (item.to_string(), price))
+}
+
 fn sell_prices(item_name: &str) -> Option<SellPrices> {
     SELL_PRICES.lock().get(&sell_offer_key(item_name)).copied()
 }
@@ -10480,8 +10502,27 @@ mod unauctionable_tests {
 mod duplicate_sell_tests {
     use super::{
         forget_refunded_sell_offers, is_duplicate_sell, note_sell_offer_placed,
-        note_sell_recommendation, sell_cancel_due, sell_offer_key, sell_prices, SellPrices,
+        note_sell_recommendation, parse_sell_undercut, sell_cancel_due, sell_offer_key,
+        sell_prices, SellPrices,
     };
+
+    #[test]
+    fn cofl_undercut_message_is_parsed() {
+        let msg = "[§1C§6oflnet§f]§7: §7Your §asell§7-order for §b64x Enchanted Ink Sac§7 has been §cundercut§7 by an order of §b400x§7 at §a15,000.0§7 per unit (-1,899.9).";
+        assert_eq!(
+            parse_sell_undercut(msg),
+            Some(("Enchanted Ink Sac".to_string(), 15_000.0))
+        );
+        let msg = "§7Your §asell§7-order for §b2x §5Recombobulator 3000§7 has been §cundercut§7 by an order of §b1x§7 at §a11,299,999.9§7 per unit (-0.1).";
+        assert_eq!(
+            parse_sell_undercut(msg),
+            Some(("Recombobulator 3000".to_string(), 11_299_999.9))
+        );
+        assert_eq!(
+            parse_sell_undercut("Recommending sell order: 2x Item at 30.1K per unit(1)"),
+            None
+        );
+    }
 
     #[test]
     fn key_ignores_colours_icon_glyph_and_case() {

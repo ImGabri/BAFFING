@@ -3912,6 +3912,16 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
+                    // "Your sell-order for 64x X has been undercut by an order of
+                    // 400x at 15,000.0 per unit": lets the offer be cancelled and
+                    // relisted at the normal age instead of after an hour.
+                    if let Some((item, price)) = frikadellen_baf::bot::parse_sell_undercut(&msg) {
+                        info!(
+                            "[BazaarFlips] Sell offer for {} undercut at {:.1}",
+                            item, price
+                        );
+                        frikadellen_baf::bot::note_sell_recommendation(&item, price);
+                    }
                     // Try to parse the Coflnet chat message as a bazaar flip recommendation.
                     // Coflnet may send flip recommendations as chat messages (e.g.
                     // "Recommending sell order: 2x Item at 30.1K per unit(1)") without a
