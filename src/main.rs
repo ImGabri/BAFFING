@@ -4519,6 +4519,7 @@ async fn main() -> Result<()> {
                             let command_queue_resume = command_queue_clone.clone();
                             let enable_bz_resume = enable_bazaar_flips_ws.clone();
                             let pause_until = bazaar_pause_until_ws.clone();
+                            let tracker_resume = bazaar_tracker_ws.clone();
                             tokio::spawn(async move {
                                 // Sleep until the (possibly-extended) deadline passes.
                                 loop {
@@ -4540,6 +4541,8 @@ async fn main() -> Result<()> {
                                 info!("[BazaarFlips] Bazaar flips resumed after AH flip window");
                                 if !enable_bz_resume.load(Ordering::Relaxed) {
                                     info!("[BazaarFlips] Not queuing deferred ManageOrders — bazaar flips disabled");
+                                } else if !tracker_resume.order_visit_due() {
+                                    debug!("[BazaarFlips] Orders checked recently and nothing filled — no ManageOrders after AH flip window");
                                 } else if !command_queue_resume.has_manage_orders() {
                                     info!("[BazaarFlips] Queuing deferred ManageOrders after AH flip window");
                                     command_queue_resume.enqueue(
@@ -5498,6 +5501,10 @@ async fn main() -> Result<()> {
                 // immediately if it finds nothing actionable.
                 if !bazaar_tracker_orders.has_filled_orders() && cancel_minutes_per_million == 0 {
                     debug!("[BazaarOrders] No filled orders in tracker — skipping periodic ManageOrders");
+                    continue;
+                }
+                if !bazaar_tracker_orders.order_visit_due() {
+                    debug!("[BazaarOrders] Orders checked recently and nothing filled — skipping periodic ManageOrders");
                     continue;
                 }
                 // When inventory is full, ManageOrders can't collect buy orders

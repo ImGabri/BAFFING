@@ -74,6 +74,9 @@ struct OrderScan {
 const UNCLAIMED_LIMIT_SECS: u64 = 150;
 /// Orders window not read for this long: the bot cannot know what is unclaimed.
 const SCAN_STALE_SECS: u64 = 300;
+/// Longest gap between routine order-window visits; well inside
+/// `SCAN_STALE_SECS` so buying never stalls on an old read.
+const ORDER_VISIT_SECS: u64 = 150;
 /// Inventory slots bazaar buys must leave free for AH flips and claims.
 pub const BAZAAR_BUY_MIN_FREE_SLOTS: u8 = 10;
 /// Smaller buy orders are skipped. Of 3463 COFL recommendations priced against
@@ -250,6 +253,26 @@ impl BazaarOrderTracker {
         } else {
             scan.unclaimed_since.or(Some(now))
         };
+    }
+
+    /// Whether a routine look at the orders window is worth the clicks: an
+    /// order is known or seen to be filled, or the window was last read
+    /// `ORDER_VISIT_SECS` ago (or never). On 2026-12-18, 373 of 716 visits,
+    /// mostly the one after every AH flip window, found nothing to do. A
+    /// "filled" chat message still queues a visit at once.
+    pub fn order_visit_due(&self) -> bool {
+        self.order_visit_due_at(Instant::now())
+    }
+
+    fn order_visit_due_at(&self, now: Instant) -> bool {
+        if self.has_filled_orders() {
+            return true;
+        }
+        let scan = self.scan.read();
+        scan.unclaimed_since.is_some()
+            || scan
+                .last
+                .is_none_or(|t| now.saturating_duration_since(t).as_secs() >= ORDER_VISIT_SECS)
     }
 
     /// Why no new bazaar BUY may be placed right now, if anything blocks it.
@@ -649,6 +672,29 @@ mod tests {
         assert_eq!(
             parse_order_limit("[Bazaar] You reached your maximum of Bazaar orders!"),
             None
+        );
+    }
+
+    #[test]
+    fn order_visits_only_when_something_to_do() {
+        use std::time::Duration;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let start = Instant::now();
+        assert!(tracker.order_visit_due_at(start), "never read yet");
+        tracker.note_scan_at(0, start);
+        assert!(!tracker.order_visit_due_at(start + Duration::from_secs(60)));
+        assert!(tracker.order_visit_due_at(start + Duration::from_secs(ORDER_VISIT_SECS)));
+        tracker.note_scan_at(1, start);
+        assert!(
+            tracker.order_visit_due_at(start + Duration::from_secs(1)),
+            "claimable seen"
+        );
+        tracker.note_scan_at(0, start);
+        tracker.add_order("Diamond".into(), 64, 100.0, true);
+        tracker.mark_filled("Diamond", true);
+        assert!(
+            tracker.order_visit_due_at(start + Duration::from_secs(1)),
+            "filled in chat"
         );
     }
 
