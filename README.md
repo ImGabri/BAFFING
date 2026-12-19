@@ -45,11 +45,23 @@ A high-performance, Rust-powered macro that automates auction house sniping, baz
 ### ⚡ Fast Auction House Buying
 Snipes BIN (Buy It Now) auctions in sub-second time. The bot runs on a patched engine at 300 FPS for ~1.65 ms packet detection latency, making purchases before most other players can react. It reacts to confirmed window state (never clicking a slot or window that isn't there) so each action stays within a server tick. Optional **skip** mode (`skip = true`, alias `fastbuy`) pre-clicks the Confirm Purchase button in the same packet burst as the buy click for even faster execution.
 
+AH buys always come first. When Coflnet announces the next flip burst (about 10 seconds ahead), bazaar work stops and anything in progress is dropped or interrupted at a safe point, so the bot is free when the flips arrive. Bazaar resumes once the burst is over.
+
 ### 💰 Automatic Selling & Relisting
 When your inventory is full the bot enters selling mode — it lists items to the auction house, claims sold auctions, and relist items automatically. An idle failsafe triggers every 30 minutes if no auctions have been listed, forcing a sell cycle so nothing sits idle.
 
+**New items** (first recorded sale at most `new_item_max_age_days` ago, 30 by default) are listed `new_item_lbin_undercut_percent` (5%) under the current lowest BIN from other sellers, instead of at Coflnet's median-based price. Prices of fresh items fall for weeks as players unlock them, so the median runs ahead of what anyone pays. The price never goes below what the bot paid plus the listing fee and claim tax. Levelled pets and starred items keep Coflnet's price, because their lowest BIN is usually a cheaper variant. The data comes from Coflnet's public API; if a lookup fails, Coflnet's price is used.
+
 ### 📊 Bazaar Trading
 Automated bazaar flip macro: places buy/sell orders, monitors fill status, collects filled orders, and cancels stale orders based on their age and value. Partially-filled buy orders are auto-cancelled and items relisted. The bot tracks order history and profit persistently across restarts.
+
+Bazaar runs in the gaps between AH flip bursts and is built not to get stuck:
+
+- **No buying past unclaimed orders.** A new buy order is only placed when the orders window was read in the last 5 minutes, no filled order has been waiting to be claimed for more than 2.5 minutes, at least 10 inventory slots are free and the order is worth at least 100k.
+- **Order slots for selling.** Buy orders leave 4 order slots free, so bought items can always be listed. The order limit is read from Hypixel's "You reached your maximum of N Bazaar orders!" message, so a Bazaar Flipper upgrade is picked up automatically.
+- **Sell offers are cancelled only when that helps.** A sell offer is relisted at the normal age once Coflnet recommends a lower price or reports it undercut; otherwise it waits up to an hour. Cancelling and relisting at the same price only loses the place in the queue.
+- **No pointless clicks.** A sell is skipped when the item is already listed and none is left in the inventory. Manage Orders is only opened when an order filled or the orders were last checked 2.5 minutes ago or more.
+- **Humanized clicks.** Every bazaar click waits a short, randomized pause, and a click is abandoned if the window changed in the meantime.
 
 ### 🔄 Multi-Account Rotation
 Provide a comma-separated list of Minecraft usernames and set a rotation interval. The bot automatically switches between accounts on schedule, authenticating each one independently.
@@ -243,6 +255,8 @@ Send flip notifications and profit summaries to a Discord channel.
 3. *(Optional)* Set `bazaar_webhook_url` to a different webhook URL if you want Bazaar events in a separate channel.
 4. *(Optional)* Set `discord_id` to your Discord user ID (right-click your name → Copy User ID) to get **@pinged** when legendary or divine flips occur.
 
+Bazaar activity is posted as one summary every 10 minutes: orders placed, collected and cancelled, net profit, and the orders open right now (buy orders, sell offers and orders waiting to be claimed) as of the latest order check.
+
 ---
 
 ## Discord Integration (central backend)
@@ -391,6 +405,9 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 |---|---|---|---|
 | `auction_duration_hours` | integer | `24` | Duration for new auction listings (hours) |
 | `auction_listing_delay_ms` | integer | `1500` | Delay in ms between listing items |
+| `new_item_lbin_relist` | boolean | `true` | List new items under the lowest BIN instead of at Coflnet's price (see Automatic Selling & Relisting) |
+| `new_item_max_age_days` | integer | `30` | An item counts as new for this many days after its first recorded sale |
+| `new_item_lbin_undercut_percent` | float | `5.0` | How far under the lowest BIN new items are listed (%) |
 | `only_claim_own_auctions` | boolean | `false` | Co-op profiles: never press "Claim All" and only claim auctions this account listed itself, leaving co-op members' sales for them |
 | `max_items_in_inventory` | integer | `12` | Maximum flip items to hold in inventory |
 
@@ -399,7 +416,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `bazaar_order_check_interval_seconds` | integer | `60` | How often to check bazaar order status (seconds) |
-| `bazaar_order_cancel_minutes_per_million` | integer | `1` | Minutes to wait per million coins before cancelling stale orders |
+| `bazaar_order_cancel_minutes_per_million` | integer | `1` | Minutes to wait per million coins before cancelling stale orders (at least 5 minutes). Sell offers use this age only once they are undercut; otherwise they wait an hour |
 | `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage (1.0 if you have the tax perk) |
 
 ### Webhooks
