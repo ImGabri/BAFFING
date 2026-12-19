@@ -253,6 +253,19 @@ pub struct Config {
     #[serde(default = "default_auction_duration_hours")]
     pub auction_duration_hours: u64,
 
+    /// List items whose first sale was at most `new_item_max_age_days` ago at
+    /// `new_item_lbin_undercut_percent` under the current lowest BIN instead
+    /// of Coflnet's (median-based) price. New items lose value fast as players
+    /// unlock them, so the median runs ahead of what sells. Never below the
+    /// buy price plus AH fees; levelled pets and starred items keep Coflnet's
+    /// price, since their lowest BIN is usually a cheaper variant.
+    #[serde(default = "default_true")]
+    pub new_item_lbin_relist: bool,
+    #[serde(default = "default_new_item_max_age_days")]
+    pub new_item_max_age_days: u64,
+    #[serde(default = "default_new_item_lbin_undercut_percent")]
+    pub new_item_lbin_undercut_percent: f64,
+
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
     /// both "Claim All" and the blind slot sweep happily collect their coins
@@ -612,6 +625,14 @@ fn default_auction_duration_hours() -> u64 {
     24
 }
 
+fn default_new_item_max_age_days() -> u64 {
+    30
+}
+
+fn default_new_item_lbin_undercut_percent() -> f64 {
+    5.0
+}
+
 fn default_max_items_in_inventory() -> u64 {
     12
 }
@@ -693,6 +714,9 @@ impl Default for Config {
             bazaar_tax_rate: default_bazaar_tax_rate(),
             // Auction / inventory / runtime
             auction_duration_hours: default_auction_duration_hours(),
+            new_item_lbin_relist: true,
+            new_item_max_age_days: default_new_item_max_age_days(),
+            new_item_lbin_undercut_percent: default_new_item_lbin_undercut_percent(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             auto_cookie: 0,

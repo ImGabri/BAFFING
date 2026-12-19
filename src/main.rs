@@ -3262,6 +3262,7 @@ async fn main() -> Result<()> {
     let detected_cofl_license_ws = detected_cofl_license.clone();
     let cofl_authenticated_ws = cofl_authenticated.clone();
     let ingame_names_ws = ingame_names.clone();
+    let ingame_name_listing = ingame_name.clone();
     let license_default_sent_ws = license_default_sent.clone();
     let ingame_name_ws = ingame_name.clone();
     let bazaar_tracker_ws = bazaar_tracker.clone();
@@ -4392,6 +4393,78 @@ async fn main() -> Result<()> {
                                         continue;
                                     }
 
+                                    // New items: list under the lowest BIN, not at
+                                    // Coflnet's median. Needs HTTP, so it runs in its
+                                    // own task and enqueues from there.
+                                    let lbin_tag = if config_clone.new_item_lbin_relist
+                                        && frikadellen_baf::new_item_pricing::lbin_applies(
+                                            &item_name,
+                                        ) {
+                                        item_slot.and_then(|slot| {
+                                            let inv: serde_json::Value = serde_json::from_str(
+                                                &bot_client_for_ws.get_cached_inventory_json()?,
+                                            )
+                                            .ok()?;
+                                            inv.get("slots")?
+                                                .as_array()?
+                                                .get(slot as usize)?
+                                                .get("tag")?
+                                                .as_str()
+                                                .map(|t| t.to_string())
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(tag) = lbin_tag {
+                                        let buy_price = flip_tracker_ws.lock().ok().and_then(|t| {
+                                            // COFL may end the name with "!" or "." as a marker.
+                                            let key = item_name.to_lowercase();
+                                            let key = key.trim_end_matches(['!', '.', ' ']);
+                                            t.get(key).map(|e| e.1).filter(|b| *b > 0)
+                                        });
+                                        let ign = ingame_name_listing.clone();
+                                        let max_age = config_clone.new_item_max_age_days;
+                                        let undercut = config_clone.new_item_lbin_undercut_percent;
+                                        let flag = bazaar_flips_paused_ws.clone();
+                                        let queue = command_queue_clone.clone();
+                                        tokio::spawn(async move {
+                                            let mut list_price = price;
+                                            if let Some((lbin, age)) =
+                                                frikadellen_baf::new_item_pricing::new_item_lbin(
+                                                    &tag, &ign, max_age,
+                                                )
+                                                .await
+                                            {
+                                                let floor = buy_price
+                                                    .map(frikadellen_baf::new_item_pricing::break_even_price)
+                                                    .unwrap_or(0);
+                                                list_price = frikadellen_baf::new_item_pricing::undercut_price(
+                                                    lbin, undercut, floor,
+                                                );
+                                                info!(
+                                                    "[createAuction] New item {} ({} days old): listing at {} ({}% under lowest BIN {}, floor {}) instead of Coflnet's {}",
+                                                    item_name, age, list_price, undercut, lbin, floor, price
+                                                );
+                                            }
+                                            let cmd = CommandType::SellToAuction {
+                                                item_name,
+                                                starting_bid: list_price,
+                                                duration_hours: duration,
+                                                item_slot,
+                                                item_id,
+                                                priced_count: 1,
+                                            };
+                                            let deadline = tokio::time::Instant::now()
+                                                + tokio::time::Duration::from_secs(30);
+                                            while flag.load(Ordering::Relaxed)
+                                                && tokio::time::Instant::now() < deadline
+                                            {
+                                                sleep(Duration::from_millis(250)).await;
+                                            }
+                                            queue.enqueue(cmd, CommandPriority::High, false);
+                                        });
+                                        continue;
+                                    }
                                     let cmd = CommandType::SellToAuction {
                                         item_name,
                                         starting_bid: price,
