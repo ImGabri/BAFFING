@@ -606,8 +606,14 @@ pub(super) fn is_bazaar_order_entry_name(name: &str) -> bool {
     false
 }
 
+/// Hypixel prefixes some bazaar names (gemstones) with a private-use icon
+/// glyph in the orders window but not in chat or commands, so the glyph is
+/// dropped to make both spellings match.
 pub(super) fn normalize_bazaar_order_text(text: &str) -> String {
     remove_mc_colors(text)
+        .chars()
+        .filter(|c| !('\u{e000}'..='\u{f8ff}').contains(c))
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

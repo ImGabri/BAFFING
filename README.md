@@ -57,9 +57,9 @@ Automated bazaar flip macro: places buy/sell orders, monitors fill status, colle
 
 Bazaar runs in the gaps between AH flip bursts and is built not to get stuck:
 
-- **No buying past unclaimed orders.** A new buy order is only placed when the orders window was read in the last 5 minutes, no filled order has been waiting to be claimed for more than 2.5 minutes, at least 10 inventory slots are free and the order is worth at least 100k.
-- **Order slots for selling.** Buy orders leave 4 order slots free, so bought items can always be listed. The order limit is read from Hypixel's "You reached your maximum of N Bazaar orders!" message, so a Bazaar Flipper upgrade is picked up automatically.
-- **Sell offers are cancelled only when that helps.** A sell offer is relisted at the normal age once Coflnet recommends a lower price or reports it undercut; otherwise it waits up to an hour. Cancelling and relisting at the same price only loses the place in the queue.
+- **No buying past unclaimed orders.** A new buy order is only placed when the orders window was read in the last 5 minutes, no filled order has been waiting to be claimed for more than 2.5 minutes, at least 10 inventory slots are free and the order is worth at least 250k.
+- **Order slots for selling.** Buy orders leave 2 order slots free, so bought items can always be listed. The order limit is read from Hypixel's "You reached your maximum of N Bazaar orders!" message, so a Bazaar Flipper upgrade is picked up automatically.
+- **Sell offers are cancelled only when that helps.** A sell offer is relisted at the normal age once Coflnet recommends a lower price; otherwise it waits up to two hours. Coflnet's "undercut" messages are only logged: relisting on them mostly put the offer back at the same price. Cancelling and relisting at the same price only loses the place in the queue.
 - **No pointless clicks.** A sell is skipped when the item is already listed and none is left in the inventory. Manage Orders is only opened when an order filled or the orders were last checked 2.5 minutes ago or more.
 - **Humanized clicks.** Every bazaar click waits a short, randomized pause, and a click is abandoned if the window changed in the meantime.
 
@@ -350,7 +350,7 @@ stealth_daily_online_minutes = 600    # per-day online allowance, 0 = no cap
 ```
 
 - Every online span and every offline gap is drawn from its range with a triangular distribution, so draws cluster in the middle of the range instead of bouncing between two fixed endpoints.
-- The daily allowance is redrawn ±25% every day, so no two days match. Once it is spent the bot does not take another short nap: it logs off for the night, sized at roughly 24 hours minus whatever it actually played (clamped to 4h..16h and jittered ±45 minutes).
+- The daily allowance is redrawn within ±9% every day (660 minutes gives 10–12 hours), so no two days match. Once it is spent the bot does not take another short nap: it logs off for the night. The night sits at a fixed time of day per account (starting between 02:00 and 04:00 UTC, ±45 minutes each day, lasting 7.5–9.5 hours), so days average 24 hours instead of drifting later. While online, the bot pauses bazaar work for 1–3 minutes every 30–60 minutes; AH flips are still bought and items still listed and claimed.
 - The day is persisted in `stealth_day.json` next to the executable, so a crash or a manual restart mid-day does not hand the account a fresh allowance, and only time spent online counts against it.
 - It overrides the humanization ranges above for scheduled breaks while it is on (those still drive the panel's on-demand break button).
 
@@ -416,7 +416,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `bazaar_order_check_interval_seconds` | integer | `60` | How often to check bazaar order status (seconds) |
-| `bazaar_order_cancel_minutes_per_million` | integer | `1` | Minutes to wait per million coins before cancelling stale orders (at least 5 minutes). Sell offers use this age only once they are undercut; otherwise they wait an hour |
+| `bazaar_order_cancel_minutes_per_million` | integer | `1` | Minutes to wait per million coins before cancelling stale orders (at least 5 minutes). Sell offers use this age only once Coflnet recommends a lower price; otherwise they wait two hours |
 | `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage (1.0 if you have the tax perk) |
 
 ### Webhooks

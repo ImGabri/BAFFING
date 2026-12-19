@@ -81,8 +81,9 @@ const ORDER_VISIT_SECS: u64 = 150;
 pub const BAZAAR_BUY_MIN_FREE_SLOTS: u8 = 10;
 /// Smaller buy orders are skipped. Of 3463 COFL recommendations priced against
 /// the live bazaar, those under 100k were 38% of the orders and 9% of the
-/// potential profit, for the same menu work.
-pub const BAZAAR_BUY_MIN_VALUE: f64 = 100_000.0;
+/// potential profit, for the same menu work. A replay of Dec 17-19 orders
+/// found 250k at least as profitable as 100k with fewer clicks.
+pub const BAZAAR_BUY_MIN_VALUE: f64 = 250_000.0;
 
 /// The account's bazaar order limit (21, or more with Bazaar Flipper
 /// upgrades), updated from Hypixel's "You reached your maximum of N Bazaar
@@ -93,7 +94,8 @@ pub static BAZAAR_ORDER_LIMIT: std::sync::atomic::AtomicUsize =
 /// Order slots kept free of new buy orders, so items that were bought can
 /// always be listed. On 2026-12-18, 61 sell offers were refused at the 21-order
 /// limit in under three hours, leaving bought items stuck in the inventory.
-const SELL_RESERVED_SLOTS: usize = 4;
+/// A replay of Dec 17-19 orders put 2 slots about 0.2M/h ahead of 3 and 4.
+const SELL_RESERVED_SLOTS: usize = 2;
 
 /// Record the limit named in a "You reached your maximum of N Bazaar orders!"
 /// chat message.

@@ -13,15 +13,27 @@
 //!   configured range with a triangular distribution so mid-length sessions
 //!   cluster the way a person's sessions do, instead of every draw landing
 //!   somewhere in a flat, uniform cloud (or worse, on the same endpoint);
-//! * **the daily budget** — how much online time one "day" gets, redrawn ±25%
-//!   each day. Once it is spent the bot does not take another short nap, it
-//!   logs off for a human-sized night: roughly 24h minus whatever was played.
+//! * **the daily budget** — how much online time one "day" gets, redrawn ±9%
+//!   each day. Once it is spent the bot does not take
+//!   another short nap, it logs off for the night;
+//! * **the night** — anchored to the wall clock, not to the hours played. Each
+//!   account sleeps in its own window (a start between 02:00 and 04:00 UTC
+//!   derived from the name, ±45 min each day, 7.5–9.5 h long), so the first
+//!   login of every day lands at about the same clock time and a day lasts
+//!   24 h on average. The old "24 h minus online time" night ignored the short
+//!   breaks, so days ran 27–29 h and the login drifted 3–5 h later every day.
+//!
+//! It also holds the small timing helpers the rest of the bot uses to stop
+//! acting on a metronome: short in-session pauses, jittered timer intervals, a
+//! log-normal rest between commands and the bazaar resume after Coflnet's AH
+//! countdown.
 //!
 //! Both numbers are persisted next to `rest_break.json`, so a crash or a manual
 //! restart in the middle of a day does not hand the account a fresh budget and
 //! a break cannot be laundered into extra play time.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rand::Rng;
@@ -44,8 +56,8 @@ pub fn sample_range(min: u64, max: u64) -> u64 {
     (a + b) / 2
 }
 
-/// Daily online allowance drawn around the configured hint: `hint ±25%`, so no
-/// two days carry the same budget. Hints below 15 minutes are floored, because
+/// Daily online allowance drawn around the configured hint: `hint ±1/11` (660
+/// minutes gives 10-12 h), so no two days carry the same budget. Hints below 15 minutes are floored, because
 /// an allowance that small only produces machine-short days.
 ///
 /// Returns 0 for a 0 hint, which is the "no daily cap" signal.
@@ -53,8 +65,8 @@ pub fn draw_budget_secs(hint_secs: u64) -> u64 {
     if hint_secs == 0 {
         return 0;
     }
-    let lo = (hint_secs * 3 / 4).max(15 * 60);
-    let hi = (hint_secs * 5 / 4).max(lo + 60);
+    let lo = (hint_secs * 10 / 11).max(15 * 60);
+    let hi = (hint_secs * 12 / 11).max(lo + 60);
     sample_range(lo, hi)
 }
 
@@ -66,19 +78,341 @@ pub fn plan_online_secs(drawn_secs: u64, remaining_secs: u64, min_session_secs: 
     drawn_secs.min(remaining_secs.max(min_session_secs))
 }
 
-/// How long the account stays offline when the daily budget is spent.
+const DAY_SECS: u64 = 24 * 60 * 60;
+
+// ── Wall-clock nights ────────────────────────────────────────────────────────
+
+/// Earliest per-account night start, seconds after UTC midnight (02:00).
+pub const NIGHT_BASE_EARLIEST_SECS: u64 = 2 * 60 * 60;
+/// Width of the per-account night-start range (02:00–04:00 UTC).
+pub const NIGHT_BASE_RANGE_SECS: u64 = 2 * 60 * 60;
+/// Daily wobble around the account's night start.
+pub const NIGHT_JITTER_SECS: u64 = 45 * 60;
+/// Shortest night.
+pub const NIGHT_MIN_SECS: u64 = 7 * 60 * 60 + 30 * 60;
+/// Longest night.
+pub const NIGHT_MAX_SECS: u64 = 9 * 60 * 60 + 30 * 60;
+/// Shortest span a login inside (or right before) the night window gets: a
+/// person who sits down late still stays a few minutes.
+pub const LATE_SPAN_SECS: u64 = 10 * 60;
+
+/// splitmix64 finaliser: a fixed, version-independent mixer, so the same
+/// account gets the same windows on every build and every restart.
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// FNV-1a over the lowercased name.
+fn name_seed(ign: &str) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in ign.trim().to_lowercase().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Deterministic uniform value in `[0, 1)` for (`seed`, `salt`).
+fn unit(seed: u64, salt: u64) -> f64 {
+    (mix64(seed ^ mix64(salt)) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Deterministic triangular value in `[0, 1)`: the mean of two units.
+fn tri_unit(seed: u64, salt: u64) -> f64 {
+    (unit(seed, salt) + unit(seed, salt ^ 0x5555_5555_5555_5555)) / 2.0
+}
+
+/// The account's usual night start, seconds after UTC midnight, somewhere in
+/// 02:00–04:00 UTC. Stable per name, so it needs no config field and no file.
+pub fn night_base_secs(ign: &str) -> u64 {
+    NIGHT_BASE_EARLIEST_SECS + mix64(name_seed(ign)) % NIGHT_BASE_RANGE_SECS
+}
+
+/// One night: offline from `start_unix` until `end_unix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Night {
+    pub start_unix: u64,
+    pub end_unix: u64,
+}
+
+impl Night {
+    pub fn contains(&self, now_unix: u64) -> bool {
+        self.start_unix <= now_unix && now_unix < self.end_unix
+    }
+}
+
+/// The night that starts on UTC day `day` (days since the epoch): the
+/// account's base start ±45 min, 7.5–9.5 h long, both drawn from the name and
+/// the date so a restart never redraws them.
+pub fn night_of_day(ign: &str, day: u64) -> Night {
+    let seed = name_seed(ign);
+    let jitter = (tri_unit(seed, day.wrapping_mul(4)) * (2 * NIGHT_JITTER_SECS + 1) as f64) as i64
+        - NIGHT_JITTER_SECS as i64;
+    let start = (day * DAY_SECS + night_base_secs(ign)) as i64 + jitter;
+    let len = NIGHT_MIN_SECS
+        + (tri_unit(seed, day.wrapping_mul(4) + 1) * (NIGHT_MAX_SECS - NIGHT_MIN_SECS + 1) as f64)
+            as u64;
+    let start = start.max(0) as u64;
+    Night {
+        start_unix: start,
+        end_unix: start + len,
+    }
+}
+
+/// The night in progress at `now_unix`, or the next one to come.
+pub fn current_or_next_night(ign: &str, now_unix: u64) -> Night {
+    let today = now_unix / DAY_SECS;
+    for day in today.saturating_sub(1)..=today + 2 {
+        let night = night_of_day(ign, day);
+        if night.end_unix > now_unix {
+            return night;
+        }
+    }
+    // Unreachable: a night never ends more than a day after it starts.
+    night_of_day(ign, today + 1)
+}
+
+/// True when UTC day `day` is this account's lighter day of its week. One
+/// weekday per 7-day block, drawn from the name and the block.
+pub fn is_light_day(ign: &str, day: u64) -> bool {
+    let week = day / 7;
+    mix64(name_seed(ign) ^ mix64(week.wrapping_add(0xD1B5))) % 7 == day % 7
+}
+
+/// The day's allowance: [`draw_budget_secs`]. `day` is the UTC date the day
+/// starts on (kept for the light-day option, which is off).
+pub fn draw_day_budget_secs(hint_secs: u64, ign: &str, day: u64) -> u64 {
+    // The lighter weekly day is off: it cost about 4% of the week's profit,
+    // and the allowance already varies from day to day.
+    let _ = (ign, day);
+    draw_budget_secs(hint_secs)
+}
+
+/// Upper end of the next short break, paced so what is left of today's budget
+/// still fits before the night starts.
 ///
-/// The day should end where a person's day ends: about 24h after it started,
-/// minus whatever was actually played. Clamped to 4–16h so an extreme day still
-/// gets a plausible night, then jittered ±45 minutes so two consecutive nights
-/// are never the same length.
-pub fn long_break_secs(spent_secs: u64) -> u64 {
-    const DAY: u64 = 24 * 60 * 60;
-    const MIN: u64 = 4 * 60 * 60;
-    const MAX: u64 = 16 * 60 * 60;
-    let base = DAY.saturating_sub(spent_secs).max(MIN);
-    let jitter = sample_range(0, 90 * 60) as i64 - 45 * 60;
-    (base as i64 + jitter).clamp(MIN as i64, MAX as i64) as u64
+/// `slack` is the waking time left beyond the remaining budget; it is shared
+/// out over the breaks still to come (about one per remaining session). The
+/// result stays inside `min_break..=max_break`, so pacing only ever shortens
+/// breaks and never invents a nap shorter than the configured minimum. With
+/// the cap disabled (`remaining == u64::MAX`) nothing is paced.
+pub fn paced_max_break_secs(
+    min_break: u64,
+    max_break: u64,
+    until_night_secs: u64,
+    remaining_budget_secs: u64,
+    avg_session_secs: u64,
+) -> u64 {
+    let max_break = max_break.max(min_break);
+    if remaining_budget_secs == u64::MAX {
+        return max_break;
+    }
+    let slack = until_night_secs.saturating_sub(remaining_budget_secs);
+    let breaks_left = remaining_budget_secs
+        .div_ceil(avg_session_secs.max(60))
+        .max(1);
+    (slack / breaks_left).clamp(min_break, max_break)
+}
+
+/// Length of the next online span: [`plan_online_secs`], then cut so it ends
+/// when the night starts. A login inside the night window (or minutes before
+/// it) still gets [`LATE_SPAN_SECS`].
+pub fn plan_span_secs(
+    drawn_secs: u64,
+    remaining_secs: u64,
+    min_session_secs: u64,
+    now_unix: u64,
+    night: Night,
+) -> u64 {
+    let planned = plan_online_secs(drawn_secs, remaining_secs, min_session_secs);
+    let until_night = night.start_unix.saturating_sub(now_unix);
+    planned.min(until_night.max(LATE_SPAN_SECS))
+}
+
+/// `HH:MM UTC` for log lines.
+pub fn utc_hhmm(unix: u64) -> String {
+    chrono::DateTime::from_timestamp(unix as i64, 0)
+        .map(|d| d.format("%a %H:%M UTC").to_string())
+        .unwrap_or_else(|| unix.to_string())
+}
+
+/// What the scheduler does once an online span is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakPlan {
+    /// A nap of this many seconds; the day goes on.
+    Short(u64),
+    /// Off for the night: this many seconds, until the night window ends.
+    Night(u64),
+}
+
+/// Decide between a nap and the night.
+///
+/// The night starts when today's budget is gone, or when the nap plus one more
+/// minimum session would run into the night window anyway. Either way it ends
+/// when the window ends, so the next day always starts at the account's usual
+/// wake-up time and the day length averages 24 h however the day went.
+pub fn plan_break(
+    now_unix: u64,
+    night: Night,
+    day_over: bool,
+    short_secs: u64,
+    min_session_secs: u64,
+    min_break_secs: u64,
+) -> BreakPlan {
+    let into_night = now_unix
+        .saturating_add(short_secs)
+        .saturating_add(min_session_secs)
+        > night.start_unix;
+    if day_over || into_night {
+        BreakPlan::Night(night.end_unix.saturating_sub(now_unix).max(min_break_secs))
+    } else {
+        BreakPlan::Short(short_secs)
+    }
+}
+
+// ── In-session short pauses ──────────────────────────────────────────────────
+
+/// Gap between two short pauses: 30–60 min.
+pub const MICRO_PAUSE_GAP_SECS: (u64, u64) = (30 * 60, 60 * 60);
+/// Length of a short pause: 1–3 min.
+pub const MICRO_PAUSE_LEN_SECS: (u64, u64) = (60, 3 * 60);
+
+/// Unix millis until which the current short pause runs (0 = none).
+static MICRO_PAUSE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Unix millis of the last AH flip Coflnet sent.
+static LAST_AH_FLIP_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Wall-clock unix millis.
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Draw the next short pause: (seconds until it starts, seconds it lasts).
+pub fn next_micro_pause() -> (u64, u64) {
+    let mut rng = rand::rng();
+    (
+        rng.random_range(MICRO_PAUSE_GAP_SECS.0..=MICRO_PAUSE_GAP_SECS.1),
+        rng.random_range(MICRO_PAUSE_LEN_SECS.0..=MICRO_PAUSE_LEN_SECS.1),
+    )
+}
+
+/// Start a short pause lasting `secs`.
+pub fn begin_micro_pause(secs: u64) {
+    MICRO_PAUSE_UNTIL_MS.store(now_unix_ms() + secs * 1000, Ordering::Relaxed);
+}
+
+/// True while a short pause runs: no bazaar, listing or claim GUI work. AH buys
+/// are not affected.
+pub fn micro_pause_active() -> bool {
+    now_unix_ms() < MICRO_PAUSE_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+/// Unix millis the bazaar last resumed after an AH countdown.
+static BAZAAR_RESUMED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Note that the bazaar just resumed after an AH countdown.
+pub fn note_bazaar_resumed() {
+    BAZAAR_RESUMED_MS.store(now_unix_ms(), Ordering::Relaxed);
+}
+
+/// Milliseconds since the bazaar last resumed (`u64::MAX` = never).
+pub fn ms_since_bazaar_resume() -> u64 {
+    match BAZAAR_RESUMED_MS.load(Ordering::Relaxed) {
+        0 => u64::MAX,
+        t => now_unix_ms().saturating_sub(t),
+    }
+}
+
+/// Note that Coflnet just sent an AH flip (drives the bazaar resume).
+pub fn note_ah_flip() {
+    LAST_AH_FLIP_MS.store(now_unix_ms(), Ordering::Relaxed);
+}
+
+/// Unix millis of the last AH flip, 0 = none yet.
+pub fn last_ah_flip_ms() -> u64 {
+    LAST_AH_FLIP_MS.load(Ordering::Relaxed)
+}
+
+// ── Jitter helpers ───────────────────────────────────────────────────────────
+
+/// Standard normal draw (Box–Muller).
+fn standard_normal() -> f64 {
+    let mut rng = rand::rng();
+    let u1: f64 = 1.0 - rng.random::<f64>(); // (0, 1]
+    let u2: f64 = rng.random::<f64>();
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// Log-normal draw with the given median, clamped to `floor..=cap`.
+pub fn lognormal_clamped(median: f64, sigma: f64, floor: f64, cap: f64) -> f64 {
+    (median * (sigma * standard_normal()).exp()).clamp(floor, cap.max(floor))
+}
+
+/// Rest between two queued commands: log-normal around the configured
+/// `command_delay_ms` (σ 0.35), never below 0.6× or above 3× of it.
+pub fn command_rest_ms(configured_ms: u64) -> u64 {
+    if configured_ms == 0 {
+        return 0;
+    }
+    let base = configured_ms as f64;
+    lognormal_clamped(base, 0.35, base * 0.6, base * 3.0).round() as u64
+}
+
+/// A rest of at least `floor_ms`: the floor plus a log-normal extra (median
+/// a quarter of the floor, at most twice the floor), for delays that must not
+/// get shorter than configured.
+pub fn rest_at_least_ms(floor_ms: u64) -> u64 {
+    if floor_ms == 0 {
+        return 0;
+    }
+    let floor = floor_ms as f64;
+    floor_ms + lognormal_clamped(floor * 0.25, 0.6, 0.0, floor * 2.0).round() as u64
+}
+
+/// A timer interval multiplied by a random 0.7–1.5, so periodic work does not
+/// tick on a fixed clock.
+pub fn jittered_secs(base_secs: u64) -> u64 {
+    let factor = rand::rng().random_range(0.7..=1.5);
+    ((base_secs as f64 * factor).round() as u64).max(1)
+}
+
+/// How long the bazaar stays paused after Coflnet's AH countdown: 18–24 s (it was a fixed 20 s).
+pub fn draw_countdown_pause_ms() -> u64 {
+    rand::rng().random_range(18_000..=24_000)
+}
+
+/// Quiet time after the last AH flip of a burst before bazaar work resumes:
+/// log-normal, 3–20 s.
+pub fn draw_post_flip_quiet_ms() -> u64 {
+    lognormal_clamped(7_000.0, 0.5, 3_000.0, 20_000.0) as u64
+}
+
+/// Extra wait before a Manage Orders visit queued right after the bazaar
+/// resumes: 5–40 s, so the visit is not phase-locked to the countdown.
+pub fn draw_order_visit_delay_secs() -> u64 {
+    rand::rng().random_range(5..=40)
+}
+
+/// When the bazaar may resume: the countdown pause deadline, or `quiet_ms`
+/// after the last AH flip that came in during this pause, whichever is later.
+/// Flips older than `paused_at_ms` belong to an earlier burst and are ignored.
+pub fn bazaar_resume_at_ms(
+    countdown_deadline_ms: u64,
+    paused_at_ms: u64,
+    last_flip_ms: u64,
+    quiet_ms: u64,
+) -> u64 {
+    if last_flip_ms >= paused_at_ms && last_flip_ms > 0 {
+        countdown_deadline_ms.max(last_flip_ms.saturating_add(quiet_ms))
+    } else {
+        countdown_deadline_ms
+    }
 }
 
 /// Path of the stealth day state, kept next to the executable alongside
@@ -145,7 +479,7 @@ impl StealthTracker {
                     ign: ign.to_string(),
                     anchor_unix: now_unix,
                     spent_secs: 0,
-                    budget_secs: draw_budget_secs(daily_hint_secs),
+                    budget_secs: draw_day_budget_secs(daily_hint_secs, ign, now_unix / DAY_SECS),
                 },
                 path,
                 daily_hint_secs,
@@ -163,7 +497,7 @@ impl StealthTracker {
         if self.daily_hint_secs == 0 {
             self.day.budget_secs = 0;
         } else if self.day.budget_secs == 0 {
-            self.day.budget_secs = draw_budget_secs(self.daily_hint_secs);
+            self.day.budget_secs = self.draw_budget();
         }
     }
 
@@ -213,12 +547,31 @@ impl StealthTracker {
     }
 
     /// Roll over to a new day that starts after `offline_secs` of being logged
-    /// off, with a freshly drawn allowance.
+    /// off, with a freshly drawn allowance (lighter on the account's light day).
     pub fn start_new_day(&mut self, now_unix: u64, offline_secs: u64) {
         self.day.anchor_unix = now_unix.saturating_add(offline_secs);
         self.day.spent_secs = 0;
-        self.day.budget_secs = draw_budget_secs(self.daily_hint_secs);
+        self.day.budget_secs = self.draw_budget();
         self.save();
+    }
+
+    /// Allowance for the day starting at `anchor_unix`.
+    fn draw_budget(&self) -> u64 {
+        draw_day_budget_secs(
+            self.daily_hint_secs,
+            &self.day.ign,
+            self.day.anchor_unix / DAY_SECS,
+        )
+    }
+
+    /// Account this day belongs to.
+    pub fn ign(&self) -> &str {
+        &self.day.ign
+    }
+
+    /// True when a daily cap is configured (nights only apply then).
+    pub fn cap_enabled(&self) -> bool {
+        self.day.budget_secs > 0
     }
 
     fn save(&self) {
@@ -291,27 +644,9 @@ mod tests {
         let hint = 600 * 60;
         for _ in 0..200 {
             let b = draw_budget_secs(hint);
-            assert!((hint * 3 / 4..=hint * 5 / 4).contains(&b), "{b}");
+            assert!((hint * 10 / 11..=hint * 12 / 11).contains(&b), "{b}");
         }
         assert_eq!(draw_budget_secs(0), 0);
-    }
-
-    #[test]
-    fn a_night_off_ends_near_a_day() {
-        // Any day gets a plausible night: never machine-short, never a week.
-        for spent in [0, 4 * 3600, 10 * 3600, 20 * 3600, 40 * 3600] {
-            let off = long_break_secs(spent);
-            assert!(
-                (4 * 3600..=16 * 3600).contains(&off),
-                "spent {spent} → {off}"
-            );
-        }
-        // 10h played closes a 24h day: 14h off, ±45min of jitter.
-        let off = long_break_secs(10 * 3600);
-        assert!(
-            (14 * 3600 - 45 * 60..=14 * 3600 + 45 * 60).contains(&off),
-            "{off}"
-        );
     }
 
     #[test]
@@ -385,7 +720,7 @@ mod tests {
 
         // Rolling the day resets the spend and moves the anchor past the night.
         let mut day = resumed;
-        day.start_new_day(1_000_030, long_break_secs(day.spent_secs()));
+        day.start_new_day(1_000_030, 9 * 3600);
         assert_eq!(day.spent_secs(), 0);
         assert!(!day.exceeded());
         assert!(day.budget_secs() > 0);
@@ -421,5 +756,359 @@ mod tests {
         assert_eq!(day.budget_secs(), 0);
         day.add_spent(50 * 3600);
         assert!(!day.exceeded());
+    }
+
+    // ── Wall-clock nights ────────────────────────────────────────────────
+
+    const NAMES: [&str; 5] = ["ImGabri", "Notch", "Jeb_", "dinnerbone", "x"];
+
+    #[test]
+    fn night_windows_stay_inside_the_account_window() {
+        for name in NAMES {
+            let base = night_base_secs(name);
+            assert!((2 * 3600..4 * 3600).contains(&base), "{name}: base {base}");
+            for day in 20_000..20_400u64 {
+                let night = night_of_day(name, day);
+                let start_of_day = night.start_unix as i64 - (day * DAY_SECS) as i64;
+                assert!(
+                    (start_of_day - base as i64).abs() <= NIGHT_JITTER_SECS as i64,
+                    "{name} day {day}: start {start_of_day} vs base {base}"
+                );
+                let len = night.end_unix - night.start_unix;
+                assert!(
+                    (NIGHT_MIN_SECS..=NIGHT_MAX_SECS).contains(&len),
+                    "{name} day {day}: len {len}"
+                );
+                // Same inputs, same night: restarts never redraw it.
+                assert_eq!(night, night_of_day(name, day));
+                // Nights never overlap the next one.
+                assert!(night.end_unix < night_of_day(name, day + 1).start_unix);
+            }
+        }
+    }
+
+    #[test]
+    fn night_jitter_actually_varies() {
+        let starts: std::collections::HashSet<u64> = (20_000..20_030u64)
+            .map(|d| night_of_day("Notch", d).start_unix % DAY_SECS)
+            .collect();
+        assert!(starts.len() > 20, "only {} distinct starts", starts.len());
+    }
+
+    #[test]
+    fn current_or_next_night_finds_the_right_one() {
+        let day = 20_441u64;
+        let night = night_of_day("Notch", day);
+        // Before it: the upcoming night.
+        assert_eq!(current_or_next_night("Notch", night.start_unix - 60), night);
+        // Inside it: the same night.
+        let mid = night.start_unix + 3600;
+        assert!(night.contains(mid));
+        assert_eq!(current_or_next_night("Notch", mid), night);
+        // After it: tomorrow's.
+        assert_eq!(
+            current_or_next_night("Notch", night.end_unix),
+            night_of_day("Notch", day + 1)
+        );
+    }
+
+    #[test]
+    fn one_light_day_per_week() {
+        for name in NAMES {
+            for week in 2_900..2_960u64 {
+                let light = (week * 7..week * 7 + 7)
+                    .filter(|&d| is_light_day(name, d))
+                    .count();
+                assert_eq!(light, 1, "{name} week {week}");
+            }
+        }
+        let hint = 600 * 60;
+        let day = (20_000..20_007u64)
+            .find(|&d| is_light_day("Notch", d))
+            .unwrap();
+        for _ in 0..200 {
+            let b = draw_day_budget_secs(hint, "Notch", day);
+            assert!((hint * 10 / 11..=hint * 12 / 11).contains(&b), "{b}");
+        }
+        let normal = (20_000..20_007u64)
+            .find(|&d| !is_light_day("Notch", d))
+            .unwrap();
+        for _ in 0..200 {
+            let b = draw_day_budget_secs(hint, "Notch", normal);
+            assert!((hint * 10 / 11..=hint * 12 / 11).contains(&b), "{b}");
+        }
+        assert_eq!(draw_day_budget_secs(0, "Notch", day), 0);
+    }
+
+    #[test]
+    fn pacing_only_shortens_breaks() {
+        let (lo, hi) = (30 * 60, 180 * 60);
+        // Plenty of waking time: the configured range.
+        assert_eq!(
+            paced_max_break_secs(lo, hi, 15 * 3600, 3 * 3600, 3 * 3600),
+            hi
+        );
+        // Tight: 12.5 h left, 10.9 h to play in ~4 sessions → ~24 min, floored to 30.
+        assert_eq!(paced_max_break_secs(lo, hi, 45_000, 39_360, 3 * 3600), lo);
+        // In between: slack 4 h over 2 sessions → 2 h.
+        assert_eq!(
+            paced_max_break_secs(lo, hi, 10 * 3600, 6 * 3600, 3 * 3600),
+            2 * 3600
+        );
+        // No cap: untouched.
+        assert_eq!(paced_max_break_secs(lo, hi, 3600, u64::MAX, 3 * 3600), hi);
+    }
+
+    #[test]
+    fn spans_end_at_the_night() {
+        let night = Night {
+            start_unix: 100_000,
+            end_unix: 130_000,
+        };
+        // Far from the night: as drawn.
+        assert_eq!(plan_span_secs(7200, u64::MAX, 3600, 50_000, night), 7200);
+        // Close: cut to the night start.
+        assert_eq!(plan_span_secs(7200, u64::MAX, 3600, 97_000, night), 3000);
+        // Inside the window or right before it: a short late span.
+        assert_eq!(
+            plan_span_secs(7200, u64::MAX, 3600, 99_900, night),
+            LATE_SPAN_SECS
+        );
+        assert_eq!(
+            plan_span_secs(7200, u64::MAX, 3600, 110_000, night),
+            LATE_SPAN_SECS
+        );
+        // The budget still wins when it is the tighter limit.
+        assert_eq!(plan_span_secs(7200, 4000, 3600, 50_000, night), 4000);
+    }
+
+    #[test]
+    fn breaks_turn_into_the_night_at_the_window() {
+        let night = Night {
+            start_unix: 100_000,
+            end_unix: 130_000,
+        };
+        let (min_session, min_break) = (3600, 1800);
+        // A nap with a whole session after it, all before the night.
+        assert_eq!(
+            plan_break(50_000, night, false, 5400, min_session, min_break),
+            BreakPlan::Short(5400)
+        );
+        // The nap + one session would run into the night: night instead.
+        assert_eq!(
+            plan_break(92_000, night, false, 5400, min_session, min_break),
+            BreakPlan::Night(38_000)
+        );
+        // Budget spent: night, until the window ends.
+        assert_eq!(
+            plan_break(60_000, night, true, 5400, min_session, min_break),
+            BreakPlan::Night(70_000)
+        );
+        // Never a night shorter than a nap.
+        assert_eq!(
+            plan_break(129_900, night, true, 5400, min_session, min_break),
+            BreakPlan::Night(min_break)
+        );
+    }
+
+    /// Run the scheduler's span/break loop (same calls, same order as main.rs)
+    /// over `days` simulated days and return each day's (wake-up unix, online
+    /// seconds).
+    fn simulate(name: &str, start_unix: u64, days: usize) -> Vec<(u64, u64)> {
+        let path = temp_path(&format!("sim-{name}"));
+        let _ = std::fs::remove_file(&path);
+        let (min_s, max_s, min_b, max_b) = (60 * 60, 300 * 60, 30 * 60, 180 * 60);
+        // The live setting: 660 min, drawn to 10-12 h a day.
+        let hint = 660 * 60;
+        let mut now = start_unix;
+        let mut day = StealthTracker::load_from(path.clone(), name, now, hint);
+        let mut out = vec![];
+        let mut wake = now;
+        let mut online_today = 0;
+        while out.len() < days {
+            let night = current_or_next_night(name, now);
+            let span = plan_span_secs(
+                sample_range(min_s, max_s),
+                day.remaining_secs(),
+                min_s,
+                now,
+                night,
+            );
+            now += span;
+            online_today += span;
+            day.day.spent_secs += span;
+            let night = current_or_next_night(name, now);
+            let hi = paced_max_break_secs(
+                min_b,
+                max_b,
+                night.start_unix.saturating_sub(now),
+                day.remaining_secs(),
+                (min_s + max_s) / 2,
+            );
+            let short = sample_range(min_b, hi);
+            match plan_break(now, night, day.day_is_over(min_s), short, min_s, min_b) {
+                BreakPlan::Short(secs) => now += secs,
+                BreakPlan::Night(secs) => {
+                    out.push((wake, online_today));
+                    day.start_new_day(now, secs);
+                    now += secs;
+                    wake = now;
+                    online_today = 0;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        out
+    }
+
+    #[test]
+    fn simulated_days_last_24h_and_wake_at_the_same_clock_time() {
+        for name in NAMES {
+            // Start 2026-12-19 14:30 UTC, the live break's end.
+            let days = simulate(name, 1_797_690_590, 22);
+            // Skip the first (partial) day.
+            let wakes: Vec<u64> = days[1..].iter().map(|d| d.0).collect();
+            let base = night_base_secs(name);
+            let earliest = base + NIGHT_MIN_SECS - NIGHT_JITTER_SECS;
+            let latest = base + NIGHT_MAX_SECS + NIGHT_JITTER_SECS;
+            for w in &wakes {
+                let tod = w % DAY_SECS;
+                assert!(
+                    (earliest..=latest).contains(&tod),
+                    "{name}: woke at {:.2}h, window {:.2}–{:.2}h",
+                    tod as f64 / 3600.0,
+                    earliest as f64 / 3600.0,
+                    latest as f64 / 3600.0
+                );
+            }
+            for pair in wakes.windows(2) {
+                let len = pair[1] - pair[0];
+                assert!(
+                    (20 * 3600..=28 * 3600).contains(&len),
+                    "{name}: a {:.1}h day",
+                    len as f64 / 3600.0
+                );
+            }
+            let avg = (wakes[wakes.len() - 1] - wakes[0]) as f64 / (wakes.len() - 1) as f64;
+            assert!(
+                (avg - DAY_SECS as f64).abs() < 30.0 * 60.0,
+                "{name}: average day {:.2}h",
+                avg / 3600.0
+            );
+            // The budget is still spent in the waking part of the day.
+            let online: Vec<u64> = days[1..].iter().map(|d| d.1).collect();
+            let mean = online.iter().sum::<u64>() as f64 / online.len() as f64 / 3600.0;
+            assert!(
+                (7.0..=12.5).contains(&mean),
+                "{name}: {mean:.1}h online/day"
+            );
+            for o in &online {
+                assert!(*o <= 13 * 3600, "{name}: {:.1}h online", *o as f64 / 3600.0);
+            }
+        }
+    }
+
+    // ── Short pauses and jitter ──────────────────────────────────────────
+
+    #[test]
+    fn micro_pauses_stay_in_bounds() {
+        for _ in 0..1000 {
+            let (gap, len) = next_micro_pause();
+            assert!((30 * 60..=60 * 60).contains(&gap), "gap {gap}");
+            assert!((60..=3 * 60).contains(&len), "len {len}");
+        }
+        // Total paused share stays a minority of online time.
+        let (gaps, lens): (Vec<u64>, Vec<u64>) = (0..2000).map(|_| next_micro_pause()).unzip();
+        let share = lens.iter().sum::<u64>() as f64
+            / (gaps.iter().sum::<u64>() + lens.iter().sum::<u64>()) as f64;
+        assert!((0.01..=0.1).contains(&share), "{share}");
+    }
+
+    #[test]
+    fn a_micro_pause_switches_on_and_off() {
+        MICRO_PAUSE_UNTIL_MS.store(0, Ordering::Relaxed);
+        assert!(!micro_pause_active());
+        begin_micro_pause(60);
+        assert!(micro_pause_active());
+        MICRO_PAUSE_UNTIL_MS.store(now_unix_ms() - 1, Ordering::Relaxed);
+        assert!(!micro_pause_active());
+    }
+
+    #[test]
+    fn jittered_intervals_stay_in_range() {
+        let draws: Vec<u64> = (0..2000).map(|_| jittered_secs(60)).collect();
+        assert!(draws.iter().all(|d| (42..=90).contains(d)), "{draws:?}");
+        let distinct: std::collections::HashSet<_> = draws.iter().collect();
+        assert!(distinct.len() > 30);
+        assert!(jittered_secs(0) >= 1);
+    }
+
+    #[test]
+    fn command_rest_is_lognormal_around_the_config() {
+        let mut draws: Vec<u64> = (0..4000).map(|_| command_rest_ms(500)).collect();
+        assert!(draws.iter().all(|d| (300..=1500).contains(d)));
+        draws.sort_unstable();
+        let median = draws[draws.len() / 2];
+        assert!((440..=560).contains(&median), "median {median}");
+        // Right-skewed: the slow tail is longer than the fast one.
+        let p10 = draws[draws.len() / 10];
+        let p90 = draws[draws.len() * 9 / 10];
+        assert!(
+            p90 - median > median - p10,
+            "p10 {p10} p50 {median} p90 {p90}"
+        );
+        assert_eq!(command_rest_ms(0), 0);
+    }
+
+    #[test]
+    fn a_floored_rest_never_goes_below_the_floor() {
+        for _ in 0..2000 {
+            let r = rest_at_least_ms(1500);
+            assert!((1500..=4500).contains(&r), "{r}");
+        }
+        assert_eq!(rest_at_least_ms(0), 0);
+    }
+
+    #[test]
+    fn bazaar_resume_waits_for_the_burst() {
+        for _ in 0..500 {
+            assert!((18_000..=24_000).contains(&draw_countdown_pause_ms()));
+            assert!((3_000..=20_000).contains(&draw_post_flip_quiet_ms()));
+            assert!((5..=40).contains(&draw_order_visit_delay_secs()));
+        }
+        let paused_at = 1_000_000;
+        let deadline = paused_at + 40_000;
+        // No flip in this burst: the countdown deadline.
+        assert_eq!(bazaar_resume_at_ms(deadline, paused_at, 0, 5_000), deadline);
+        // A flip from an earlier burst is ignored.
+        assert_eq!(
+            bazaar_resume_at_ms(deadline, paused_at, paused_at - 1, 5_000),
+            deadline
+        );
+        // An early flip: still the deadline.
+        assert_eq!(
+            bazaar_resume_at_ms(deadline, paused_at, paused_at + 12_000, 5_000),
+            deadline
+        );
+        // A late flip pushes the resume past it.
+        assert_eq!(
+            bazaar_resume_at_ms(deadline, paused_at, paused_at + 38_000, 15_000),
+            paused_at + 53_000
+        );
+    }
+
+    #[test]
+    fn the_live_day_file_still_loads() {
+        // stealth_day.json as written by the previous build (2026-12-19).
+        let path = temp_path("live-format");
+        std::fs::write(
+            &path,
+            r#"{"ign":"ImGabri","anchor_unix":1797690590,"spent_secs":0,"budget_secs":39360}"#,
+        )
+        .unwrap();
+        let day = StealthTracker::load_from(path.clone(), "ImGabri", 1_797_690_600, 600 * 60);
+        assert_eq!(day.budget_secs(), 39_360);
+        assert_eq!(day.spent_secs(), 0);
+        let _ = std::fs::remove_file(&path);
     }
 }

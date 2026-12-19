@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use super::handlers::BotEventHandlers;
+use super::human_timing;
 use super::sign_text;
 use super::vanilla_stack;
 use crate::state::CommandQueue;
@@ -139,6 +140,10 @@ fn reactive_confirm_due(already_sent: bool, escrow_seen: bool, past_miss_deadlin
 /// containers 1..=100 and wraps 100 -> 1 (measured on 79 bot logs, 37 of 37
 /// wraps), so predicting `id + 1` up to 255 sends a click for container 101,
 /// which never exists.
+/// Id of the window that was open when the latest /viewauction went out; its
+/// close packet can arrive after the new purchaseAt is stored. -1 when unset.
+static STALE_CLOSE_WINDOW_ID: AtomicI32 = AtomicI32::new(-1);
+
 fn next_container_id(window_id: u8) -> u8 {
     if window_id >= 100 {
         1
@@ -740,7 +745,7 @@ fn spawn_startup_after_teleport(bot: Client, state: &BotClientState) {
     let enable_bazaar_flips_startup = state.enable_bazaar_flips.clone();
     let last_window_id_startup = state.last_window_id.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(tokio::time::Duration::from_secs(ISLAND_TELEPORT_DELAY_SECS)).await;
+        tokio::time::sleep(jittered_secs(ISLAND_TELEPORT_DELAY_SECS)).await;
         // Go home: friend's island via /visit + slot 11 when
         // visitfriend is active, else /is.
         go_to_island(&bot, &last_window_id_startup).await;
@@ -2657,7 +2662,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                                 crate::utils::process::restart_process();
                             }
                         }
-                        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+                        tokio::time::sleep(jittered_secs(3)).await;
                     }
                 });
             }
@@ -2680,8 +2685,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 let bot_clone = bot.clone();
                 let skyblock_join_time = state.skyblock_join_time.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(LOBBY_COMMAND_DELAY_SECS))
-                        .await;
+                    tokio::time::sleep(jittered_secs(LOBBY_COMMAND_DELAY_SECS)).await;
                     send_chat_command(&bot_clone, "/play sb");
                 });
 
@@ -3603,13 +3607,18 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     crate::hypixel_ping::record_pong(pong.time);
                 }
 
-                ClientboundGamePacket::ContainerClose(_) => {
+                ClientboundGamePacket::ContainerClose(close) => {
                     // Clear grace-period spam and bed-timing flags so a new BIN Auction View
                     // can start fresh.
                     state
                         .grace_period_spam_active
                         .store(false, Ordering::Relaxed);
-                    *state.pending_purchase_at_ms.write() = None;
+                    // A late close of the window that was open when /viewauction
+                    // went out must not wipe the new flip's purchaseAt: 2 of 124
+                    // bed flips lost it that way and fell back to blind bed spam.
+                    if STALE_CLOSE_WINDOW_ID.swap(-1, Ordering::Relaxed) != close.container_id {
+                        *state.pending_purchase_at_ms.write() = None;
+                    }
                     state.bed_timing_active.store(false, Ordering::Relaxed);
                     state.handlers.handle_window_close().await;
                     // Defer the window-JSON rebuild so the event handler returns
@@ -3769,6 +3778,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
 
                         // Line 1 is the typed value, lines 2-4 echo what Hypixel
                         // pre-filled, exactly what vanilla's SignEditScreen sends.
+                        let typing = typing_delay(&text_to_write);
                         let lines = sign_text::update_lines(pos, slot, text_to_write);
                         // Typing takes a moment. Spawned so packet handling is not
                         // held up, and dropped if an AH buy took over meanwhile.
@@ -3776,7 +3786,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         let state = state.clone();
                         let generation = state.command_generation.load(Ordering::SeqCst);
                         tokio::spawn(async move {
-                            tokio::time::sleep(human_pause(BAZAAR_SIGN_PAUSE_MS)).await;
+                            tokio::time::sleep(typing).await;
                             if *state.bot_state.read() != BotState::Bazaar
                                 || state.command_generation.load(Ordering::SeqCst) != generation
                             {
@@ -3819,12 +3829,27 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         };
 
                         *state.auction_step.write() = next_step;
+                        let typing = typing_delay(&text_to_write);
                         // Line 1 is the typed value, lines 2-4 echo what Hypixel
                         // pre-filled, exactly what vanilla's SignEditScreen sends.
                         let lines = sign_text::update_lines(pos, slot, text_to_write);
-                        info!("[Auction] Sign lines sent: {:?}", lines);
-                        let packet = ServerboundSignUpdate { pos, slot, lines };
-                        bot.write_packet(packet);
+                        // Typed, not pasted in the same frame. Spawned so packet
+                        // handling is not held up; dropped if the listing ended.
+                        let bot = bot.clone();
+                        let state = state.clone();
+                        let generation = state.command_generation.load(Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(typing).await;
+                            if *state.bot_state.read() != BotState::Selling
+                                || state.command_generation.load(Ordering::SeqCst) != generation
+                            {
+                                debug!("[Auction] Sign abandoned: the listing ended meanwhile");
+                                return;
+                            }
+                            info!("[Auction] Sign lines sent: {:?}", lines);
+                            let packet = ServerboundSignUpdate { pos, slot, lines };
+                            bot.write_packet(packet);
+                        });
                     }
                 }
 
@@ -4050,6 +4075,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
     match &command.command_type {
         CommandType::SendChat { message } => {
             // Send chat message to Minecraft
+            if human_timing::is_tip_command(message) && !tip_due() {
+                info!("Skipping chat message {}: one /tip per 45-90 min", message);
+                return;
+            }
             info!("Sending chat message: {}", message);
             if message.starts_with('/') {
                 if is_viewauction_command(message) {
@@ -4074,6 +4103,34 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 }
             };
             let chat_command = format!("/viewauction {}", uuid);
+
+            // Bed flip (auction still in its grace period): the buy is timed to
+            // the bed end, so first react like a player would. A non-bed flip
+            // has its purchaseAt in the past and goes out at once.
+            let purchase_at_in_ms = flip
+                .purchase_at_ms
+                .zip(unix_now_ms())
+                .and_then(|(at, now)| at.checked_sub(now));
+            let bed_delay = human_timing::bed_view_delay(&mut rand::rng(), purchase_at_in_ms);
+            if let Some(delay) = bed_delay {
+                // Busy but inert: no window flow runs in Claiming, so the queue
+                // waits and nothing clicks a stray auction view meanwhile.
+                *state.bot_state.write() = BotState::Claiming;
+                info!(
+                    "[AH] Bed flip: waiting {}ms before /viewauction (purchaseAt in {}ms)",
+                    delay.as_millis(),
+                    purchase_at_in_ms.unwrap_or_default()
+                );
+                tokio::time::sleep(delay).await;
+                let now_state = *state.bot_state.read();
+                if now_state != BotState::Claiming {
+                    warn!(
+                        "[AH] Bed flip '{}' dropped: state became {:?} during the wait",
+                        flip.item_name, now_state
+                    );
+                    return;
+                }
+            }
 
             info!("Sending chat command: {}", chat_command);
 
@@ -4105,9 +4162,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // The bot's own reaction time: flip arrived → /viewauction sent.
             // Everything after this is network + Hypixel, already covered by
             // the "/viewauction → …" timing lines.
+            // The bed wait is deliberate, so it is left out of the panel figure.
             if let Some(received_at) = flip.received_at {
                 let reaction = received_at.elapsed();
-                crate::state::reaction_timing::record(reaction);
+                crate::state::reaction_timing::record(
+                    reaction.saturating_sub(bed_delay.unwrap_or_default()),
+                );
                 info!(
                     "[Timing] flip received → /viewauction sent: {:.2}ms",
                     reaction.as_secs_f64() * 1000.0
@@ -4118,6 +4178,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // local Instant later — and only when the auction turns out to be a
             // bed (grace-period) and bedtiming mode is enabled.
             *state.pending_purchase_at_ms.write() = flip.purchase_at_ms;
+            STALE_CLOSE_WINDOW_ID.store(*state.last_window_id.read() as i32, Ordering::Relaxed);
 
             // Reset fast-buy flag before setting state to Purchasing.
             state.fast_buy_clicked.store(false, Ordering::Relaxed);
@@ -4892,8 +4953,12 @@ async fn handle_window_interaction(
                                     if !kind_now.contains("bed") {
                                         break;
                                     }
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(
-                                        BED_WAIT_POLL_MS,
+                                    // Never sleep past the deadline: a whole 20 ms poll
+                                    // made the first click 0-20 ms late.
+                                    let left = wait_deadline
+                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    tokio::time::sleep(left.min(
+                                        tokio::time::Duration::from_millis(BED_WAIT_POLL_MS),
                                     ))
                                     .await;
                                 }
@@ -5380,7 +5445,7 @@ async fn handle_window_interaction(
 
                 if let Some(i) = order_button_slot {
                     // Final guard before clicking — reject if a newer window has taken over.
-                    if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
+                    if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS, false).await {
                         debug!(
                             "[Bazaar] Window {} superseded before order-button click, aborting",
                             window_id
@@ -5419,7 +5484,7 @@ async fn handle_window_interaction(
 
                 match found {
                     Some(i) => {
-                        if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
+                        if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS, true).await {
                             return;
                         }
                         info!("[Bazaar] Found item at slot {}", i);
@@ -5504,7 +5569,7 @@ async fn handle_window_interaction(
                     return;
                 }
 
-                if !bazaar_pause(state, window_id, BAZAAR_CONFIRM_PAUSE_MS).await {
+                if !bazaar_pause(state, window_id, BAZAAR_CONFIRM_PAUSE_MS, true).await {
                     return;
                 }
                 info!("[Bazaar] Confirm screen: clicking slot {}", CONFIRM_SLOT);
@@ -5574,7 +5639,7 @@ async fn handle_window_interaction(
                 amount_slot,
                 is_buy_order && current_step == BazaarStep::SelectOrderType,
             ) {
-                if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
+                if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS, false).await {
                     return;
                 }
                 info!(
@@ -5591,7 +5656,7 @@ async fn handle_window_interaction(
                 current_step == BazaarStep::SelectOrderType
                     || current_step == BazaarStep::SetAmount,
             ) {
-                if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS).await {
+                if !bazaar_pause(state, window_id, BAZAAR_CLICK_PAUSE_MS, false).await {
                     return;
                 }
                 info!("[Bazaar] Price screen: clicking Custom Price at slot {}", i);
@@ -5635,7 +5700,7 @@ async fn handle_window_interaction(
                 window_title, step, item_name
             );
 
-            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            human_wait(state, 300).await;
             if *state.last_window_id.read() != window_id {
                 return;
             }
@@ -5743,7 +5808,7 @@ async fn handle_window_interaction(
                         warn!("[InstaSell] Confirm button not found after 5s — sell may have completed or failed");
                     }
                 }
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                human_wait(state, 500).await;
                 // Reset and return to ManagingOrders so collect can retry
                 info!("[InstaSell] Complete — returning to ManageOrders");
                 *state.insta_sell_item.write() = None;
@@ -5756,7 +5821,7 @@ async fn handle_window_interaction(
         BotState::ClaimingPurchased => {
             if window_title.contains("Auction House") {
                 // Wait for ContainerSetContent to arrive and populate slots
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 // Find the bids button by name like ClaimSold does for Manage
@@ -5791,7 +5856,7 @@ async fn handle_window_interaction(
             } else if window_title.contains("Bids") {
                 info!("[ClaimPurchased] Your Bids opened - looking for Claim All or Sold item");
                 // Wait for ContainerSetContent to arrive and populate slots
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 let mut found = false;
@@ -5829,7 +5894,7 @@ async fn handle_window_interaction(
                 || window_title.contains("Auction View")
             {
                 info!("[ClaimPurchased] Auction View opened - clicking slot 31 to collect");
-                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                human_wait(state, 200).await;
                 click_window_slot(bot, &state.last_window_id, window_id, 31).await;
                 send_raw_close(bot, window_id, &state.handlers);
                 *state.bot_state.write() = BotState::Idle;
@@ -5847,7 +5912,7 @@ async fn handle_window_interaction(
             if window_title.contains("Auction House") {
                 info!("[ClaimSold] Auction House opened - navigating to Manage Auctions (slot 15)");
                 // Wait for ContainerSetContent to arrive and populate slots
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 // Prefer name-based match so a Hypixel UI shift is handled automatically;
@@ -5864,7 +5929,7 @@ async fn handle_window_interaction(
             } else if is_my_auctions_window_title(window_title) {
                 info!("[ClaimSold] My/Manage Auctions opened - looking for claimable items");
                 // Wait for ContainerSetContent to arrive and populate slots
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 // Only scan the window slots (typically 0..27 for a 3-row GUI),
@@ -5926,7 +5991,7 @@ async fn handle_window_interaction(
                 || window_title.contains("Auction View")
             {
                 info!("[ClaimSold] Auction detail opened - looking for Claim button");
-                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                human_wait(state, 200).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 // Prefer fixed slot 31 in auction detail; use name matching only as fallback.
@@ -5996,7 +6061,7 @@ async fn handle_window_interaction(
             // Cancel auction flow: /ah → Manage Auctions → find auction → Cancel Auction → Confirm
             if window_title.contains("Auction House") {
                 info!("[CancelAuction] Auction House opened - navigating to Manage Auctions");
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 if let Some(i) = find_slot_by_name(&slots, "Manage Auctions")
@@ -6010,7 +6075,7 @@ async fn handle_window_interaction(
                 }
             } else if is_my_auctions_window_title(window_title) {
                 info!("[CancelAuction] Manage Auctions opened - searching for target auction");
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 let target_name = state.cancel_auction_item_name.read().clone();
@@ -6063,7 +6128,7 @@ async fn handle_window_interaction(
                 || window_title.contains("Auction View")
             {
                 info!("[CancelAuction] Auction detail opened - looking for Cancel Auction button");
-                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                human_wait(state, 200).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 if let Some(i) = find_slot_by_name(&slots, "Cancel Auction") {
@@ -6085,7 +6150,7 @@ async fn handle_window_interaction(
                 });
             } else if window_title.contains("Confirm") {
                 info!("[CancelAuction] Confirm window opened - confirming cancellation");
-                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                human_wait(state, 200).await;
                 let menu = bot.menu().expect("client inventory unavailable");
                 let slots = menu.slots();
                 // Click Confirm button — typically slot 11 or find by name
@@ -6121,7 +6186,7 @@ async fn handle_window_interaction(
             // slot 31 (price setter), slot 33 (duration), slot 29 (confirm), slot 11 (final confirm)
 
             // Wait for ContainerSetContent to populate slots
-            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(human_pause(300)).await;
 
             let step = *state.auction_step.read();
             let item_name = state.auction_item_name.read().clone();
@@ -6149,7 +6214,7 @@ async fn handle_window_interaction(
                     if window_title.contains("Auction House") {
                         info!("[Auction] AH opened, clicking slot 15 (Manage Auctions nav)");
                         *state.auction_step.write() = AuctionStep::OpenManage;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        human_wait(state, 200).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 15).await;
                     }
                 }
@@ -6169,7 +6234,7 @@ async fn handle_window_interaction(
                             }
                             info!("[Auction] Clicking Create Auction at slot {}", i);
                             *state.auction_step.write() = AuctionStep::ClickCreate;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                            human_wait(state, 200).await;
                             click_window_slot(bot, &state.last_window_id, window_id, i as i16)
                                 .await;
                         } else {
@@ -6185,7 +6250,7 @@ async fn handle_window_interaction(
                         // Co-op AH or similar: jumped directly to "Create Auction" — click slot 48 (BIN)
                         info!("[Auction] Skipped Manage Auctions, in Create Auction — clicking slot 48 (BIN)");
                         *state.auction_step.write() = AuctionStep::SelectBIN;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        human_wait(state, 200).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 48).await;
                     } else if window_title.contains("Create BIN Auction") {
                         // Co-op AH opened "Create BIN Auction" directly (skipping Manage Auctions).
@@ -6231,10 +6296,10 @@ async fn handle_window_interaction(
                                 return;
                             }
                             info!("[Auction] Co-op AH: clicking item at slot {}", i);
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                            tokio::time::sleep(human_pause(200)).await;
                             click_window_slot(bot, &state.last_window_id, window_id, i as i16)
                                 .await;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                            tokio::time::sleep(human_pause(300)).await;
                             info!("[Auction] Co-op AH: clicking slot 31 (price setter)");
                             *state.auction_step.write() = AuctionStep::PriceSign;
                             click_window_slot(bot, &state.last_window_id, window_id, 31).await;
@@ -6253,7 +6318,7 @@ async fn handle_window_interaction(
                     if window_title.contains("Create Auction") && !window_title.contains("BIN") {
                         info!("[Auction] Create Auction window opened, clicking slot 48 (BIN)");
                         *state.auction_step.write() = AuctionStep::SelectBIN;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        human_wait(state, 200).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 48).await;
                     } else if window_title.contains("Create BIN Auction") {
                         // Hypixel sometimes opens "Create BIN Auction" directly after clicking
@@ -6309,10 +6374,10 @@ async fn handle_window_interaction(
                                 "[Auction] ClickCreate→SelectBIN: clicking item at slot {}",
                                 i
                             );
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                            tokio::time::sleep(human_pause(200)).await;
                             click_window_slot(bot, &state.last_window_id, window_id, i as i16)
                                 .await;
-                            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                            tokio::time::sleep(human_pause(300)).await;
                             info!(
                                 "[Auction] ClickCreate→SelectBIN: clicking slot 31 (price setter)"
                             );
@@ -6390,11 +6455,11 @@ async fn handle_window_interaction(
                                 return;
                             }
                             info!("[Auction] Clicking item at slot {}", i);
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                            tokio::time::sleep(human_pause(200)).await;
                             click_window_slot(bot, &state.last_window_id, window_id, i as i16)
                                 .await;
                             // Click slot 31 (price setter) — sign will open, handled in OpenSignEditor
-                            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                            tokio::time::sleep(human_pause(300)).await;
                             info!("[Auction] Clicking slot 31 (price setter)");
                             *state.auction_step.write() = AuctionStep::PriceSign;
                             click_window_slot(bot, &state.last_window_id, window_id, 31).await;
@@ -6411,7 +6476,7 @@ async fn handle_window_interaction(
                     if window_title.contains("Create BIN Auction") {
                         info!("[Auction] Price set, clicking slot 33 (duration)");
                         *state.auction_step.write() = AuctionStep::DurationSign;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        human_wait(state, 200).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 33).await;
                     }
                 }
@@ -6420,7 +6485,7 @@ async fn handle_window_interaction(
                     if window_title.contains("Auction Duration") {
                         info!("[Auction] Auction Duration window opened, clicking slot 16 (sign trigger)");
                         // Sign handler (OpenSignEditor) will fire and advance step to ConfirmSell
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        tokio::time::sleep(human_pause(200)).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 16).await;
                     }
                 }
@@ -6437,7 +6502,7 @@ async fn handle_window_interaction(
                         }
                         info!("[Auction] Both price and duration set, clicking slot 29 (confirm item)");
                         *state.auction_step.write() = AuctionStep::FinalConfirm;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        human_wait(state, 200).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 29).await;
                     }
                 }
@@ -6456,9 +6521,9 @@ async fn handle_window_interaction(
                             return;
                         }
                         info!("[Auction] Confirm BIN Auction window, clicking slot 11 (final confirm)");
-                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        tokio::time::sleep(human_pause(200)).await;
                         click_window_slot(bot, &state.last_window_id, window_id, 11).await;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                        tokio::time::sleep(human_pause(500)).await;
                         if state.command_generation.load(Ordering::SeqCst) != sale
                             || *state.bot_state.read() != BotState::Selling
                             || *state.auction_step.read() != AuctionStep::FinalConfirm
@@ -6503,7 +6568,7 @@ async fn handle_window_interaction(
                 // Bazaar page (main or category) — find "Manage Orders" button
                 // dynamically.  Hypixel may rearrange slots across updates, so we
                 // search by name instead of relying on a hardcoded slot index.
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 if *state.last_window_id.read() != window_id
                     || *state.bot_state.read() != BotState::ManagingOrders
                 {
@@ -6534,7 +6599,7 @@ async fn handle_window_interaction(
                 let persistent_processed = &state.manage_orders_processed;
 
                 // Wait for ContainerSetContent to populate the window
-                tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+                tokio::time::sleep(human_pause(250)).await;
                 if check_manage_orders_deadline(bot, state, window_id) {
                     return;
                 }
@@ -6926,6 +6991,18 @@ async fn handle_window_interaction(
                 // Hypixel opened "Order options" after clicking an order in the list.
                 // This means the order is OPEN (not filled — filled orders collect on click).
                 // After handling ONE order, close and go Idle (one order per cycle).
+
+                // Read the options first, as a player does (the button poll below
+                // answered in ~110 ms). An order click in flight cannot be
+                // interrupted, so a waiting AH buy skips this.
+                if !ah_buy_pending(state) {
+                    tokio::time::sleep(human_pause(BAZAAR_CLICK_PAUSE_MS)).await;
+                    if *state.last_window_id.read() != window_id
+                        || *state.bot_state.read() != BotState::ManagingOrders
+                    {
+                        return;
+                    }
+                }
 
                 let order_ctx = state.managing_order_context.read().clone();
                 let (order_name, order_identity, order_filled_amount) = match &order_ctx {
@@ -7408,7 +7485,7 @@ async fn handle_window_interaction(
             if step == BazaarStep::Initial && window_title.contains("Bazaar") {
                 // Bazaar page (main or category) — find "Sell Inventory Now"
                 // button dynamically.
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 if *state.last_window_id.read() != window_id {
                     return;
                 }
@@ -7422,12 +7499,12 @@ async fn handle_window_interaction(
             } else if step == BazaarStep::SearchResults {
                 // Confirmation page — click slot 11 ("Selling whole inventory")
                 info!("[SellInventoryBz] Confirmation window open — clicking slot 11 to sell");
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                human_wait(state, 300).await;
                 if *state.last_window_id.read() != window_id {
                     return;
                 }
                 click_window_slot(bot, &state.last_window_id, window_id, 11).await;
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                human_wait(state, 500).await;
                 info!("[SellInventoryBz] Done — closing window and going idle");
                 send_raw_close(bot, window_id, &state.handlers);
                 *state.bazaar_step.write() = BazaarStep::Initial;
@@ -7438,7 +7515,7 @@ async fn handle_window_interaction(
             // Opened by /sbmenu — search every slot for a Booster Cookie buff indicator
             // (lore contains "Duration:"). Matches TypeScript cookieHandler.ts slot 51 check.
             info!("[Cookie] /sbmenu window opened — scanning for cookie buff...");
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+            human_wait(state, 500).await;
             let menu = bot.menu().expect("client inventory unavailable");
             let slots = menu.slots();
             let auto_cookie_hours = *state.auto_cookie_hours.read();
@@ -7456,7 +7533,7 @@ async fn handle_window_interaction(
 
             // Close the SkyBlock menu before proceeding
             send_raw_close(bot, window_id, &state.handlers);
-            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            human_wait(state, 300).await;
 
             match cookie_time_secs {
                 None => {
@@ -7518,7 +7595,7 @@ async fn handle_window_interaction(
         BotState::BuyingCookie => {
             // Multi-step cookie buy flow matching TypeScript cookieHandler.ts buyCookie().
             let step = *state.cookie_step.read();
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+            human_wait(state, 500).await;
 
             if step == CookieStep::Initial && window_title.contains("Bazaar") {
                 // Bazaar search results: click slot 11 (the cookie item)
@@ -7640,7 +7717,7 @@ async fn handle_window_interaction(
 
                 // Cookie GUI opened — click slot 11 to consume the cookie
                 info!("[Cookie] Cookie GUI opened — clicking slot 11 to consume");
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                human_wait(state, 500).await;
                 click_window_slot(bot, &state.last_window_id, window_id, 11).await;
                 tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
 
@@ -8588,7 +8665,8 @@ fn last_logged_order_info(is_buy: bool, item_name: &str) -> Option<(i64, f64)> {
         let ts = parts.next()?.parse::<i64>().ok()?;
         let side = parts.next()?.trim();
         let item = parts.next()?.trim();
-        if side == target_side && item == target_item {
+        // Older entries can still hold the gemstone icon glyph.
+        if side == target_side && normalize_bazaar_order_text(item) == target_item {
             let total_value = parts
                 .next()
                 .and_then(|v| v.trim().parse::<f64>().ok())
@@ -8656,7 +8734,7 @@ const SELL_CANCEL_FACTOR: u64 = 4;
 
 /// A sell offer that was never undercut is still cancelled after this long, in
 /// case a lower recommendation was missed.
-const SELL_STALE_CANCEL_SECS: u64 = 3600;
+const SELL_STALE_CANCEL_SECS: u64 = 7200;
 
 /// Cancel a sell offer for age only when that can get a better spot in the
 /// queue. On 2026-12-18, 79 of 98 age-cancelled sell offers were put back at
@@ -9712,32 +9790,117 @@ fn apply_clientside_close(bot: &Client, window_id: u8) {
     }
 }
 
-/// Close whatever container is open, so what follows happens with only the
-/// player's inventory up. A vanilla client has one screen at a time: it
-/// cannot click its own inventory, pick a hotbar slot or right-click an item
-/// while a chest screen is open. Returns false when one is still open.
-/// A pause of `base_ms` stretched by 0-60%, for the GUI steps a player
-/// paces by eye: the same gap to the millisecond every time is a pattern no
-/// player produces.
-fn human_pause(base_ms: u64) -> std::time::Duration {
-    std::time::Duration::from_millis(base_ms + rand::random_range(0..=base_ms * 3 / 5))
+/// When the next `/tip` may run. Coflnet's autotip sends one every 180 s,
+/// 15 an hour on the dot; a player tips now and then.
+static NEXT_TIP_AT: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+/// Whether a `/tip` may run now; if so, the next one waits 45-90 min.
+fn tip_due() -> bool {
+    let now = std::time::Instant::now();
+    let mut next = NEXT_TIP_AT.lock();
+    if !human_timing::tip_allowed(*next, now) {
+        return false;
+    }
+    *next = Some(now + human_timing::tip_gap(&mut rand::rng()));
+    true
+}
+
+/// A fixed timer of `secs`, times a random 0.7-1.5 drawn on every call.
+fn jittered_secs(secs: u64) -> std::time::Duration {
+    human_timing::jitter_interval(&mut rand::rng(), std::time::Duration::from_secs(secs))
+}
+
+/// Wall-clock now in unix ms, as COFL's `purchaseAt` counts.
+fn unix_now_ms() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+}
+
+/// A pause around `median_ms` for the GUI steps a player paces by eye:
+/// log-normal, never under 180 ms (see [`human_timing::pause_ms`]). The same
+/// gap to the millisecond every time is a pattern no player produces.
+fn human_pause(median_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(human_timing::pause_ms(&mut rand::rng(), median_ms))
+}
+
+/// The command generation that last got a hesitation, so one command gets
+/// at most one (listings and Manage Orders run against timeouts).
+static LAST_HESITATION_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Whether an AH buy is running or waiting in the queue.
+fn ah_buy_pending(state: &BotClientState) -> bool {
+    *state.bot_state.read() == BotState::Purchasing
+        || state
+            .command_queue
+            .read()
+            .as_ref()
+            .is_some_and(|queue| queue.critical_queued())
+}
+
+/// [`human_pause`], plus now and then a 0.8-2.5 s hesitation: at most one
+/// per command, never while an AH buy is pending, and cut short the moment
+/// one is queued. Not for steps that a sign or a tight deadline follows.
+async fn human_wait(state: &BotClientState, median_ms: u64) {
+    tokio::time::sleep(human_pause(median_ms)).await;
+    let Some(extra_ms) = human_timing::hesitation_ms(&mut rand::rng()) else {
+        return;
+    };
+    let generation = state.command_generation.load(Ordering::SeqCst);
+    if ah_buy_pending(state) || LAST_HESITATION_GEN.swap(generation, Ordering::AcqRel) == generation
+    {
+        return;
+    }
+    let until = tokio::time::Instant::now() + tokio::time::Duration::from_millis(extra_ms);
+    while tokio::time::Instant::now() < until {
+        if ah_buy_pending(state) || state.command_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let left = until - tokio::time::Instant::now();
+        tokio::time::sleep(left.min(tokio::time::Duration::from_millis(50))).await;
+    }
 }
 
 /// Wait before acting on a bazaar window, as a player who has to find the
-/// button does. Returns false when the window was replaced or another command
-/// (an AH buy) took over meanwhile; the caller must then not click.
-async fn bazaar_pause(state: &BotClientState, window_id: u8, base_ms: u64) -> bool {
+/// button does. `hesitate` allows [`human_wait`]'s hesitation; leave it off
+/// when the click may open a sign. Returns false when the window was replaced
+/// or another command (an AH buy) took over meanwhile; the caller must then
+/// not click.
+async fn bazaar_pause(
+    state: &BotClientState,
+    window_id: u8,
+    median_ms: u64,
+    hesitate: bool,
+) -> bool {
     let generation = state.command_generation.load(Ordering::SeqCst);
-    tokio::time::sleep(human_pause(base_ms)).await;
+    if hesitate {
+        human_wait(state, median_ms).await;
+    } else {
+        tokio::time::sleep(human_pause(median_ms)).await;
+    }
     *state.last_window_id.read() == window_id
         && *state.bot_state.read() == BotState::Bazaar
         && state.command_generation.load(Ordering::SeqCst) == generation
 }
 
-const BAZAAR_CLICK_PAUSE_MS: u64 = 250;
-const BAZAAR_CONFIRM_PAUSE_MS: u64 = 350;
-const BAZAAR_SIGN_PAUSE_MS: u64 = 450;
+// Medians; the old `base + 0-60%` jitter had these as its median.
+const BAZAAR_CLICK_PAUSE_MS: u64 = 325;
+const BAZAAR_CONFIRM_PAUSE_MS: u64 = 455;
 
+/// How long typing `text` into a sign takes.
+fn typing_delay(text: &str) -> std::time::Duration {
+    std::time::Duration::from_millis(human_timing::typing_ms(
+        &mut rand::rng(),
+        text.chars().count(),
+    ))
+}
+
+/// Close whatever container is open, so what follows happens with only the
+/// player's inventory up. A vanilla client has one screen at a time: it
+/// cannot click its own inventory, pick a hotbar slot or right-click an item
+/// while a chest screen is open. Returns false when one is still open.
 async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool {
     let Some(id) = open_menu_id(bot) else {
         return false;
@@ -9753,7 +9916,7 @@ async fn close_open_container(bot: &Client, handlers: &BotEventHandlers) -> bool
         // would still be up, so it is closed the same way
         apply_clientside_close(bot, id);
     }
-    tokio::time::sleep(human_pause(300)).await;
+    tokio::time::sleep(human_pause(390)).await;
     open_menu_id(bot) == Some(0)
 }
 
@@ -9787,13 +9950,13 @@ async fn move_to_first_hotbar_slot(
             return Err("a container opened while moving the item".to_string());
         }
         click_window_slot(bot, &state.last_window_id, 0, slot).await;
-        tokio::time::sleep(human_pause(300)).await;
+        tokio::time::sleep(human_pause(390)).await;
     }
     if !predicted_cursor_empty(bot) {
         warn!("[UseItem] Cursor still holds a stack after the move; closing returns it");
     }
     write_container_close(bot, 0);
-    tokio::time::sleep(human_pause(200)).await;
+    tokio::time::sleep(human_pause(260)).await;
     Ok(())
 }
 
@@ -9825,7 +9988,7 @@ async fn use_inventory_item(
         return Err("not in game".to_string());
     }
     bot.set_selected_hotbar_slot(hotbar_slot);
-    tokio::time::sleep(human_pause(500)).await;
+    tokio::time::sleep(human_pause(650)).await;
     if connection_state(bot) != Some(ConnectionProtocol::Game) || open_menu_id(bot) != Some(0) {
         return Err("left game or a container opened before the right-click".to_string());
     }
@@ -10289,7 +10452,7 @@ async fn run_startup_workflow(
         let _ = event_tx.send(BotEvent::ChatMessage(
             "§f[§4BAF§f]: §a[Startup] Cookie check complete".to_string(),
         ));
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(jittered_secs(1)).await;
     } else {
         info!("[Startup] Step 1/4: Cookie check skipped (AUTO_COOKIE=0)");
     }
@@ -10547,13 +10710,13 @@ mod duplicate_sell_tests {
         // Undercut: the normal age applies.
         assert!(!sell_cancel_due(299, 300, listed(Some(99.9))));
         assert!(sell_cancel_due(300, 300, listed(Some(99.9))));
-        // Not undercut (no or a higher recommendation): wait an hour.
-        assert!(!sell_cancel_due(1200, 300, listed(None)));
-        assert!(!sell_cancel_due(1200, 300, listed(Some(100.0))));
-        assert!(sell_cancel_due(3600, 300, listed(None)));
+        // Not undercut (no or a higher recommendation): wait two hours.
+        assert!(!sell_cancel_due(3600, 300, listed(None)));
+        assert!(!sell_cancel_due(3600, 300, listed(Some(100.0))));
+        assert!(sell_cancel_due(7200, 300, listed(None)));
         // Big offers keep their longer 4x timeout.
-        assert!(!sell_cancel_due(3600, 1200, listed(None)));
-        assert!(sell_cancel_due(4800, 1200, listed(None)));
+        assert!(!sell_cancel_due(7200, 2400, listed(None)));
+        assert!(sell_cancel_due(9600, 2400, listed(None)));
         // Price unknown (placed before a restart): 4x the normal age.
         assert!(!sell_cancel_due(1199, 300, None));
         assert!(sell_cancel_due(1200, 300, None));
@@ -11676,6 +11839,31 @@ mod tests {
             last.is_some(),
             "placed order should be present in bazaar_orders.log"
         );
+    }
+
+    #[test]
+    fn test_gemstone_icon_order_matches_plain_log_entry() {
+        let item = format!(
+            "fine unit test gemstone {}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        // The buy command has no icon; the orders window shows one.
+        log_bazaar_order_placed(true, &item, 5_000_000.0);
+        assert!(last_logged_order_timestamp(true, &format!("\u{E003} {}", item)).is_some());
+        // A sell entry written with the icon by an older build still matches.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(bazaar_order_log_path())
+                .unwrap();
+            writeln!(f, "{}|sell|\u{E003} {}|1000000", chrono::Utc::now().timestamp(), item).unwrap();
+        }
+        assert!(last_logged_order_timestamp(false, &item).is_some());
     }
 
     #[test]

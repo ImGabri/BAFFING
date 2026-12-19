@@ -347,6 +347,22 @@ fn should_drop_bazaar_command_during_ah_pause(
     }
 }
 
+/// Commands that still run during a short in-session pause: AH buys (top
+/// priority, never delayed), plain chat and the island guard's return to the
+/// island. Bazaar, listing and claim GUI work waits until the pause is over.
+fn runs_during_short_pause(command_type: &frikadellen_baf::types::CommandType) -> bool {
+    matches!(
+        command_type,
+        frikadellen_baf::types::CommandType::PurchaseAuction { .. }
+            | frikadellen_baf::types::CommandType::SendChat { .. }
+            | frikadellen_baf::types::CommandType::GoToIsland
+            // Listing and claiming keep the inventory free for AH buys.
+            | frikadellen_baf::types::CommandType::SellToAuction { .. }
+            | frikadellen_baf::types::CommandType::ClaimSoldItem
+            | frikadellen_baf::types::CommandType::ClaimPurchasedItem
+    )
+}
+
 /// Flip tracker entry: (flip, actual_buy_price, purchase_instant, flip_receive_instant)
 /// buy_price is 0 until ItemPurchased fires and updates it.
 /// flip_receive_instant is set when the flip is received and never changed (used for buy-speed).
@@ -3420,6 +3436,9 @@ async fn main() -> Result<()> {
                         CommandPriority::Critical,
                         false, // Not interruptible
                     );
+                    // After the enqueue, so it costs the buy nothing: the
+                    // bazaar resumes a few seconds after the burst's last flip.
+                    frikadellen_baf::stealth::note_ah_flip();
 
                     // Print colorful flip announcement (item name keeps its rarity color code)
                     let profit = flip.target.saturating_sub(flip.starting_bid);
@@ -3553,6 +3572,15 @@ async fn main() -> Result<()> {
                     if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
                         debug!(
                             "Bazaar flips paused (AH flip incoming), skipping: {}",
+                            bazaar_flip.item_name
+                        );
+                        continue;
+                    }
+                    // ...or during a short in-session pause (Coflnet recommends
+                    // it again later; holding it would only make it stale).
+                    if frikadellen_baf::stealth::micro_pause_active() {
+                        debug!(
+                            "Bazaar flips paused (short pause), skipping: {}",
                             bazaar_flip.item_name
                         );
                         continue;
@@ -3914,14 +3942,14 @@ async fn main() -> Result<()> {
                         }
                     }
                     // "Your sell-order for 64x X has been undercut by an order of
-                    // 400x at 15,000.0 per unit": lets the offer be cancelled and
-                    // relisted at the normal age instead of after an hour.
+                    // 400x at 15,000.0 per unit".
                     if let Some((item, price)) = frikadellen_baf::bot::parse_sell_undercut(&msg) {
+                        // Logged only: 22 of 25 relists it triggered went back up at
+                        // the same price and lost their place in the queue.
                         info!(
                             "[BazaarFlips] Sell offer for {} undercut at {:.1}",
                             item, price
                         );
-                        frikadellen_baf::bot::note_sell_recommendation(&item, price);
                     }
                     // Try to parse the Coflnet chat message as a bazaar flip recommendation.
                     // Coflnet may send flip recommendations as chat messages (e.g.
@@ -3930,6 +3958,7 @@ async fn main() -> Result<()> {
                     if enable_bazaar_flips_ws.load(Ordering::Relaxed)
                         && cofl_authenticated_ws.load(Ordering::Relaxed)
                         && !bazaar_flips_paused_ws.load(Ordering::Relaxed)
+                        && !frikadellen_baf::stealth::micro_pause_active()
                         && !flip_intake_paused_ws.load(Ordering::Relaxed)
                     {
                         if let Ok(Some(rec)) =
@@ -4546,13 +4575,12 @@ async fn main() -> Result<()> {
                     if enable_bazaar_flips_ws.load(Ordering::Relaxed)
                         && enable_ah_flips_ws.load(Ordering::Relaxed)
                     {
-                        // Always (re)extend the pause window to now+20s. Rapid repeated
-                        // countdowns just push the deadline out.
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let deadline = now_ms + 20_000;
+                        // Always (re)extend the pause window, by a random 25-55 s
+                        // rather than a fixed 20 s: a fixed resume put half of all
+                        // Manage Orders visits at :25-:29 of every minute. Rapid
+                        // repeated countdowns just push the deadline out.
+                        let now_ms = frikadellen_baf::stealth::now_unix_ms();
+                        let deadline = now_ms + frikadellen_baf::stealth::draw_countdown_pause_ms();
                         bazaar_pause_until_ws.fetch_max(deadline, Ordering::Relaxed);
 
                         let flag = bazaar_flips_paused_ws.clone();
@@ -4594,25 +4622,39 @@ async fn main() -> Result<()> {
                             let pause_until = bazaar_pause_until_ws.clone();
                             let tracker_resume = bazaar_tracker_ws.clone();
                             tokio::spawn(async move {
-                                // Sleep until the (possibly-extended) deadline passes.
+                                // Sleep until the (possibly-extended) deadline passes,
+                                // and until the burst has been quiet for a few seconds:
+                                // resume = max(countdown deadline, last flip + 3-20 s).
+                                // Re-checked every second at most, because flips keep
+                                // arriving while this waits.
+                                let paused_at = now_ms;
+                                let quiet_ms = frikadellen_baf::stealth::draw_post_flip_quiet_ms();
                                 loop {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis()
-                                        as u64;
-                                    let until = pause_until.load(Ordering::Relaxed);
+                                    let now = frikadellen_baf::stealth::now_unix_ms();
+                                    let until = frikadellen_baf::stealth::bazaar_resume_at_ms(
+                                        pause_until.load(Ordering::Relaxed),
+                                        paused_at,
+                                        frikadellen_baf::stealth::last_ah_flip_ms(),
+                                        quiet_ms,
+                                    );
                                     if now >= until {
                                         break;
                                     }
-                                    sleep(Duration::from_millis((until - now).min(20_000))).await;
+                                    sleep(Duration::from_millis((until - now).min(1_000))).await;
                                 }
                                 flag.store(false, Ordering::Relaxed);
+                                frikadellen_baf::stealth::note_bazaar_resumed();
                                 let baf_msg = "§f[§4BAF§f]: §aBazaar flips resumed".to_string();
                                 print_mc_chat(&baf_msg);
                                 let _ = chat_tx_resume.send(baf_msg);
                                 info!("[BazaarFlips] Bazaar flips resumed after AH flip window");
-                                if !enable_bz_resume.load(Ordering::Relaxed) {
+                                // Never visit Manage Orders at the resume instant.
+                                let visit_delay =
+                                    frikadellen_baf::stealth::draw_order_visit_delay_secs();
+                                sleep(Duration::from_secs(visit_delay)).await;
+                                if flag.load(Ordering::Relaxed) {
+                                    debug!("[BazaarFlips] Paused again before the deferred ManageOrders — the next resume queues it");
+                                } else if !enable_bz_resume.load(Ordering::Relaxed) {
                                     info!("[BazaarFlips] Not queuing deferred ManageOrders — bazaar flips disabled");
                                 } else if !tracker_resume.order_visit_due() {
                                     debug!("[BazaarFlips] Orders checked recently and nothing filled — no ManageOrders after AH flip window");
@@ -4835,6 +4877,19 @@ async fn main() -> Result<()> {
             // immediately.
             let notified = command_queue_processor.notified();
             tokio::pin!(notified);
+
+            // Short in-session pause (see the scheduler near the rest breaks):
+            // only AH buys and chat go out, everything else waits in the queue.
+            // `peek` also drops bazaar recommendations that went stale meanwhile.
+            if frikadellen_baf::stealth::micro_pause_active()
+                && !bot_client_clone.is_startup_in_progress()
+                && command_queue_processor
+                    .peek()
+                    .is_some_and(|c| !runs_during_short_pause(&c.command_type))
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(500), &mut notified).await;
+                continue;
+            }
 
             // Process commands from queue
             if let Some(cmd) = command_queue_processor.start_current() {
@@ -5180,14 +5235,21 @@ async fn main() -> Result<()> {
                 // Use a longer delay after auction listings to prevent "Sending packets too fast" kicks.
                 // The rest is cut short the moment a Critical buy is queued: it was
                 // unconditional, so a flip arriving after a listing sat up to 800 ms.
+                // The rest is log-normal around the configured value (0.6×-3×),
+                // not a fixed 500 ms; AH buys still cut it short. After a
+                // listing the configured delay is a hard floor (it guards against
+                // "Sending packets too fast"), so the jitter only adds on top.
                 if !interrupted {
                     let delay = if matches!(
                         cmd.command_type,
                         frikadellen_baf::types::CommandType::SellToAuction { .. }
                     ) {
-                        std::cmp::max(command_delay_ms, auction_listing_delay_ms)
+                        frikadellen_baf::stealth::rest_at_least_ms(std::cmp::max(
+                            command_delay_ms,
+                            auction_listing_delay_ms,
+                        ))
                     } else {
-                        command_delay_ms
+                        frikadellen_baf::stealth::command_rest_ms(command_delay_ms)
                     };
                     if rest_unless_critical(&command_queue_processor, delay).await {
                         debug!(
@@ -5515,10 +5577,13 @@ async fn main() -> Result<()> {
         let bc = bot_client.clone();
         let ws = ws_client.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            interval.tick().await;
+            // ~60 s ×0.7-1.5: the upload makes Coflnet send recommendations,
+            // so a fixed period would put bazaar work on a clock too.
             loop {
-                interval.tick().await;
+                sleep(Duration::from_secs(
+                    frikadellen_baf::stealth::jittered_secs(60),
+                ))
+                .await;
                 if bc.is_auction_at_limit() {
                     continue;
                 }
@@ -5552,7 +5617,20 @@ async fn main() -> Result<()> {
             // Give startup workflow time to complete before starting periodic checks
             sleep(Duration::from_secs(120)).await;
             loop {
-                sleep(Duration::from_secs(order_interval)).await;
+                // ×0.7-1.5 each round: a fixed period shows up as a spike in
+                // the packet autocorrelation.
+                sleep(Duration::from_secs(
+                    frikadellen_baf::stealth::jittered_secs(order_interval),
+                ))
+                .await;
+                // Right after the bazaar resumed from an AH countdown: wait a
+                // further 5-40 s, so visits are not phase-locked to the minute.
+                if frikadellen_baf::stealth::ms_since_bazaar_resume() < 40_000 {
+                    sleep(Duration::from_secs(
+                        frikadellen_baf::stealth::draw_order_visit_delay_secs(),
+                    ))
+                    .await;
+                }
                 // Bazaar flips off (config or live web-panel toggle) → do not
                 // manage orders at all: no cancelling, no claiming.  The user's
                 // own / co-op orders are theirs to collect.
@@ -5707,12 +5785,15 @@ async fn main() -> Result<()> {
             // Give startup workflow time to complete before periodic checks.
             sleep(Duration::from_secs(120)).await;
             loop {
-                sleep(Duration::from_secs(PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS)).await;
+                sleep(Duration::from_secs(
+                    frikadellen_baf::stealth::jittered_secs(PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS),
+                ))
+                .await;
                 let bot_state = bot_client_ah_claim.state();
                 let queue_empty = command_queue_ah_claim.is_empty();
                 if should_enqueue_periodic_auction_claim(bot_state, queue_empty) {
                     debug!(
-                        "[ClaimSold] Periodic My Auctions check triggered (every {}s)",
+                        "[ClaimSold] Periodic My Auctions check triggered (every ~{}s)",
                         PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS
                     );
                     command_queue_ah_claim.enqueue(
@@ -5737,16 +5818,22 @@ async fn main() -> Result<()> {
             use frikadellen_baf::types::{CommandPriority, CommandType};
             // Wait for startup to complete before starting idle checks.
             sleep(Duration::from_secs(INVENTORY_IDLE_SELLINVENTORY_SECS)).await;
+            // The idle threshold is redrawn (30 min ×0.7-1.5) after each firing,
+            // so the failsafe does not fire on a fixed half-hour clock.
+            let mut threshold =
+                frikadellen_baf::stealth::jittered_secs(INVENTORY_IDLE_SELLINVENTORY_SECS);
             loop {
                 // Sleep for the remaining time until the threshold, capped to 60s minimum.
                 let elapsed = last_listed_idle.lock().unwrap().elapsed().as_secs();
-                let remaining = INVENTORY_IDLE_SELLINVENTORY_SECS.saturating_sub(elapsed);
+                let remaining = threshold.saturating_sub(elapsed);
                 sleep(Duration::from_secs(remaining.max(60))).await;
 
                 let elapsed = last_listed_idle.lock().unwrap().elapsed().as_secs();
-                if elapsed < INVENTORY_IDLE_SELLINVENTORY_SECS {
+                if elapsed < threshold {
                     continue;
                 }
+                threshold =
+                    frikadellen_baf::stealth::jittered_secs(INVENTORY_IDLE_SELLINVENTORY_SECS);
                 let bot_state = bot_client_idle.state();
                 if !bot_state.allows_commands() {
                     continue;
@@ -6399,6 +6486,14 @@ async fn main() -> Result<()> {
                     ""
                 }
             );
+            if config.stealth_daily_online_minutes > 0 {
+                let base = frikadellen_baf::stealth::night_base_secs(&ingame_name);
+                info!(
+                    "[Stealth] Nights start around {:02}:{:02} UTC (±45m), 7.5-9.5h long",
+                    base / 3600,
+                    base % 3600 / 60
+                );
+            }
         } else {
             info!(
                 "[Humanization] Enabled — interval {}-{}m, break {}-{}m",
@@ -6422,13 +6517,35 @@ async fn main() -> Result<()> {
             // Never below one minimum session either: a span cut to the last
             // seconds of the budget is a 6 s login that the 60 s uptime tick
             // never counts, so the day could never close (see day_is_over).
+            // With a daily cap the span also ends where the account's night
+            // window starts (wall-clock nights, see stealth::night_of_day).
             let min_session_secs = min_interval * 60;
+            let mut night_start: Option<u64> = None;
             if let Some(day) = &stealth_day_sched {
                 let guard = frikadellen_baf::stealth::lock(day);
-                interval_secs = frikadellen_baf::stealth::plan_online_secs(
-                    interval_secs,
-                    guard.remaining_secs(),
-                    min_session_secs,
+                if guard.cap_enabled() {
+                    let now = unix_now();
+                    let night = frikadellen_baf::stealth::current_or_next_night(guard.ign(), now);
+                    night_start = Some(night.start_unix);
+                    interval_secs = frikadellen_baf::stealth::plan_span_secs(
+                        interval_secs,
+                        guard.remaining_secs(),
+                        min_session_secs,
+                        now,
+                        night,
+                    );
+                } else {
+                    interval_secs = frikadellen_baf::stealth::plan_online_secs(
+                        interval_secs,
+                        guard.remaining_secs(),
+                        min_session_secs,
+                    );
+                }
+            }
+            if let Some(start) = night_start {
+                info!(
+                    "[Stealth] Night window starts {}",
+                    frikadellen_baf::stealth::utc_hhmm(start)
                 );
             }
             if stealth {
@@ -6459,14 +6576,39 @@ async fn main() -> Result<()> {
             }
 
             // Pick the offline gap. A stealth day that already spent its
-            // budget does not get another nap: it ends with a night off sized
-            // against what was actually played today.
+            // budget does not get another nap: it ends with the night. So does
+            // a day whose next nap plus one more session would run into the
+            // account's night window. Either way the night ends when the
+            // window ends, so every day starts at about the same clock time.
+            // Naps are paced so the rest of the budget fits before the night.
             let mut day_over_spent: Option<u64> = None;
             let break_secs = if let Some(day) = &stealth_day_sched {
                 let guard = frikadellen_baf::stealth::lock(day);
-                if guard.day_is_over(min_session_secs) {
-                    day_over_spent = Some(guard.spent_secs());
-                    frikadellen_baf::stealth::long_break_secs(guard.spent_secs())
+                if guard.cap_enabled() {
+                    let now = unix_now();
+                    let night = frikadellen_baf::stealth::current_or_next_night(guard.ign(), now);
+                    let max_nap = frikadellen_baf::stealth::paced_max_break_secs(
+                        min_break * 60,
+                        max_break * 60,
+                        night.start_unix.saturating_sub(now),
+                        guard.remaining_secs(),
+                        (min_interval + max_interval) * 30,
+                    );
+                    let nap = frikadellen_baf::stealth::sample_range(min_break * 60, max_nap);
+                    match frikadellen_baf::stealth::plan_break(
+                        now,
+                        night,
+                        guard.day_is_over(min_session_secs),
+                        nap,
+                        min_session_secs,
+                        min_break * 60,
+                    ) {
+                        frikadellen_baf::stealth::BreakPlan::Short(secs) => secs,
+                        frikadellen_baf::stealth::BreakPlan::Night(secs) => {
+                            day_over_spent = Some(guard.spent_secs());
+                            secs
+                        }
+                    }
                 } else {
                     frikadellen_baf::stealth::sample_range(min_break * 60, max_break * 60)
                 }
@@ -6476,9 +6618,10 @@ async fn main() -> Result<()> {
             };
             if let Some(spent) = day_over_spent {
                 info!(
-                    "[Stealth] Daily budget spent ({:.1}h online) — logging off for {:.1}h",
+                    "[Stealth] Day over ({:.1}h online) — logging off for the night, {:.1}h until {}",
                     spent as f64 / 3600.0,
-                    break_secs as f64 / 3600.0
+                    break_secs as f64 / 3600.0,
+                    frikadellen_baf::stealth::utc_hhmm(unix_now() + break_secs)
                 );
             } else if stealth {
                 info!(
@@ -6539,6 +6682,30 @@ async fn main() -> Result<()> {
                 false,
             )
             .await;
+        });
+    }
+
+    // ── Short in-session pauses ──────────────────────────────────────────────
+    // A person at the keyboard looks away now and then. Every 30-60 min the
+    // bot stops bazaar work for 1-3 min; AH buys, listing and claiming keep
+    // going (glancing at a flip and buying it is what a player does, and it is
+    // where the profit is). The command processor holds the other commands
+    // until the pause is over.
+    if config.humanization_enabled || config.stealth_enabled {
+        tokio::spawn(async move {
+            loop {
+                let (gap, len) = frikadellen_baf::stealth::next_micro_pause();
+                sleep(Duration::from_secs(gap)).await;
+                frikadellen_baf::stealth::begin_micro_pause(len);
+                info!(
+                    "[Humanization] Short pause for {:.1}m — no bazaar, listing or claim GUIs; AH buys stay on",
+                    len as f64 / 60.0
+                );
+                sleep(Duration::from_secs(len)).await;
+                // The quiet was deliberate: do not let the stall guard count it.
+                mark_activity();
+                info!("[Humanization] Short pause over — resuming bazaar and listing work");
+            }
         });
     }
 
@@ -6900,6 +7067,24 @@ mod tests {
                 list_at: None,
                 received_at: None,
             },
+        }
+    }
+
+    #[test]
+    fn a_short_pause_holds_gui_work_but_not_ah_buys() {
+        use frikadellen_baf::types::CommandType;
+        assert!(super::runs_during_short_pause(&test_buy()));
+        assert!(super::runs_during_short_pause(&CommandType::GoToIsland));
+        // Claims keep running so the inventory never fills up during a pause.
+        assert!(super::runs_during_short_pause(&CommandType::ClaimSoldItem));
+        assert!(super::runs_during_short_pause(&CommandType::ClaimPurchasedItem));
+        for held in [
+            CommandType::ManageOrders {
+                cancel_open: false,
+                target_item: None,
+            },
+        ] {
+            assert!(!super::runs_during_short_pause(&held), "{held:?}");
         }
     }
 

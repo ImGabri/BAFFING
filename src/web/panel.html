@@ -2179,7 +2179,7 @@ const CONFIG_SCHEMA = [
     {key:'stealth_min_break_minutes', group:'stealth', type:'number', label:'Min offline gap (minutes)', min:1},
     {key:'stealth_max_break_minutes', group:'stealth', type:'number', label:'Max offline gap (minutes)', min:1},
     {key:'stealth_daily_online_minutes', group:'stealth', type:'number', label:'Daily online budget (minutes)', min:0,
-     help:'0 = no cap. Once the budget is used the bot logs off for a night sized against what it played; the real allowance is redrawn every day, ±25%.'},
+     help:'0 = no cap. Once the budget is used the bot logs off until its fixed nightly window ends; the real allowance is redrawn every day, ±9% (660 = 10–12 h).'},
 
     // ── Web panel ──
     {key:'web_gui_port', group:'panel', type:'number', label:'Panel port', min:1, max:65535,
