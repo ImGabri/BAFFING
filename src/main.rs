@@ -6474,7 +6474,7 @@ async fn main() -> Result<()> {
         };
         if stealth {
             info!(
-                "[Stealth] Session pacing: {}-{}m online, {}-{}m offline, daily budget {}m ±25%{}",
+                "[Stealth] Session pacing: {}-{}m online, {}-{}m offline, daily budget {}m ±9%{}",
                 min_interval,
                 max_interval,
                 min_break,

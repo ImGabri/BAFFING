@@ -2751,6 +2751,17 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
 
             forget_refunded_sell_offers(&clean_message);
 
+            // Claiming a sold auction frees its listing slot. Sales made while
+            // the bot was offline never send the "sold" message, so without this
+            // the auction-limit flag set at login (active + unclaimed sold = full)
+            // stayed true after the claim and every listing was dropped.
+            if clean_message.starts_with("You collected")
+                && clean_message.contains("in an auction")
+                && state.auction_at_limit.swap(false, Ordering::Relaxed)
+            {
+                info!("[Auction] Sold auction claimed — clearing auction-limit flag (slot freed)");
+            }
+
             if clean_message.contains("You purchased") && clean_message.contains("coins!") {
                 // "You purchased <item> for <price> coins!"
                 if let Some((item_name, price)) = parse_purchased_message(&clean_message) {

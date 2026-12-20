@@ -522,7 +522,7 @@ pub struct Config {
     pub stealth_max_break_minutes: u64,
 
     /// Online time one day is allowed before the macro logs off for the night,
-    /// in minutes; the real allowance is redrawn ±25% every day so no two days
+    /// in minutes; the real allowance is redrawn ±9% every day (10-12 h for 660) so no two days
     /// match. 0 = no daily cap, only the spans above apply. Default: 600.
     #[serde(default = "default_stealth_daily_online_minutes")]
     pub stealth_daily_online_minutes: u64,
