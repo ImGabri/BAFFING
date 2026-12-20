@@ -11668,6 +11668,19 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_order_amount_from_lore_sell_offer() {
+        let sell = vec![
+            "Sell Offer".to_string(),
+            "Offer amount: 25x".to_string(),
+            "Price per unit: 67,516.1 coins".to_string(),
+        ];
+        assert_eq!(parse_order_amount_from_lore(&sell), Some(25));
+        let buy = vec!["Order amount: 2,560x".to_string()];
+        assert_eq!(parse_order_amount_from_lore(&buy), Some(2560));
+        assert_eq!(parse_order_amount_from_lore(&["Filled: 3/64".to_string()]), Some(64));
+    }
+
+    #[test]
     fn test_is_order_claimable_from_lore_fully_filled() {
         let lore = vec![
             "Buy Order".to_string(),

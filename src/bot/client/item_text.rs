@@ -857,8 +857,14 @@ pub(super) fn parse_order_amount_from_lore(lore: &[String]) -> Option<u64> {
     for line in lore {
         let clean = remove_mc_colors(line);
         let lower = clean.to_lowercase();
-        if let Some(idx) = lower.find("order amount:") {
-            let after = &clean[idx + "order amount:".len()..].trim_start();
+        // Buy orders say "Order amount:", sell offers say "Offer amount:".
+        // Reading only the first made every sell offer the bot had not placed
+        // itself (seen first in the orders window) show up as "0x" in the panel.
+        let found = ["order amount:", "offer amount:"]
+            .iter()
+            .find_map(|k| lower.find(k).map(|i| i + k.len()));
+        if let Some(start) = found {
+            let after = &clean[start..].trim_start();
             // Strip trailing 'x' and commas, e.g. "2,560x" → "2560"
             let num_str: String = after
                 .chars()
