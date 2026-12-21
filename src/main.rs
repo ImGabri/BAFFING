@@ -1400,7 +1400,7 @@ async fn main() -> Result<()> {
                     entry.ah_total
                 );
             }
-            if entry.bz_total != 0 {
+            if entry.bz_total != 0 && entry.bz_from_ledger {
                 tracker.set_bz_total(entry.bz_total);
                 info!(
                     "[Profit] Restored BZ profit from disk: {} coins",
@@ -1858,6 +1858,19 @@ async fn main() -> Result<()> {
                     // "According to our data <ign> made <amount> in the last <days> days across <N> auctions"
                     let clean = frikadellen_baf::utils::remove_minecraft_colors(&msg);
 
+                    // Bazaar ledger: exact cost basis and realised profit from
+                    // Hypixel's claim / instasell lines. Runs before the
+                    // BazaarOrderCollected event for the same claim (~0.2 s later).
+                    if let Some(ev) = frikadellen_baf::bazaar_ledger::observe_chat_line(&clean) {
+                        report_ledger_event(
+                            &ev,
+                            &profit_tracker_events,
+                            &chat_tx_events,
+                            config_for_events.active_bazaar_webhook_url().is_some(),
+                            || bot_client_clone.get_purse(),
+                        );
+                    }
+
                     // Ban / security notice that arrived as a chat line (not a
                     // disconnect). Terminate the process exactly like the
                     // Disconnected ban path so a banned account stops immediately
@@ -1962,12 +1975,11 @@ async fn main() -> Result<()> {
                         );
                     }
 
-                    // Parse `/cofl bz h` response for authoritative BZ session profit.
-                    // "Total Profit: -234M" (inside "Bazaar Profit History for <ign> ...")
+                    // `/cofl bz h` total, logged only: the session BZ total is
+                    // the bazaar ledger's realised profit (report_ledger_event).
                     if let Some(bz_profit) = parse_cofl_bz_h_total_profit(&clean) {
-                        profit_tracker_events.set_bz_total(bz_profit);
                         tracing::info!(
-                            "[CoflBzH] Updated BZ total from /cofl bz h: {} coins",
+                            "[CoflBzH] Coflnet BZ total from /cofl bz h: {} coins (not used for the session total)",
                             bz_profit
                         );
                     }
@@ -3007,8 +3019,12 @@ async fn main() -> Result<()> {
                         None,
                         true,
                     );
-                    // Remove from tracker.
-                    let order_data = bazaar_tracker_events.remove_order(&item_name, is_buy_order);
+                    // Remove from tracker (best match by amount, not the newest).
+                    let order_data = bazaar_tracker_events.remove_collected_order(
+                        &item_name,
+                        is_buy_order,
+                        claimed_amount,
+                    );
                     // Determine the actual quantity collected.  `claimed_amount` is
                     // parsed from the "Filled: X/Y" lore in the Manage Orders window.
                     // Fall back to the tracker's original order amount when unavailable.
@@ -3035,55 +3051,74 @@ async fn main() -> Result<()> {
                         debug!("[BazaarProfit] No tracked order for collected {} {} (may be from a previous session)",
                             if is_buy_order { "BUY" } else { "SELL" }, item_name);
                     }
-                    // Compute profit/loss for sell offers: sell_total - buy_total - tax.
-                    // This is used for the immediate chat display; the session profit
-                    // total is driven by `/cofl bz l` via set_bz_total().
-                    // Bazaar tax is applied to sell proceeds (default 1.25%).
+                    // SELL profit comes from the bazaar ledger: Hypixel's "Claimed C
+                    // coins from selling Nx ITEM" line (C is after tax) against the
+                    // FIFO cost of the claimed buys. That line arrived just before
+                    // this event and the ledger already booked it into the session
+                    // total and the digest. Only when the ledger has no cost for the
+                    // units (bought before it existed) does the local pooled cost
+                    // stand in. Coflnet's `/cofl bz l` per-item figure is cumulative
+                    // over many flips and is never used as one sale's profit.
                     //
-                    // When a sell is partially filled, only use the actual sold quantity
-                    // for both sell revenue AND buy cost comparison.  Using per-unit buy
-                    // cost × actual_sold prevents the false loss that occurred when comparing
-                    // partial sell revenue against the TOTAL buy cost for all purchased units.
-                    let bazaar_tax_rate = config_for_events.bazaar_tax_rate;
+                    // `digest_profit` is the profit this handler still has to add to
+                    // the session total and the digest (fallback profits only).
+                    let mut digest_profit: Option<i64> = None;
                     let opt_profit: Option<i64> = if !is_buy_order {
-                        if let Some(ref sell_order) = order_data {
-                            let sell_total = sell_order.price_per_unit * actual_amount as f64;
-                            let tax = sell_total * (bazaar_tax_rate / 100.0);
-                            let sell_after_tax = sell_total - tax;
-                            if let Some((buy_ppu, _buy_amt)) =
-                                bazaar_tracker_events.take_buy_cost(&item_name)
-                            {
-                                // Use per-unit buy cost × actual sold quantity, NOT
-                                // buy_ppu × total_buy_amount.  This correctly handles
-                                // partial sells (e.g. sold 21 of 64 bought).
-                                let buy_total = buy_ppu * actual_amount as f64;
-                                let profit = (sell_after_tax - buy_total).round() as i64;
-                                // Session BZ profit is tracked via /cofl bz l (set_bz_total),
-                                // so we don't call record_bz_profit here.
-                                info!("[BazaarProfit] SELL {} — {} units, sell: {:.0}, tax: {:.0} ({:.2}%), buy: {:.0} ({:.0}/ea), profit: {}",
-                                    item_name, actual_amount, sell_total, tax, bazaar_tax_rate, buy_total, buy_ppu, profit);
+                        let ledger_sale = frikadellen_baf::bazaar_ledger::take_recent_sell_claim(
+                            &item_name,
+                            claimed_amount,
+                        );
+                        // Keep the local pool in step either way: only the sold units leave it.
+                        let sold_units = ledger_sale.as_ref().map_or(actual_amount, |s| s.count);
+                        let local_cost =
+                            bazaar_tracker_events.take_buy_cost(&item_name, sold_units);
+                        match ledger_sale {
+                            Some(sale) if sale.profit.is_some() => {
+                                let profit = sale.profit.unwrap_or_default().round() as i64;
+                                info!("[BazaarProfit] SELL {} — {} units, received: {:.0}, buy: {:.0} (ledger FIFO), profit: {}",
+                                    item_name, sale.count, sale.coins, sale.cost, profit);
                                 Some(profit)
-                            } else if let Some(bz_list_profit) =
-                                bazaar_tracker_events.get_bz_list_profit(&item_name)
-                            {
-                                // Fallback: use profit from /cofl bz l for this item
-                                info!("[BazaarProfit] SELL {} — sell: {:.0}, tax: {:.0}, no local buy cost, using /cofl bz l profit: {}",
-                                    item_name, sell_total, tax, bz_list_profit);
-                                Some(bz_list_profit)
-                            } else {
-                                // No buy cost recorded and no /cofl bz l data —
-                                // do NOT report sell proceeds as profit (the item
-                                // was not free).
-                                info!("[BazaarProfit] SELL {} — sell: {:.0}, tax: {:.0}, no buy cost or /cofl bz l data, skipping profit",
-                                    item_name, sell_total, tax);
-                                None
                             }
-                        } else {
-                            None
+                            ledger_sale => {
+                                // Proceeds: the claim line's coins when seen, else the
+                                // order price less tax.
+                                let bazaar_tax_rate = config_for_events.bazaar_tax_rate;
+                                let proceeds =
+                                    ledger_sale.as_ref().map(|s| s.coins).or_else(|| {
+                                        order_data.as_ref().map(|o| {
+                                            o.price_per_unit
+                                                * actual_amount as f64
+                                                * (1.0 - bazaar_tax_rate / 100.0)
+                                        })
+                                    });
+                                match (proceeds, local_cost) {
+                                    (Some(proceeds), Some((buy_ppu, _))) => {
+                                        let buy_total = buy_ppu * sold_units as f64;
+                                        let profit = (proceeds - buy_total).round() as i64;
+                                        info!("[BazaarProfit] SELL {} — {} units, received: {:.0}, buy: {:.0} ({:.0}/ea, local tracker), profit: {}",
+                                            item_name, sold_units, proceeds, buy_total, buy_ppu, profit);
+                                        // A claim line the ledger could not price is not
+                                        // in the session total yet; one not seen at all
+                                        // may still arrive and be booked by the ledger.
+                                        if ledger_sale.is_some() {
+                                            digest_profit = Some(profit);
+                                        }
+                                        Some(profit)
+                                    }
+                                    _ => {
+                                        info!("[BazaarProfit] SELL {} — {} units, no buy cost, skipping profit",
+                                            item_name, sold_units);
+                                        None
+                                    }
+                                }
+                            }
                         }
                     } else {
                         None
                     };
+                    if let Some(p) = digest_profit {
+                        profit_tracker_events.record_bz_profit(p);
+                    }
                     let order_type = if is_buy_order { "BUY" } else { "SELL" };
                     info!(
                         "[BazaarOrders] Order collected: {} ({}) x{}",
@@ -3147,7 +3182,7 @@ async fn main() -> Result<()> {
                         // Batched into the periodic bazaar digest (net profit is
                         // summed there) instead of one embed per collected order.
                         frikadellen_baf::webhook::digest_order_collected(
-                            opt_profit,
+                            digest_profit,
                             bot_client_clone.get_purse(),
                         );
                     }
@@ -3243,8 +3278,8 @@ async fn main() -> Result<()> {
                     }
                     // When a SELL order is filled the flip is complete in Coflnet's
                     // view.  Request `/cofl bz l` (with a short delay so Coflnet
-                    // finishes recording the flip) — the response handler will parse
-                    // profits and update the session BZ total via set_bz_total().
+                    // finishes recording the flip) — the response is shown in chat;
+                    // the session BZ total comes from the bazaar ledger.
                     if !is_buy_order {
                         let ws = ws_client_for_events.clone();
                         let ws2 = ws_client_for_events.clone();
@@ -3368,14 +3403,13 @@ async fn main() -> Result<()> {
     let license_default_sent_ws = license_default_sent.clone();
     let ingame_name_ws = ingame_name.clone();
     let bazaar_tracker_ws = bazaar_tracker.clone();
-    let profit_tracker_ws = profit_tracker.clone();
     // Accumulator for `/cofl bz l` output: (total_profit, flip_count, last_update).
     // Reset when "Last Completed Bazaar Flips" header is seen; each parsed flip
     // line adds to the total.  A debounce task displays the summary after 2s idle.
     let bz_list_accum: Arc<std::sync::Mutex<(i64, usize, std::time::Instant)>> =
         Arc::new(std::sync::Mutex::new((0, 0, std::time::Instant::now())));
-    // Per-item profit accumulator for `/cofl bz l` output, used as a fallback
-    // for per-order profit when local buy-cost tracking has no data.
+    // Per-item profit accumulator for `/cofl bz l` output (Coflnet's cumulative
+    // per-item figures; never used as one sale's profit).
     let bz_list_items: Arc<std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -4008,7 +4042,6 @@ async fn main() -> Result<()> {
                                 let items_clone = bz_list_items.clone();
                                 let tracker = bazaar_tracker_ws.clone();
                                 let tx = chat_tx_ws.clone();
-                                let pt = profit_tracker_ws.clone();
                                 tokio::spawn(async move {
                                     // Wait for the full list to arrive.
                                     tokio::time::sleep(tokio::time::Duration::from_secs(
@@ -4018,10 +4051,10 @@ async fn main() -> Result<()> {
                                     if let Ok(acc) = accum.lock() {
                                         let (total, count, _) = *acc;
                                         if count > 0 {
-                                            // Use the `/cofl bz l` total as the authoritative
-                                            // BZ session profit (replaces local calculation).
-                                            pt.set_bz_total(total);
-                                            tracing::info!("[BZList] Updated BZ profit from /cofl bz l: {} coins ({} flips)", total, count);
+                                            // Display only: this is Coflnet's last few
+                                            // flips, not the session. The session BZ total
+                                            // is the bazaar ledger's realised profit.
+                                            tracing::info!("[BZList] /cofl bz l: {} coins over its last {} flips", total, count);
                                             let (color, sign) = if total >= 0 {
                                                 ("§a", "+")
                                             } else {
