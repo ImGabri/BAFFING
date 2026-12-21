@@ -47,6 +47,15 @@ Snipes BIN (Buy It Now) auctions in sub-second time. The bot runs on a patched e
 
 AH buys always come first. When Coflnet announces the next flip burst (about 10 seconds ahead), bazaar work stops and anything in progress is dropped or interrupted at a safe point, so the bot is free when the flips arrive. Bazaar resumes once the burst is over.
 
+**Free for the next flip sooner.**
+- A window a flow left open is closed while the bot idles, about half a second after the flow ends. The next buy then doesn't have to close it first, which used to cost it 150 ms on about 1 in 20 buys.
+- Every command still goes out at least one server tick (50 ms) after the bot's last window close.
+- `/tip` and plain chat count as done 75 ms after they were sent, instead of 250 ms, while a buy is waiting.
+- A claim whose auction window doesn't open within 5 seconds gives way and is retried later, instead of blocking buys for up to a minute.
+- Queued buys run most profitable first.
+
+**Coflnet challenge flips.** Now and then Coflnet sends a flip that is overvalued on purpose and corrects it about 10 seconds later. The bot doesn't buy a flip that was corrected. If one was already bought, its listing is capped at the corrected price, and a warning shows in chat. Listings of freshly bought items wait until 12 seconds after the flip arrived, usually about 5 seconds more than before, so a correction can still come in. Buys are not held up by this.
+
 ### 💰 Automatic Selling & Relisting
 When your inventory is full the bot enters selling mode — it lists items to the auction house, claims sold auctions, and relist items automatically. An idle failsafe triggers every 30 minutes if no auctions have been listed, forcing a sell cycle so nothing sits idle.
 
