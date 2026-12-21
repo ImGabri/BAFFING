@@ -187,17 +187,55 @@ impl BazaarOrderTracker {
         self.save_orders_to_disk();
     }
 
-    /// Remove a matching order (on collect or cancel) and return its data
-    /// so the caller can use price/amount for profit calculation.
+    /// Remove a cancelled order and return its data. With several orders for
+    /// the same item, takes the oldest still-open one (cancels hit stale
+    /// orders), else the oldest.
     pub fn remove_order(&self, item_name: &str, is_buy_order: bool) -> Option<TrackedBazaarOrder> {
+        self.remove_best_match(item_name, is_buy_order, None, false)
+    }
+
+    /// Remove a collected order and return its data. With several orders for
+    /// the same item it prefers one of `amount` units, then one marked
+    /// filled, then the oldest. (It used to take the newest, so a claim of
+    /// "2x Packmaster Shard bought for 2,077,504 each" picked up a newer
+    /// order's 2,000,002 price.)
+    pub fn remove_collected_order(
+        &self,
+        item_name: &str,
+        is_buy_order: bool,
+        amount: Option<u64>,
+    ) -> Option<TrackedBazaarOrder> {
+        self.remove_best_match(item_name, is_buy_order, amount, true)
+    }
+
+    fn remove_best_match(
+        &self,
+        item_name: &str,
+        is_buy_order: bool,
+        amount: Option<u64>,
+        prefer_filled: bool,
+    ) -> Option<TrackedBazaarOrder> {
+        let key = normalize_for_match(item_name);
         let mut orders = self.orders.write();
+        // Lower is better: (amount mismatch, status rank, placed_at, index).
         let result = orders
             .iter()
-            .rposition(|o| {
+            .enumerate()
+            .filter(|(_, o)| {
                 (o.status == "open" || o.status == "filled")
                     && o.is_buy_order == is_buy_order
-                    && normalize_for_match(&o.item_name) == normalize_for_match(item_name)
+                    && normalize_for_match(&o.item_name) == key
             })
+            .min_by_key(|(i, o)| {
+                let filled = o.status == "filled";
+                let status_rank = if filled == prefer_filled { 0 } else { 1 };
+                let amount_rank = match amount {
+                    Some(a) if a != o.amount => 1,
+                    _ => 0,
+                };
+                (amount_rank, status_rank, o.placed_at, *i)
+            })
+            .map(|(i, _)| i)
             .map(|pos| orders.remove(pos));
         drop(orders);
         self.save_orders_to_disk();
@@ -461,15 +499,29 @@ impl BazaarOrderTracker {
         self.save_buy_costs_to_disk();
     }
 
-    /// Consume and return the stored buy cost for an item (if any).
-    /// Used when a sell offer is collected to compute profit/loss.
-    pub fn take_buy_cost(&self, item_name: &str) -> Option<(f64, u64)> {
-        let result = self
-            .last_buy_costs
-            .write()
-            .remove(&normalize_for_match(item_name));
+    /// Consume `units` of the stored buy cost for an item and return
+    /// (price_per_unit, units taken), None when nothing is stored. Only the
+    /// sold units leave the pool, so a partial sell leaves the rest's cost for
+    /// the next sell (the whole pool used to go at the first partial sell).
+    /// Fallback only: `bazaar_ledger` has the exact FIFO cost.
+    pub fn take_buy_cost(&self, item_name: &str, units: u64) -> Option<(f64, u64)> {
+        let key = normalize_for_match(item_name);
+        let mut costs = self.last_buy_costs.write();
+        let (ppu, pooled) = *costs.get(&key)?;
+        if pooled == 0 {
+            // An empty pool is no cost basis (it would book the proceeds as profit).
+            costs.remove(&key);
+            return None;
+        }
+        let taken = units.min(pooled);
+        if taken >= pooled {
+            costs.remove(&key);
+        } else if let Some(entry) = costs.get_mut(&key) {
+            entry.1 = pooled - taken;
+        }
+        drop(costs);
         self.save_buy_costs_to_disk();
-        result
+        Some((ppu, taken))
     }
 
     /// Replace the per-item profit map with data parsed from `/cofl bz l`.
@@ -483,8 +535,9 @@ impl BazaarOrderTracker {
     }
 
     /// Return the total profit for an item from the latest `/cofl bz l` data.
-    /// Used as a fallback when local buy-cost tracking has no data for a sell.
-    /// Returns the profit exactly as shown in the `/cofl bz l` list for that item.
+    /// This is Coflnet's CUMULATIVE profit over all of the item's recent
+    /// flips, so it is not the profit of any one sale and must not be reported
+    /// as one (it was, and double-counted in the digest).
     pub fn get_bz_list_profit(&self, item_name: &str) -> Option<i64> {
         let key = normalize_for_match(item_name);
         let data = self.bz_list_profits.read();
@@ -794,27 +847,27 @@ mod tests {
         let tracker = BazaarOrderTracker::new_in_memory();
         tracker.record_buy_cost("Enchanted Coal Block", 500.0, 10);
 
-        let cost = tracker.take_buy_cost("Enchanted Coal Block");
+        let cost = tracker.take_buy_cost("Enchanted Coal Block", 10);
         assert!(cost.is_some());
         let (ppu, amt) = cost.unwrap();
         assert_eq!(ppu, 500.0);
         assert_eq!(amt, 10);
 
         // Second take returns None (consumed).
-        assert!(tracker.take_buy_cost("Enchanted Coal Block").is_none());
+        assert!(tracker.take_buy_cost("Enchanted Coal Block", 10).is_none());
     }
 
     #[test]
     fn take_buy_cost_case_insensitive() {
         let tracker = BazaarOrderTracker::new_in_memory();
         tracker.record_buy_cost("Enchanted Coal Block", 500.0, 10);
-        assert!(tracker.take_buy_cost("enchanted coal block").is_some());
+        assert!(tracker.take_buy_cost("enchanted coal block", 10).is_some());
     }
 
     #[test]
     fn take_buy_cost_returns_none_when_missing() {
         let tracker = BazaarOrderTracker::new_in_memory();
-        assert!(tracker.take_buy_cost("Nonexistent").is_none());
+        assert!(tracker.take_buy_cost("Nonexistent", 1).is_none());
     }
 
     #[test]
@@ -825,7 +878,7 @@ mod tests {
         // Simulate sell offer collected: 10x Coal @ 600 coins/unit
         let sell_ppu = 600.0;
         let sell_amount = 10u64;
-        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal").unwrap();
+        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal", sell_amount).unwrap();
         let profit = (sell_ppu * sell_amount as f64) - (buy_ppu * buy_amount as f64);
         assert_eq!(profit, 1000.0);
     }
@@ -837,7 +890,7 @@ mod tests {
         tracker.record_buy_cost("Coal", 500.0, 10);
         tracker.record_buy_cost("Coal", 500.0, 10);
         // Sell 20x Coal @ 600 coins/unit
-        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal").unwrap();
+        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Coal", 20).unwrap();
         assert_eq!(buy_amount, 20);
         assert!((buy_ppu - 500.0).abs() < 0.01);
         let sell_total = 600.0 * 20.0;
@@ -853,10 +906,80 @@ mod tests {
         // Buy 10 @ 500/unit, then 10 @ 510/unit
         tracker.record_buy_cost("Diamond", 500.0, 10);
         tracker.record_buy_cost("Diamond", 510.0, 10);
-        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Diamond").unwrap();
+        let (buy_ppu, buy_amount) = tracker.take_buy_cost("Diamond", 20).unwrap();
         assert_eq!(buy_amount, 20);
         // Weighted avg = (500*10 + 510*10) / 20 = 10100 / 20 = 505
         assert!((buy_ppu - 505.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn partial_sell_keeps_rest_of_pooled_cost() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.record_buy_cost("vampiric vitality v", 229_000.0, 2);
+        assert_eq!(
+            tracker.take_buy_cost("Vampiric Vitality V", 1),
+            Some((229_000.0, 1))
+        );
+        // The second unit still has its cost.
+        assert_eq!(
+            tracker.take_buy_cost("Vampiric Vitality V", 1),
+            Some((229_000.0, 1))
+        );
+        assert!(tracker.take_buy_cost("Vampiric Vitality V", 1).is_none());
+        // Selling more than pooled takes what is there.
+        tracker.record_buy_cost("Coal", 5.0, 3);
+        assert_eq!(tracker.take_buy_cost("Coal", 10), Some((5.0, 3)));
+        assert!(tracker.take_buy_cost("Coal", 1).is_none());
+    }
+
+    fn push_order(tracker: &BazaarOrderTracker, amount: u64, ppu: f64, status: &str, at: u64) {
+        tracker.orders.write().push(TrackedBazaarOrder {
+            item_name: "Packmaster Shard".into(),
+            amount,
+            price_per_unit: ppu,
+            is_buy_order: true,
+            status: status.into(),
+            placed_at: at,
+        });
+    }
+
+    #[test]
+    fn collected_order_prefers_amount_then_filled_then_oldest() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 2, 2_077_504.0, "open", 100);
+        push_order(&tracker, 2, 2_000_002.0, "open", 200);
+        push_order(&tracker, 4, 1_900_000.0, "filled", 300);
+        // Amount 2 matches the two older ones: oldest first, not the newest.
+        let o = tracker
+            .remove_collected_order("Packmaster Shard", true, Some(2))
+            .unwrap();
+        assert_eq!(o.price_per_unit, 2_077_504.0);
+        // Unknown amount: the one marked filled wins.
+        let o = tracker
+            .remove_collected_order("packmaster shard", true, None)
+            .unwrap();
+        assert_eq!(o.price_per_unit, 1_900_000.0);
+        let o = tracker
+            .remove_collected_order("Packmaster Shard", true, Some(64))
+            .unwrap();
+        assert_eq!(o.price_per_unit, 2_000_002.0);
+        assert!(tracker
+            .remove_collected_order("Packmaster Shard", true, None)
+            .is_none());
+    }
+
+    #[test]
+    fn cancelled_order_is_oldest_open() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 2, 1.0, "filled", 100);
+        push_order(&tracker, 2, 2.0, "open", 200);
+        push_order(&tracker, 2, 3.0, "open", 300);
+        assert_eq!(
+            tracker
+                .remove_order("Packmaster Shard", true)
+                .map(|o| o.price_per_unit),
+            Some(2.0)
+        );
     }
 
     #[test]

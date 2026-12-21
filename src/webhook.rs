@@ -658,6 +658,9 @@ struct BazaarDigest {
     sell_placed: u32,
     collected: u32,
     cancelled: u32,
+    /// Instasells ("Sold Nx ITEM for C coins!") and their coins.
+    instasold: u32,
+    instasold_coins: u64,
     net_profit: i64,
     has_profit: bool,
     latest_purse: Option<u64>,
@@ -690,7 +693,11 @@ pub fn digest_order_status(open_buys: usize, open_sells: usize, unclaimed: usize
 
 impl BazaarDigest {
     fn is_empty(&self) -> bool {
-        self.placed == 0 && self.collected == 0 && self.cancelled == 0
+        self.placed == 0
+            && self.collected == 0
+            && self.cancelled == 0
+            && self.instasold == 0
+            && !self.has_profit
     }
 }
 
@@ -716,6 +723,32 @@ pub fn digest_order_placed(is_buy_order: bool, purse: Option<u64>) {
 pub fn digest_order_collected(profit: Option<i64>, purse: Option<u64>) {
     if let Ok(mut d) = BAZAAR_DIGEST.lock() {
         d.collected += 1;
+        if let Some(p) = profit {
+            d.net_profit += p;
+            d.has_profit = true;
+        }
+        if purse.is_some() {
+            d.latest_purse = purse;
+        }
+    }
+}
+
+/// Add a realised bazaar profit to the next digest's net profit without
+/// counting an order: the bazaar ledger books a sale when Hypixel's claim line
+/// arrives, before the collect event counts the order.
+pub fn digest_bazaar_profit(profit: i64) {
+    if let Ok(mut d) = BAZAAR_DIGEST.lock() {
+        d.net_profit += profit;
+        d.has_profit = true;
+    }
+}
+
+/// Record an instasell for the next digest (with its realised profit, if the
+/// ledger knew the cost).
+pub fn digest_instasell(coins: u64, profit: Option<i64>, purse: Option<u64>) {
+    if let Ok(mut d) = BAZAAR_DIGEST.lock() {
+        d.instasold += 1;
+        d.instasold_coins += coins;
         if let Some(p) = profit {
             d.net_profit += p;
             d.has_profit = true;
@@ -774,6 +807,13 @@ async fn post_bazaar_digest(
         serde_json::json!({"name": "✅ Collected", "value": format!("```fix\n{}\n```", d.collected), "inline": true}),
         serde_json::json!({"name": "🚫 Cancelled", "value": format!("```fix\n{}\n```", d.cancelled), "inline": true}),
     ];
+    if d.instasold > 0 {
+        fields.push(serde_json::json!({
+            "name": "⚡ Instasold",
+            "value": format!("```fix\n{}  ({} coins)\n```", d.instasold, format_number(d.instasold_coins as f64)),
+            "inline": false
+        }));
+    }
     let status = BAZAAR_STATUS.lock().map(|st| *st).unwrap_or_default();
     if let Some(at) = status.checked_at {
         fields.push(serde_json::json!({

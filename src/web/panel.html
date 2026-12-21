@@ -753,6 +753,7 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <div class="profit-stat-box"><div class="label">Profit</div><div class="value" id="bz-profit-total">0</div></div>
             <div class="profit-stat-box"><div class="label">Uptime</div><div class="value" id="bz-uptime">—</div></div>
             <div class="profit-stat-box"><div class="label">Per hour</div><div class="value" id="bz-per-hour">0</div></div>
+            <div class="profit-stat-box"><div class="label">Sales won / lost</div><div class="value" id="bz-sales">—</div></div>
         </div>
     </div>
 </div>
@@ -2033,6 +2034,13 @@ async function fetchProfit() {
         $('bz-profit-total').textContent = formatProfitLabel(d.bz_total);
         $('bz-uptime').textContent = upStr;
         $('bz-per-hour').textContent = hours > 0 ? formatProfitLabel(d.bz_total / hours) : '0';
+        const L = d.bz_ledger;
+        if (L) {
+            const el = $('bz-sales');
+            el.textContent = L.wins + ' / ' + L.losses;
+            el.title = L.sales + ' sales this run (' + L.instasells + ' instasold, ' + L.unknown_cost_sales
+                + ' with unknown cost), holding ' + formatProfitLabel(Math.round(d.bz_held_cost || 0)) + ' at cost';
+        }
 
         const total = d.ah_total + d.bz_total;
         $('total-profit-total').textContent = formatProfitLabel(total);

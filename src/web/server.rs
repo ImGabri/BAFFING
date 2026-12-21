@@ -183,8 +183,14 @@ struct ProfitResponse {
     ah_points: Vec<(u64, i64)>,
     bz_points: Vec<(u64, i64)>,
     ah_total: i64,
+    /// Session bazaar profit: the bazaar ledger's realised profit per sale
+    /// (Hypixel's claim / instasell lines against the FIFO buy cost).
     bz_total: i64,
     uptime_seconds: u64,
+    /// Bazaar ledger counts since the bot process started.
+    bz_ledger: crate::bazaar_ledger::SessionStats,
+    /// Cost of the bazaar goods the ledger says are held (inventory + offers).
+    bz_held_cost: f64,
 }
 
 /// Default auction duration used when the client doesn't provide one.
@@ -2569,6 +2575,8 @@ async fn get_profit(State(s): State<WebSharedState>) -> Json<ProfitResponse> {
         ah_total,
         bz_total,
         uptime_seconds: s.previous_session_secs + s.started_at.elapsed().as_secs(),
+        bz_ledger: crate::bazaar_ledger::session_stats(),
+        bz_held_cost: crate::bazaar_ledger::held_cost(),
     })
 }
 

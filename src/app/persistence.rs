@@ -27,6 +27,11 @@ pub(crate) struct ProfitStatsEntry {
     /// fresh session at 0.
     #[serde(default)]
     pub(crate) saved_at: u64,
+    /// `bz_total` is the bazaar ledger's realised profit. Files written before
+    /// the ledger hold Coflnet's last-10-flips figure there, which is not
+    /// carried into a resumed session.
+    #[serde(default)]
+    pub(crate) bz_from_ledger: bool,
 }
 
 /// Load per-account profit stats from disk.
@@ -52,6 +57,7 @@ pub(crate) fn save_profit_stats(
             ah_total: ah,
             bz_total: bz,
             saved_at: unix_now(),
+            bz_from_ledger: true,
         },
     );
     if let Ok(json) = serde_json::to_string_pretty(&map) {
