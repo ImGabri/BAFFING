@@ -24,6 +24,17 @@ pub struct CommandQueue {
     notify: Arc<Notify>,
 }
 
+/// Expected profit of a queued buy, `target·0.965 − starting bid` (0 for
+/// anything else).
+fn buy_expected_profit(command_type: &CommandType) -> i64 {
+    match command_type {
+        CommandType::PurchaseAuction { flip } => {
+            (flip.target as f64 * 0.965) as i64 - flip.starting_bid as i64
+        }
+        _ => 0,
+    }
+}
+
 impl CommandQueue {
     pub fn new() -> Self {
         Self {
@@ -84,11 +95,21 @@ impl CommandQueue {
         // listings, claims): a snipe is only worth anything in the first few
         // hundred ms, while those can run a moment later. Buys stay in arrival
         // order among themselves.
+        // Among queued buys the most profitable goes first (expected profit
+        // target·0.965 − price); equal profits keep arrival order. In a burst
+        // the first flip received was tried first even when a later one was
+        // worth far more (research-speed.md).
         let is_buy = matches!(command_type, CommandType::PurchaseAuction { .. });
         let pos = if is_buy {
+            let mine = buy_expected_profit(&command_type);
             queue
                 .iter()
-                .position(|c| !matches!(c.command_type, CommandType::PurchaseAuction { .. }))
+                .position(|c| match &c.command_type {
+                    CommandType::PurchaseAuction { .. } => {
+                        buy_expected_profit(&c.command_type) < mine
+                    }
+                    _ => true,
+                })
                 .unwrap_or(queue.len())
         } else {
             queue
@@ -186,6 +207,23 @@ impl CommandQueue {
     pub fn interrupt_current(&self) {
         if let Some(cmd) = self.current_command.write().take() {
             warn!("Interrupted command {:?}", cmd.id);
+        }
+    }
+
+    /// Put the running command back at the front of the queue, behind any
+    /// queued AH buys, with its id unchanged so `contains_command_id` waiters
+    /// keep tracking it. Used to hold listings and claims out of the AH flip
+    /// window while still letting a buy go first.
+    pub fn requeue_current_behind_buys(&self) {
+        if let Some(cmd) = self.current_command.write().take() {
+            let mut queue = self.queue.write();
+            let pos = queue
+                .iter()
+                .position(|c| !matches!(c.command_type, CommandType::PurchaseAuction { .. }))
+                .unwrap_or(queue.len());
+            queue.insert(pos, cmd);
+            drop(queue);
+            self.notify.notify_one();
         }
     }
 
@@ -392,6 +430,57 @@ mod tests {
                 received_at: None,
             },
         }
+    }
+
+    fn buy(name: &str, bid: u64, target: u64) -> CommandType {
+        use crate::types::Flip;
+        CommandType::PurchaseAuction {
+            flip: Flip {
+                item_name: name.into(),
+                starting_bid: bid,
+                target,
+                finder: None,
+                profit_perc: None,
+                purchase_at_ms: None,
+                uuid: None,
+                list_at: None,
+                received_at: None,
+            },
+        }
+    }
+
+    fn names(q: &CommandQueue) -> Vec<String> {
+        q.queue
+            .read()
+            .iter()
+            .map(|c| match &c.command_type {
+                CommandType::PurchaseAuction { flip } => flip.item_name.clone(),
+                other => other.display_name().to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn buys_queue_most_profitable_first_ahead_of_other_work() {
+        let q = CommandQueue::new();
+        q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
+        q.enqueue(buy("small", 1_000_000, 3_000_000), CommandPriority::Critical, false); // ~1.9M
+        q.enqueue(buy("big", 10_000_000, 40_000_000), CommandPriority::Critical, false); // ~28.6M
+        q.enqueue(buy("small2", 1_000_000, 3_000_000), CommandPriority::Critical, false); // tie: after "small"
+        assert_eq!(names(&q), vec!["big", "small", "small2", "claiming sold item"]);
+    }
+
+    #[test]
+    fn requeued_command_keeps_its_id_and_goes_behind_buys() {
+        let q = CommandQueue::new();
+        let id = q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
+        let started = q.start_current().unwrap();
+        assert_eq!(started.id, id);
+        q.enqueue(buy("flip", 1_000_000, 3_000_000), CommandPriority::Critical, false);
+        q.requeue_current_behind_buys();
+        assert!(q.contains_command_id(&id));
+        assert_eq!(names(&q), vec!["flip", "claiming sold item"]);
+        assert!(q.critical_queued());
     }
 
     #[test]

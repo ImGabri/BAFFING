@@ -347,6 +347,22 @@ fn should_drop_bazaar_command_during_ah_pause(
     }
 }
 
+/// Longest a listing/claim is held for the AH flip window (it normally ends
+/// about 20 s after the countdown).
+const AH_WINDOW_HOLD_MAX_SECS: u64 = 30;
+
+/// Auction House GUI work that can wait until the AH flip window is over:
+/// buys can't interrupt it, and it needs several seconds of GUI time.
+fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) -> bool {
+    matches!(
+        command_type,
+        frikadellen_baf::types::CommandType::SellToAuction { .. }
+            | frikadellen_baf::types::CommandType::ClaimSoldItem
+            | frikadellen_baf::types::CommandType::ClaimPurchasedItem
+            | frikadellen_baf::types::CommandType::CancelAuction { .. }
+    )
+}
+
 /// Commands that still run during a short in-session pause: AH buys (top
 /// priority, never delayed), plain chat and the island guard's return to the
 /// island. Bazaar, listing and claim GUI work waits until the pause is over.
@@ -769,6 +785,8 @@ async fn main() -> Result<()> {
     frikadellen_baf::bazaar_cleanup::ENABLED.store(config.startup_bazaar_cleanup, Ordering::Relaxed);
     frikadellen_baf::bazaar_cleanup::HUGE_FLIP_PROFIT
         .store(config.startup_cleanup_huge_flip_profit, Ordering::Relaxed);
+    frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS
+        .store(config.bazaar_instasell_leftovers, Ordering::Relaxed);
     {
         // Mirror the live bazaar switch for the cleanup module (the panel and
         // backend toggle the Arc).
@@ -2195,7 +2213,9 @@ async fn main() -> Result<()> {
                     {
                         static WATCH_STARTED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
-                        if !WATCH_STARTED.swap(true, Ordering::Relaxed) {
+                        if frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS.load(Ordering::Relaxed)
+                            && !WATCH_STARTED.swap(true, Ordering::Relaxed)
+                        {
                             let queue = command_queue_clone.clone();
                             let bot_inv = bot_client_clone.clone();
                             let bot_idle = bot_client_clone.clone();
@@ -2678,10 +2698,14 @@ async fn main() -> Result<()> {
                     price,
                     buyer,
                 } => {
+                    // Not interruptible: a buy cutting a claim off could take
+                    // the claim's own "BIN Auction View" for the flip and click
+                    // into a confirm window that never opens (the 2026-12-01
+                    // ban pattern). Claims wait out the AH flip window instead.
                     command_queue_clone.enqueue(
                         frikadellen_baf::types::CommandType::ClaimSoldItem,
                         frikadellen_baf::types::CommandPriority::High,
-                        true,
+                        false,
                     );
                     // Look up flip data to calculate actual profit + time to sell
                     let (opt_profit, opt_buy_price, opt_time_secs, opt_auction_uuid) = {
@@ -4758,10 +4782,11 @@ async fn main() -> Result<()> {
                     // → keeps buying) instead of waiting for the periodic sweep.
                     if !command_queue_clone.has_claim_sold() {
                         info!("[CollectAuctions] COFL signalled sold auctions — queuing ClaimSold");
+                        // Not interruptible, see ItemSold.
                         command_queue_clone.enqueue(
                             CommandType::ClaimSoldItem,
                             CommandPriority::High,
-                            true,
+                            false,
                         );
                     }
                 }
@@ -5025,6 +5050,36 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                // Keep listings, claims and auction cancels out of the AH flip
+                // window (countdown → pause end, about :08-:28): 60% of flips
+                // land at :18-:22, and these flows can't be interrupted by a
+                // buy (a listing takes ~5.4 s). They wait for the window to end;
+                // a buy that arrives meanwhile goes first.
+                if holds_for_ah_flip_window(&cmd.command_type)
+                    && bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                    && !bot_client_clone.is_inventory_full()
+                    && !bot_client_clone.is_startup_in_progress()
+                {
+                    let held_at = std::time::Instant::now();
+                    debug!("[Queue] Holding {:?} until the AH flip window ends", cmd.command_type);
+                    while bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                        && !command_queue_processor.critical_queued()
+                        && held_at.elapsed() < Duration::from_secs(AH_WINDOW_HOLD_MAX_SECS)
+                    {
+                        let woke = command_queue_processor.notified();
+                        tokio::pin!(woke);
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(100)) => {}
+                            _ = &mut woke => {}
+                        }
+                    }
+                    if command_queue_processor.critical_queued() {
+                        debug!("[Queue] Buy queued — {:?} goes back behind it", cmd.command_type);
+                        command_queue_processor.requeue_current_behind_buys();
+                        continue;
+                    }
+                }
+
                 // Skip SellToAuction commands when the auction house is at the
                 // listing limit — avoids the repeated /ah → "Maximum auction count
                 // reached" → idle → next SellToAuction spam loop.
@@ -5257,6 +5312,12 @@ async fn main() -> Result<()> {
                                 _ = sleep(Duration::from_millis(25)) => {}
                                 _ = &mut woke => {}
                             }
+                        } else {
+                            // A buy is waiting: re-check every 2 ms. This used
+                            // to skip the await entirely and spin a core at
+                            // 100% until the running command ended, adding
+                            // jitter to the buy in progress (2 of 2 vCPUs).
+                            sleep(Duration::from_millis(2)).await;
                         }
                     }
                     let idle = bot_client_clone.state().allows_commands();
@@ -7500,6 +7561,15 @@ mod tests {
             BotState::Idle,
             false
         ));
+    }
+
+    #[test]
+    fn ah_flip_window_holds_listings_and_claims_but_not_buys() {
+        use frikadellen_baf::types::CommandType;
+        assert!(super::holds_for_ah_flip_window(&CommandType::ClaimSoldItem));
+        assert!(super::holds_for_ah_flip_window(&CommandType::ClaimPurchasedItem));
+        assert!(!super::holds_for_ah_flip_window(&CommandType::SendChat { message: "/cofl delay".into() }));
+        assert!(!super::holds_for_ah_flip_window(&CommandType::ManageOrders { cancel_open: false, target_item: None }));
     }
 
     #[test]

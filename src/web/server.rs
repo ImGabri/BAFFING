@@ -161,6 +161,11 @@ struct ListItemPayload {
     /// Auction duration in hours (1–168).
     #[serde(default = "default_auction_duration")]
     duration_hours: u64,
+    /// How many items `starting_bid` is the price for. The panel sends the
+    /// slot's stack size with a total price; older clients send nothing and
+    /// price one item (the bot then lists the stack at that price × count).
+    #[serde(default)]
+    priced_count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1515,8 +1520,8 @@ async fn list_item(
             duration_hours: duration,
             item_slot: Some(payload.item_slot),
             item_id: None,
-            // manual price is for ONE item
-            priced_count: 1,
+            // Total for the whole stack when the panel says so, else ONE item.
+            priced_count: payload.priced_count.unwrap_or(1).max(1),
         },
         CommandPriority::Critical,
         false,

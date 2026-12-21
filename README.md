@@ -68,13 +68,13 @@ Bazaar runs in the gaps between AH flip bursts and is built not to get stuck:
 1. Collects every filled order.
 2. Cancels sell offers someone has undercut and buy orders someone has outbid. Prices come from Hypixel's public bazaar API at that moment. Orders that still hold the best price stay.
 3. Puts the inventory's bazaar items back up as sell offers, one tick under the lowest offer (level with it if that offer is the bot's own). Free order slots go first to the items that would lose most by instaselling.
-4. Instasells the rest with "Sell Inventory Now".
+4. Keeps the rest in the inventory for later sell offers. With `bazaar_instasell_leftovers = true` it instasells them with "Sell Inventory Now" instead.
 
 During the cleanup, AH flips are skipped unless the expected profit is at least `startup_cleanup_huge_flip_profit` (30M). A huge flip is bought at once and the cleanup carries on. Coflnet's bazaar recommendations wait until it is done. It ends after 3 minutes at the latest; a typical run takes about a minute. On the logs of Dec 14-21 (64 logins), holding normal flips for the first 2 minutes after login would have cost about 7M a week, against bazaar orders that sat undercut for hours.
 
 **Before each break** the bot reads the orders window once more (at most 25 seconds), collecting fills, so the web panel shows the current orders while it is offline.
 
-**At most 2 bazaar stacks in the inventory.** Whenever more than 2 inventory slots hold bazaar items for over 25 seconds while the bot is idle, it instasells them with "Sell Inventory Now", so bazaar leftovers never block AH flips. The instasell is skipped (and logged) when an item would sell for under half its lowest offer and lose more than 2M doing so.
+**At most 2 bazaar stacks in the inventory** (only with `bazaar_instasell_leftovers = true`). Whenever more than 2 inventory slots hold bazaar items for over 25 seconds while the bot is idle, it instasells them with "Sell Inventory Now". That button sells every bazaar-sellable item in the inventory, not only the counted stacks: on 2026-12-21 it also sold 15 Packmaster Shards bought for 45.1M for 34.5M. That is why it is off by default.
 
 ### 🔄 Multi-Account Rotation
 Provide a comma-separated list of Minecraft usernames and set a rotation interval. The bot automatically switches between accounts on schedule, authenticating each one independently.
@@ -433,6 +433,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage (1.0 if you have the tax perk) |
 | `startup_bazaar_cleanup` | bool | `true` | Run the login cleanup (collect, cancel undercut/outbid orders, re-offer, instasell the rest) before AH flips start. Only with bazaar flips on |
 | `startup_cleanup_huge_flip_profit` | integer | `30000000` | AH flips with at least this expected profit are still bought during the login cleanup |
+| `bazaar_instasell_leftovers` | bool | `false` | Instasell bazaar leftovers with "Sell Inventory Now" (login cleanup, more than 2 bazaar stacks). It sells every bazaar-sellable item, shards and books included |
 
 ### Webhooks
 

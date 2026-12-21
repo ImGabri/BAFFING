@@ -556,7 +556,7 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <input type="text" id="li-item-name" readonly style="opacity:.7;cursor:default">
         </div>
         <div class="modal-field">
-            <label>BIN price (coins)</label>
+            <label id="li-price-label">BIN price (coins)</label>
             <!-- Deliberately type=text: type=number rejects "80m" outright and
                  hands back an empty value, so shorthand could never reach the
                  parser. inputmode keeps the numeric keypad on phones. -->
@@ -1548,9 +1548,19 @@ function updateListPricePreview() {
         out.textContent = 'Not a valid amount';
         out.style.color = 'var(--danger)';
     } else {
-        out.textContent = '= ' + value.toLocaleString('en-US') + ' coins';
+        const n = listItemStackCount();
+        out.textContent = '= ' + value.toLocaleString('en-US') + ' coins' +
+            (n > 1 ? ' for all ' + n + ' (' + Math.floor(value / n).toLocaleString('en-US') + ' each)' : '');
         out.style.color = 'var(--text-dim)';
     }
+}
+
+// Stack size of the slot being listed. For a stack the price typed is the
+// TOTAL for the whole stack (2026-12-21: "15m" for 3 omelettes was read as
+// 15M each).
+function listItemStackCount() {
+    const c = _listItemSlot && _listItemSlot.slot ? parseInt(_listItemSlot.slot.count, 10) : 1;
+    return Number.isFinite(c) && c > 1 ? c : 1;
 }
 
 function openListItemModal(slot, slotIndex) {
@@ -1559,6 +1569,8 @@ function openListItemModal(slot, slotIndex) {
     $('li-item-name').value = name;
     $('li-price').value = '';
     $('li-duration').value = '24';
+    const n = listItemStackCount();
+    $('li-price-label').textContent = n > 1 ? 'BIN price for all ' + n + ' (total coins)' : 'BIN price (coins)';
     updateListPricePreview();
     $('list-item-modal').classList.remove('hidden');
     setTimeout(() => $('li-price').focus(), 50);
@@ -1581,13 +1593,14 @@ async function submitListItem() {
     if (price === null) { alert('Please enter a valid price, e.g. 80m, 1.5b, 250k or 80000000.'); return; }
     const itemName = $('li-item-name').value;
     const itemSlot = _listItemSlot.index;
+    const pricedCount = listItemStackCount();
     $('list-item-modal').classList.add('hidden');
     _listItemSlot = null;
     try {
         const r = await fetch('/api/list_item', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ item_name: itemName, item_slot: itemSlot, starting_bid: price, duration_hours: duration })
+            body: JSON.stringify({ item_name: itemName, item_slot: itemSlot, starting_bid: price, duration_hours: duration, priced_count: pricedCount })
         });
         if (!r.ok) {
             const txt = await r.text();
@@ -2130,6 +2143,8 @@ const CONFIG_SCHEMA = [
      help:'After each login: collect filled orders, cancel undercut/outbid ones, re-offer bazaar items at the top price, instasell the rest, before AH flips start (3 min cap).'},
     {key:'startup_cleanup_huge_flip_profit', group:'bazaar', type:'number', label:'Huge flip profit during cleanup', min:0,
      help:'AH flips with at least this expected profit are still bought during the login cleanup.'},
+    {key:'bazaar_instasell_leftovers', group:'bazaar', type:'bool', label:'Instasell bazaar leftovers',
+     help:'Use "Sell Inventory Now" for bazaar items without a sell offer (login cleanup, and more than 2 bazaar stacks in the inventory). It sells EVERY bazaar-sellable item, shards and books included. Off by default.'},
 
     // ── Coflnet ──
     {key:'websocket_url', group:'cofl', type:'text', label:'Coflnet websocket URL', wide:true,

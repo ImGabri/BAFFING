@@ -102,6 +102,12 @@ pub fn expected_flip_profit(target: u64, starting_bid: u64) -> i64 {
 /// (`startup_cleanup_huge_flip_profit`, set from the config at startup).
 pub static HUGE_FLIP_PROFIT: AtomicU64 = AtomicU64::new(30_000_000);
 
+/// Config `bazaar_instasell_leftovers`: may "Sell Inventory Now" be used for
+/// bazaar leftovers (cleanup step 4 and the 2-stack inventory watch)? Off by
+/// default — the button sells every bazaar-sellable item in the inventory,
+/// not just the stacks this module counted.
+pub static INSTASELL_LEFTOVERS: AtomicBool = AtomicBool::new(false);
+
 /// [`allows_ah_flip`] with the configured threshold.
 pub fn allows_ah_flip_now(target: u64, starting_bid: u64) -> bool {
     allows_ah_flip(target, starting_bid, HUGE_FLIP_PROFIT.load(Ordering::Relaxed))
@@ -737,7 +743,17 @@ async fn run_inner(
         }
     }
     let mut instasold = 0;
-    if !insta.is_empty() {
+    if !insta.is_empty() && !INSTASELL_LEFTOVERS.load(Ordering::Relaxed) {
+        info!(
+            "[BzCleanup] Keeping {} leftover stack(s) for later sell offers (bazaar_instasell_leftovers is off): {}",
+            insta.len(),
+            insta
+                .iter()
+                .map(|i| format!("{} x{}", i.name, i.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    } else if !insta.is_empty() {
         match instasell_ok(&insta, &quotes) {
             Ok(()) => {
                 let worth: f64 = insta

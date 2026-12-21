@@ -276,6 +276,13 @@ pub struct Config {
     /// that cleanup (which then carries on).
     #[serde(default = "default_startup_cleanup_huge_flip_profit")]
     pub startup_cleanup_huge_flip_profit: u64,
+    /// Use Hypixel's "Sell Inventory Now" for bazaar leftovers: in the login
+    /// cleanup (items without a free order slot) and whenever more than 2
+    /// inventory slots hold bazaar items. Off by default: that button sells
+    /// EVERY bazaar-sellable item, and on 2026-12-21 it sold 15 Packmaster
+    /// Shards (cost 45.1M) for 34.5M along with the 4 rubies it was meant for.
+    #[serde(default)]
+    pub bazaar_instasell_leftovers: bool,
 
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
@@ -734,6 +741,7 @@ impl Default for Config {
             new_item_lbin_undercut_percent: default_new_item_lbin_undercut_percent(),
             startup_bazaar_cleanup: true,
             startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
+            bazaar_instasell_leftovers: false,
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             auto_cookie: 0,

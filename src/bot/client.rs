@@ -5248,6 +5248,14 @@ async fn handle_window_interaction(
                     // so just close the window cleanly.
                     // Use write lock for atomic check-and-set to prevent a
                     // double-close race with the terminal-failure chat handler.
+                    // Close BEFORE going Idle: the queue dispatches the next
+                    // buy the moment it sees Idle, and a window still tracked
+                    // open made that buy pay the 150 ms SafeClose wait
+                    // (research-speed.md). send_raw_close claims the window
+                    // atomically, so the chat handler can't double-close it.
+                    if *state.bot_state.read() == BotState::Purchasing {
+                        send_raw_close(bot, window_id, &state.handlers);
+                    }
                     let should_close = {
                         let mut bs = state.bot_state.write();
                         if *bs == BotState::Purchasing {
@@ -5274,7 +5282,6 @@ async fn handle_window_interaction(
                         let _ = state.event_tx.send(BotEvent::ChatMessage(msg.to_string()));
                         *state.purchase_start_time.write() = None;
                         *state.pending_purchase_at_ms.write() = None;
-                        send_raw_close(bot, window_id, &state.handlers);
                     }
                 }
                 // air = slot 31 never populated within the poll deadline.
