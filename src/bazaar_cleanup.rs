@@ -61,15 +61,21 @@ pub static IN_GAME: AtomicBool = AtomicBool::new(false);
 /// the user's rule, 2026-12-21: at most 6). 0 = no cap.
 pub static MAX_INVENTORY_STACKS: AtomicUsize = AtomicUsize::new(6);
 
-/// Inventory slots holding bazaar products, when that is at or above
-/// [`MAX_INVENTORY_STACKS`]. None below the cap, with the cap off, without an
-/// inventory, or before the bazaar product list has loaded.
+/// Inventory slots holding bazaar items the bot bought ([`bot_stack_count`]
+/// with the ledger), when that is at or above [`MAX_INVENTORY_STACKS`]. None
+/// below the cap, with the cap off, without an inventory, or before the
+/// bazaar product list has loaded. The user's own items and AH flips that
+/// happen to be bazaar products don't count.
 pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
     let cap = MAX_INVENTORY_STACKS.load(Ordering::Relaxed);
     if cap == 0 {
         return None;
     }
-    let stacks = bazaar_stack_count(inventory_json?, |t| crate::bazaar_market::quote_by_tag(t).is_some());
+    let stacks = bot_stack_count(
+        inventory_json?,
+        |t| crate::bazaar_market::quote_by_tag(t).is_some(),
+        crate::bazaar_ledger::held_units,
+    );
     (stacks >= cap).then_some(stacks)
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -458,6 +464,50 @@ pub fn bazaar_stack_count(inventory_json: &str, is_product: impl Fn(&str) -> boo
         .unwrap_or(0)
 }
 
+/// Inventory slots (9..=44) holding bazaar products the bot bought: a slot
+/// counts only while the units of its item counted so far are below what the
+/// ledger holds (`held_units`, by display name; bought by the bot and not yet
+/// sold). So 64 bought units next to 3 stacks of the user's own count as one
+/// slot, and items the ledger never saw (the user's, AH flips) not at all.
+pub fn bot_stack_count(
+    inventory_json: &str,
+    is_product: impl Fn(&str) -> bool,
+    held_units: impl Fn(&str) -> u64,
+) -> usize {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(inventory_json) else {
+        return 0;
+    };
+    let Some(slots) = v.get("slots").and_then(|s| s.as_array()) else {
+        return 0;
+    };
+    // item key -> units of the ledger's not yet matched to a slot
+    let mut left: HashMap<String, u64> = HashMap::new();
+    let mut stacks = 0;
+    for slot in slots.iter().skip(9).take(36) {
+        let (Some(tag), Some(name)) = (
+            slot.get("tag").and_then(|t| t.as_str()),
+            slot.get("displayName").and_then(|n| n.as_str()),
+        ) else {
+            continue;
+        };
+        if !is_product(tag) {
+            continue;
+        }
+        let key = crate::bazaar_ledger::item_key(name);
+        if key.is_empty() {
+            continue;
+        }
+        let units = left.entry(key).or_insert_with(|| held_units(name));
+        if *units == 0 {
+            continue;
+        }
+        let count = slot.get("count").and_then(|c| c.as_u64()).unwrap_or(1).max(1);
+        *units = units.saturating_sub(count);
+        stacks += 1;
+    }
+    stacks
+}
+
 // ── Before a break ──────────────────────────────────────────────────────────
 
 /// One last look at the orders window before a rest break: collects what has
@@ -606,6 +656,11 @@ const LIST_AFTER_AT_CAP: Duration = Duration::from_secs(120);
 /// AH flip window. An item that waited the full 10 minutes had no exit
 /// through Coflnet, so its BUYs are blocked for 24 h
 /// (`bazaar_gates::block_no_exit`).
+///
+/// Only items the bot bought are listed ([`lister_may_list`]): the ledger
+/// must hold the item, and hold at least as many units as the inventory has
+/// (a sell offer takes every unit of the item in the inventory, so the
+/// user's own units of the same product would go too).
 pub async fn inventory_lister(
     queue: CommandQueue,
     inventory: impl Fn() -> Option<String>,
@@ -614,6 +669,7 @@ pub async fn inventory_lister(
     free_order_slots: impl Fn() -> usize,
 ) {
     let mut first_seen: HashMap<String, Instant> = HashMap::new();
+    let mut mixed_logged: std::collections::HashSet<String> = Default::default();
     let mut last_listed = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -641,7 +697,23 @@ pub async fn inventory_lister(
                 })
                 .collect()
         };
-        let items = bazaar_items_in_inventory(&inv, &quotes);
+        let items: Vec<InvItem> = bazaar_items_in_inventory(&inv, &quotes)
+            .into_iter()
+            .filter(|i| {
+                let held = crate::bazaar_ledger::held_units(&i.name);
+                let ok = lister_may_list(i.count, held);
+                if !ok && held > 0 && !mixed_logged.contains(&i.tag) {
+                    info!(
+                        "[BzInventory] Not listing {}: {} in the inventory but the bot bought only {} (a sell offer would take the rest too)",
+                        i.name.trim(),
+                        i.count,
+                        held
+                    );
+                    mixed_logged.insert(i.tag.clone());
+                }
+                ok
+            })
+            .collect();
         first_seen.retain(|tag, _| items.iter().any(|i| &i.tag == tag));
         let now = Instant::now();
         for it in &items {
@@ -700,6 +772,13 @@ pub async fn inventory_lister(
         first_seen.remove(&it.tag);
         last_listed = Instant::now();
     }
+}
+
+/// Whether the leftover lister may put an inventory item up: the ledger
+/// holds it (the bot bought it), and holds at least the units in the
+/// inventory (`held` counts units on offer too, so it is an upper bound).
+pub fn lister_may_list(inventory_units: u64, held: u64) -> bool {
+    held > 0 && inventory_units <= held
 }
 
 // ── The run ─────────────────────────────────────────────────────────────────
@@ -994,29 +1073,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stack_cap_counts_bazaar_slots_only() {
-        let mut by_tag = HashMap::new();
-        by_tag.insert("ENCHANTED_GOLD".to_string(), crate::bazaar_market::MarketQuote::default());
-        by_tag.insert("GLACITE_JEWEL".to_string(), crate::bazaar_market::MarketQuote::default());
-        crate::bazaar_market::set_for_test(by_tag, HashMap::new());
-        let inv = |bz: usize| {
-            let mut slots = vec![serde_json::Value::Null; 45];
-            for (i, slot) in slots.iter_mut().enumerate().skip(9).take(bz) {
-                let tag = if i % 2 == 0 { "ENCHANTED_GOLD" } else { "GLACITE_JEWEL" };
-                *slot = serde_json::json!({"tag": tag, "count": 64});
+    fn stack_cap_counts_only_bot_bought_units() {
+        let inv = |slots: Vec<(usize, &str, &str, u64)>| {
+            let mut v = vec![serde_json::Value::Null; 45];
+            for (i, tag, name, count) in slots {
+                v[i] = serde_json::json!({"tag": tag, "displayName": name, "count": count});
             }
-            // Not bazaar products: an AH flip and the SkyBlock menu.
-            slots[30] = serde_json::json!({"tag": "HYPERION", "count": 1});
-            slots[44] = serde_json::json!({"tag": "SKYBLOCK_MENU", "count": 1});
-            // Armor slots are not counted.
-            slots[5] = serde_json::json!({"tag": "ENCHANTED_GOLD", "count": 1});
-            serde_json::json!({ "slots": slots }).to_string()
+            serde_json::json!({ "slots": v }).to_string()
         };
+        let product = |t: &str| t != "HYPERION" && t != "SKYBLOCK_MENU";
+        // The ledger: 128 Enchanted Gold and 1 Glacite Jewel bought by the bot.
+        let held = |n: &str| match crate::bazaar_ledger::item_key(n).as_str() {
+            "enchanted gold" => 128,
+            "glacite jewel" => 1,
+            _ => 0,
+        };
+        let i = inv(vec![
+            (9, "ENCHANTED_GOLD", "§aEnchanted Gold", 64),
+            (10, "ENCHANTED_GOLD", "§aEnchanted Gold", 64),
+            // The user's own third stack: past the 128 the ledger holds.
+            (11, "ENCHANTED_GOLD", "§aEnchanted Gold", 64),
+            (12, "GLACITE_JEWEL", "§9Glacite Jewel", 1),
+            // A bazaar product the bot never bought (user's item / AH flip).
+            (13, "ENCHANTED_DIAMOND", "§aEnchanted Diamond", 64),
+            (14, "ENCHANTED_DIAMOND", "§aEnchanted Diamond", 64),
+            // Not bazaar products.
+            (30, "HYPERION", "§6Hyperion", 1),
+            (44, "SKYBLOCK_MENU", "§aSkyBlock Menu", 1),
+            // Armor slot: never counted.
+            (5, "ENCHANTED_GOLD", "§aEnchanted Gold", 1),
+        ]);
+        assert_eq!(bot_stack_count(&i, product, held), 3);
+        // Nothing bought: nothing counts, however many products are there.
+        assert_eq!(bot_stack_count(&i, product, |_| 0), 0);
+        // A partly sold lot: 10 units left still occupy one slot.
+        assert_eq!(bot_stack_count(&i, product, |n| if n.contains("Gold") { 10 } else { 0 }), 1);
+        // Six bot stacks reach the user's cap of 6.
+        let six = inv((9..15).map(|s| (s, "ENCHANTED_GOLD", "Enchanted Gold", 64)).collect());
+        assert_eq!(bot_stack_count(&six, product, |_| 6 * 64), 6);
+        assert_eq!(bot_stack_count(&six, product, |_| 5 * 64), 5);
         assert_eq!(MAX_INVENTORY_STACKS.load(Ordering::Relaxed), 6);
-        assert_eq!(at_stack_cap(Some(&inv(5))), None, "5 stacks: still buying");
-        assert_eq!(at_stack_cap(Some(&inv(6))), Some(6), "6 stacks: cap reached");
-        assert_eq!(at_stack_cap(Some(&inv(9))), Some(9));
         assert_eq!(at_stack_cap(None), None, "no inventory yet");
+    }
+
+    #[test]
+    fn lister_lists_only_what_the_bot_bought() {
+        assert!(lister_may_list(64, 64));
+        assert!(lister_may_list(10, 64), "rest of the lot is on offer");
+        assert!(!lister_may_list(64, 0), "never bought: the user's item or an AH flip");
+        assert!(!lister_may_list(128, 64), "the user's own units would be sold too");
     }
 
     fn q(bid: f64, ask: f64) -> Quote {

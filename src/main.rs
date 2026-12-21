@@ -3639,12 +3639,39 @@ async fn main() -> Result<()> {
     // per-item figures; never used as one sale's profit).
     let bz_list_items: Arc<std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    // Bazaar recommendations held during the AH flip window come back here
+    // once it is over and no AH buy is queued (src/bazaar_defer.rs).
+    let (bz_replay_tx, mut bz_replay_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        Instant,
+        frikadellen_baf::types::BazaarFlipRecommendation,
+    )>();
+    {
+        let paused = bazaar_flips_paused.clone();
+        let queue = command_queue.clone();
+        let bot = bot_client.clone();
+        tokio::spawn(frikadellen_baf::bazaar_defer::replay_loop(bz_replay_tx, move || {
+            paused.load(Ordering::Relaxed)
+                || queue.critical_queued()
+                || matches!(bot.state(), frikadellen_baf::types::BotState::Purchasing)
+        }));
+    }
 
     tokio::spawn(async move {
         use frikadellen_baf::types::{CommandPriority, CommandType};
         use frikadellen_baf::websocket::CoflEvent;
 
-        while let Some(event) = ws_rx.recv().await {
+        loop {
+            // Coflnet events first; a held bazaar recommendation only when
+            // nothing else is waiting. `bz_replayed_at`: when a replayed one
+            // first arrived (it keeps that age if a new window holds it).
+            let (event, bz_replayed_at) = tokio::select! {
+                biased;
+                ev = ws_rx.recv() => match ev {
+                    Some(ev) => (ev, None),
+                    None => break,
+                },
+                Some((at, rec)) = bz_replay_rx.recv() => (CoflEvent::BazaarFlip(rec), Some(at)),
+            };
             // Self-heal the auth latch. COFL_LOGGED_IN is the global truth and is
             // stored BEFORE the Authenticated event is queued, so if it is set the
             // session IS authenticated even if the event never reached this loop
@@ -3871,6 +3898,18 @@ async fn main() -> Result<()> {
                         );
                     }
 
+                    // AH flip window (matching bazaarFlipPauser.ts): hold the
+                    // recommendation instead of dropping it. It comes back
+                    // through here when the window is over (src/bazaar_defer.rs),
+                    // so every check below runs on the state of that moment.
+                    if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
+                        frikadellen_baf::bazaar_defer::hold(
+                            bazaar_flip,
+                            bz_replayed_at.unwrap_or_else(Instant::now),
+                        );
+                        continue;
+                    }
+
                     // Skip if at the Bazaar order limit (21 orders).
                     // SELL orders are still accepted: they are queued and a
                     // ManageOrders run is triggered to free a slot before the
@@ -3904,17 +3943,6 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
-                    if effective_is_buy
-                        && bazaar_flip.price_per_unit * (bazaar_flip.amount as f64)
-                            < frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE
-                    {
-                        debug!(
-                            "Skipping BUY bazaar flip — order too small: {}",
-                            bazaar_flip.item_name
-                        );
-                        continue;
-                    }
-
                     // Never keep buying while filled orders sit unclaimed or the
                     // inventory is running out of room for AH flips.
                     if effective_is_buy {
@@ -3938,15 +3966,7 @@ async fn main() -> Result<()> {
                         );
                         continue;
                     }
-                    // Skip if bazaar flips are paused due to incoming AH flip (matching bazaarFlipPauser.ts)
-                    if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
-                        debug!(
-                            "Bazaar flips paused (AH flip incoming), skipping: {}",
-                            bazaar_flip.item_name
-                        );
-                        continue;
-                    }
-                    // ...or during a short in-session pause (Coflnet recommends
+                    // Skip during a short in-session pause (Coflnet recommends
                     // it again later; holding it would only make it stale).
                     if frikadellen_baf::stealth::micro_pause_active() {
                         debug!(
@@ -4328,7 +4348,6 @@ async fn main() -> Result<()> {
                     // corresponding structured `bazaarFlip` WebSocket message.
                     if enable_bazaar_flips_ws.load(Ordering::Relaxed)
                         && cofl_authenticated_ws.load(Ordering::Relaxed)
-                        && !bazaar_flips_paused_ws.load(Ordering::Relaxed)
                         && !frikadellen_baf::stealth::micro_pause_active()
                         && !flip_intake_paused_ws.load(Ordering::Relaxed)
                     {
@@ -4338,7 +4357,11 @@ async fn main() -> Result<()> {
                             )
                         {
                             let bot_state = bot_client_for_ws.state();
-                            if !matches!(bot_state, frikadellen_baf::types::BotState::Startup) {
+                            if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
+                                // AH flip window: held, and placed afterwards
+                                // through the websocket path's checks.
+                                frikadellen_baf::bazaar_defer::hold(rec, Instant::now());
+                            } else if !matches!(bot_state, frikadellen_baf::types::BotState::Startup) {
                                 let effective_is_buy = rec.effective_is_buy_order();
                                 if !effective_is_buy {
                                     frikadellen_baf::bot::note_sell_recommendation(
@@ -4368,14 +4391,6 @@ async fn main() -> Result<()> {
                                     info!(
                                         "[BazaarFlips] Not buying {} — {}",
                                         rec.item_name, reason
-                                    );
-                                } else if effective_is_buy
-                                    && rec.price_per_unit * (rec.amount as f64)
-                                        < frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE
-                                {
-                                    debug!(
-                                        "Skipping BUY bazaar flip from chat — order too small: {}",
-                                        rec.item_name
                                     );
                                 } else if effective_is_buy && bazaar_tracker_ws.has_filled_orders()
                                 {

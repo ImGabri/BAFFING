@@ -118,14 +118,36 @@ fn is_skipped(name: &str, tag: Option<&str>, cfg: &BuyGateConfig) -> Option<Stri
     if utag.as_deref().is_some_and(|t| t.starts_with("ESSENCE_")) || lname.starts_with("essence") || lname.ends_with(" essence") {
         return Some("essences are skipped".into());
     }
-    // Attribute shards (Packmaster etc.): no sell recommendations, -10.65M on
-    // 2026-12-21. Dragon shards are ordinary bazaar items and stay.
-    let attribute_shard = utag.as_deref().is_some_and(|t| t.starts_with("SHARD_"))
-        || (lname.ends_with(" shard") && !lname.contains("dragon"));
-    if attribute_shard {
+    if is_attribute_shard(name, tag) {
         return Some("attribute shards are skipped".into());
     }
     None
+}
+
+/// Bazaar products whose name ends in "Shard" but that are ordinary items,
+/// not attribute shards (ids from Hypixel's product list, 2026-12-21).
+const PLAIN_SHARDS: [&str; 5] = [
+    "glacite shard",
+    "prismarine shard",
+    "enchanted prismarine shard",
+    "meteor shard",
+    "spooky shard",
+];
+
+/// Attribute shards (Packmaster etc.: no sell recommendations, -10.65M on
+/// 2026-12-21) are skipped. Their product ids all start with `SHARD_`; the
+/// dragon shards among them (`SHARD_POWER_DRAGON`, `SHARD_APEX_DRAGON`,
+/// `SHARD_KOMODO_DRAGON`) stay buyable, and so do plain items such as
+/// `GLACITE_SHARD`. With an id the id decides; the name is only the fallback
+/// when the id is unknown.
+pub fn is_attribute_shard(name: &str, tag: Option<&str>) -> bool {
+    if let Some(t) = tag.map(str::to_uppercase) {
+        return t.starts_with("SHARD_") && !t.ends_with("_DRAGON");
+    }
+    let lname = crate::bazaar_cleanup::norm(name).to_lowercase();
+    lname.ends_with(" shard")
+        && !lname.ends_with(" dragon shard")
+        && !PLAIN_SHARDS.contains(&lname.as_str())
 }
 
 /// Decide a buy. `coflnet_price`/`coflnet_amount` are the recommendation;
@@ -271,14 +293,41 @@ mod tests {
         for (name, tag) in [("Refined Tungsten", Some("REFINED_TUNGSTEN")), ("Packmaster Shard", None), ("Wither Essence", Some("ESSENCE_WITHER"))] {
             assert!(matches!(decide_buy(name, tag, 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)), "{name}");
         }
-        // Power Dragon Shard is a normal bazaar item.
+        // Dragon shards are normal bazaar items, by name and by id.
         assert!(matches!(decide_buy("Power Dragon Shard", None, 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Power Dragon Shard", Some("SHARD_POWER_DRAGON"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
         let held = Exposure { held_units: 4, avg_cost: Some(120_000.0), ..Default::default() };
         assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, held, 128, &cfg()), BuyDecision::Skip(_)));
         let held_same_price = Exposure { held_units: 4, avg_cost: Some(100_500.0), ..Default::default() };
         assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, held_same_price, 128, &cfg()), BuyDecision::Buy { .. }));
         let open = Exposure { open_buy: true, ..Default::default() };
         assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, open, 128, &cfg()), BuyDecision::Skip(_)));
+    }
+
+    #[test]
+    fn only_attribute_shards_are_skipped_real_product_ids() {
+        // Product ids from Hypixel's /v2/skyblock/bazaar (2026-12-21).
+        for tag in ["SHARD_POWER_DRAGON", "SHARD_APEX_DRAGON", "SHARD_KOMODO_DRAGON"] {
+            assert!(!is_attribute_shard("Some Dragon Shard", Some(tag)), "{tag}: dragon shard, kept");
+        }
+        for tag in ["GLACITE_SHARD", "PRISMARINE_SHARD", "ENCHANTED_PRISMARINE_SHARD", "METEOR_SHARD", "SPOOKY_SHARD"] {
+            assert!(!is_attribute_shard("Glacite Shard", Some(tag)), "{tag}: plain item, kept");
+        }
+        for tag in ["SHARD_PACKMASTER", "SHARD_DRAGONFLY", "SHARD_DRACONIC", "SHARD_ZEALOT", "shard_packmaster"] {
+            assert!(is_attribute_shard("Packmaster Shard", Some(tag)), "{tag}: attribute shard, skipped");
+        }
+        // Without an id: the name decides, the same way.
+        assert!(is_attribute_shard("§5Packmaster Shard", None));
+        assert!(is_attribute_shard("Dragonfly Shard", None));
+        assert!(!is_attribute_shard("Apex Dragon Shard", None));
+        assert!(!is_attribute_shard("Glacite Shard", None));
+        assert!(!is_attribute_shard("Enchanted Prismarine Shard", None));
+        assert!(!is_attribute_shard("Enchanted Diamond", None));
+        // Through decide_buy with the id the live path resolves.
+        let m = Some(q(99_000.0, 110_000.0, 168_000.0));
+        assert!(matches!(decide_buy("Apex Dragon Shard", Some("SHARD_APEX_DRAGON"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Glacite Shard", Some("GLACITE_SHARD"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Packmaster Shard", Some("SHARD_PACKMASTER"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
     }
 
     #[test]

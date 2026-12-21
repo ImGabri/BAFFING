@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::bazaar_market::MarketQuote;
 
@@ -117,8 +117,41 @@ pub fn floor_price(avg_cost: f64, lot_age_secs: u64, tax_rate_percent: f64) -> f
     ceil_tick(cost / keep)
 }
 
+/// The user's crash rule (2026-12-21): "The 5% rule can be overridden when an
+/// item lbin drops under 20% of buy price so an item that drops bc of an
+/// update or similar stuff can still be sold". When the live best offer is
+/// under this share of what the bot paid, no floor applies.
+pub const CRASH_ASK_RATIO: f64 = 0.80;
+
+/// Whether the market crashed under the lot's cost: the best offer (a fresh
+/// quote, see [`MAX_QUOTE_AGE`]) is more than 20% under `avg_cost`.
+pub fn crashed_under_cost(avg_cost: f64, best_ask: Option<f64>) -> bool {
+    avg_cost > 0.0 && best_ask.is_some_and(|a| a > 0.0 && a < avg_cost * CRASH_ASK_RATIO)
+}
+
+/// [`floor_price`], or None when the market crashed under the cost
+/// ([`crashed_under_cost`]): the offer then goes at best ask − 0.1 like any
+/// other instead of waiting above a market that is not coming back.
+pub fn floor_with_market(
+    avg_cost: f64,
+    lot_age_secs: u64,
+    tax_rate_percent: f64,
+    best_ask: Option<f64>,
+) -> Option<f64> {
+    if crashed_under_cost(avg_cost, best_ask) {
+        return None;
+    }
+    Some(floor_price(avg_cost, lot_age_secs, tax_rate_percent))
+}
+
+/// Items whose "crashed" line was logged, and when (one line per item per
+/// 10 minutes: the floor is asked for on every order check).
+static CRASH_LOGGED: Lazy<Mutex<HashMap<String, std::time::Instant>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 /// The sell floor for an item from the ledger's cost basis, or None when the
-/// cost is unknown (then no floor applies, as before). The lot age is the
+/// cost is unknown (then no floor applies, as before) or the market crashed
+/// more than 20% under the cost ([`floor_with_market`]). The lot age is the
 /// oldest held lot's; when the ledger knows the cost but not the time, the
 /// lot counts as young (break-even floor).
 ///
@@ -133,7 +166,25 @@ pub fn sell_floor(item_name: &str, tax_rate_percent: f64) -> Option<f64> {
     let age = crate::bazaar_ledger::oldest_lot_unix(item_name)
         .map(|t| now_secs().saturating_sub(t))
         .unwrap_or(0);
-    Some(floor_price(cost, age, tax_rate_percent))
+    let ask = fresh_quote(item_name, None).map(|q| q.best_ask);
+    let floor = floor_with_market(cost, age, tax_rate_percent, ask);
+    if floor.is_none() {
+        let key = crate::bazaar_ledger::item_key(item_name);
+        let mut logged = CRASH_LOGGED.lock();
+        logged.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        if !logged.contains_key(&key) {
+            logged.insert(key, std::time::Instant::now());
+            let ask = ask.unwrap_or(0.0);
+            info!(
+                "[BzPricing] {} crashed {:.0}% under cost — 5% loss limit lifted (best offer {:.1}, cost {:.1}): selling at the market",
+                item_name.trim(),
+                (1.0 - ask / cost) * 100.0,
+                ask,
+                cost
+            );
+        }
+    }
+    floor
 }
 
 /// [`sell_floor`] with the configured tax rate.
@@ -507,6 +558,47 @@ mod tests {
         assert_eq!(floor_price(100.0, BREAK_EVEN_HOLD_SECS, TAX), 96.1);
         // Already on the 0.1 grid stays.
         assert_eq!(floor_price(98.875, 0, TAX), 100.0);
+    }
+
+    #[test]
+    fn crash_over_20_percent_under_cost_lifts_the_floor() {
+        // Bought at 100: best offer 79.9 is more than 20% under, 80 is not.
+        assert!(crashed_under_cost(100.0, Some(79.9)));
+        assert!(!crashed_under_cost(100.0, Some(80.0)));
+        assert!(!crashed_under_cost(100.0, Some(95.0)));
+        // No fresh book (or nobody selling): the floor stays.
+        assert!(!crashed_under_cost(100.0, None));
+        assert!(!crashed_under_cost(100.0, Some(0.0)));
+        assert!(!crashed_under_cost(0.0, Some(10.0)));
+        // Young lot: break-even normally, nothing after a crash.
+        assert_eq!(floor_with_market(100.0, 0, TAX, Some(95.0)), Some(101.2));
+        assert_eq!(floor_with_market(100.0, 0, TAX, None), Some(101.2));
+        assert_eq!(floor_with_market(100.0, 0, TAX, Some(70.0)), None);
+        // Old lot: at most 5% under cost normally, nothing after a crash.
+        assert_eq!(floor_with_market(100.0, BREAK_EVEN_HOLD_SECS, TAX, Some(90.0)), Some(96.1));
+        assert_eq!(floor_with_market(100.0, BREAK_EVEN_HOLD_SECS, TAX, Some(60.0)), None);
+        // The offer then goes at best ask − 0.1 like any other.
+        let ceiling = market_ceiling(70.0, 60.0);
+        let floor = floor_with_market(100.0, 0, TAX, Some(70.0));
+        assert_eq!(placement_price(101.2, ceiling, floor), 69.9);
+        // ...and a listed offer is relisted down to it.
+        let r = sell_relist(&SellRelistInput {
+            listed: 101.2,
+            best_ask: Some(70.0),
+            best_bid: Some(60.0),
+            floor,
+            ..input()
+        });
+        assert_eq!(r, Some(Relist { target: Some(69.9), reason: RelistReason::Undercut }));
+        // Without the crash the floor keeps it where it is.
+        let r = sell_relist(&SellRelistInput {
+            listed: 101.2,
+            best_ask: Some(90.0),
+            best_bid: Some(85.0),
+            floor: floor_with_market(100.0, 0, TAX, Some(90.0)),
+            ..input()
+        });
+        assert_eq!(r, None);
     }
 
     #[test]
