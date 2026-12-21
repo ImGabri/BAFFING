@@ -236,11 +236,29 @@ pub struct Config {
     #[serde(default = "default_bazaar_order_check_interval_seconds")]
     pub bazaar_order_check_interval_seconds: u64,
 
+    /// Legacy: 0 turns every age-based cancel and relist off. Any other value
+    /// is no longer used for timing; buy orders use
+    /// `bazaar_buy_order_max_minutes`, sell offers `bazaar_sell_relist_minutes`.
     #[serde(
         default = "default_bazaar_order_cancel_minutes_per_million",
         alias = "bazaar_order_cancel_minutes"
     )]
     pub bazaar_order_cancel_minutes_per_million: u64,
+
+    /// Cancel an unfilled bazaar buy order after this many minutes (at least
+    /// 5). Being outbid is no reason to cancel, and a partly filled order is
+    /// collected and the rest kept open until this age. 0 = never.
+    #[serde(default = "default_bazaar_buy_order_max_minutes")]
+    pub bazaar_buy_order_max_minutes: u64,
+
+    /// A sell offer is cancelled and put back lower only when it is at least
+    /// this many minutes old and the market moved: someone offers lower
+    /// (relist one tick under them) or Coflnet recommends ≥ 0.5% less. Never
+    /// under break-even after tax while the lot is under 2 h old (then at most
+    /// 5% under cost), at most 3 such relists per lot, then only the 2 h stale
+    /// rule. 0 = only the 2 h stale rule.
+    #[serde(default = "default_bazaar_sell_relist_minutes")]
+    pub bazaar_sell_relist_minutes: u64,
 
     /// Bazaar sell tax rate as a percentage (e.g. 1.25 = 1.25%).
     /// Hypixel applies 1.25% by default. The Bazaar Flipper perk from the
@@ -631,6 +649,14 @@ fn default_bazaar_order_cancel_minutes_per_million() -> u64 {
     1
 }
 
+fn default_bazaar_buy_order_max_minutes() -> u64 {
+    30
+}
+
+fn default_bazaar_sell_relist_minutes() -> u64 {
+    30
+}
+
 fn default_bazaar_tax_rate() -> f64 {
     1.25
 }
@@ -733,6 +759,8 @@ impl Default for Config {
             bazaar_order_check_interval_seconds: default_bazaar_order_check_interval_seconds(),
             bazaar_order_cancel_minutes_per_million:
                 default_bazaar_order_cancel_minutes_per_million(),
+            bazaar_buy_order_max_minutes: default_bazaar_buy_order_max_minutes(),
+            bazaar_sell_relist_minutes: default_bazaar_sell_relist_minutes(),
             bazaar_tax_rate: default_bazaar_tax_rate(),
             // Auction / inventory / runtime
             auction_duration_hours: default_auction_duration_hours(),
