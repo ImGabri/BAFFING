@@ -10,6 +10,7 @@ pub mod bazaar_ledger;
 pub mod bazaar_market;
 pub mod bazaar_tracker;
 pub mod bot;
+pub mod challenge;
 pub mod config;
 pub mod gui;
 pub mod handlers;

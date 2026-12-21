@@ -402,6 +402,40 @@ impl Default for CommandQueue {
     }
 }
 
+/// For a command that leaves the bot Idle when it is done without ever going
+/// busy, how long after the bot task finished it the queue may move on while a
+/// buy waits. `None` for everything else (wait for busy, or 250 ms).
+///
+/// A chat line or `/tip` opens no window (75 ms: the chat packet goes out on
+/// the next ECS pass, so the buy's raw `/viewauction` cannot overtake it).
+/// Orders, the cookie check and a purchase only stay Idle when they returned
+/// without sending anything (order limit, duplicate, cookie check off, a
+/// skipped flip). Chat commands that open windows (`/ah`, `/viewauction`, …)
+/// are not on the list.
+pub fn never_busy_settle(command: &CommandType) -> Option<Duration> {
+    match command {
+        CommandType::SendChat { message } => {
+            let m = message.trim_start();
+            let tip = m
+                .get(..4)
+                .is_some_and(|h| h.eq_ignore_ascii_case("/tip"))
+                && m[4..].chars().next().is_none_or(char::is_whitespace);
+            (!m.starts_with('/') || tip).then_some(Duration::from_millis(75))
+        }
+        CommandType::BazaarBuyOrder { .. }
+        | CommandType::BazaarSellOrder { .. }
+        | CommandType::CheckCookie
+        | CommandType::PurchaseAuction { .. } => Some(Duration::from_millis(50)),
+        _ => None,
+    }
+}
+
+/// Whether a never-busy command is done: the bot task finished it at least
+/// `settle` ago (`executed_since`, `None` while it runs).
+pub fn never_busy_done(settle: Option<Duration>, executed_since: Option<Duration>) -> bool {
+    matches!((settle, executed_since), (Some(settle), Some(since)) if since >= settle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +643,26 @@ mod tests {
         // Complete it — should no longer be detected
         q.complete_current();
         assert!(!q.has_manage_orders());
+    }
+
+    #[test]
+    fn never_busy_commands_finish_early_only_once_the_bot_ran_them() {
+        let chat = |m: &str| CommandType::SendChat { message: m.into() };
+        assert_eq!(never_busy_settle(&chat("/tip all")), Some(Duration::from_millis(75)));
+        assert_eq!(never_busy_settle(&chat("/TIP")), Some(Duration::from_millis(75)));
+        assert_eq!(never_busy_settle(&chat("gg")), Some(Duration::from_millis(75)));
+        // Window-opening chat commands wait for busy or 250 ms as before.
+        assert_eq!(never_busy_settle(&chat("/viewauction abc")), None);
+        assert_eq!(never_busy_settle(&chat("/ah")), None);
+        assert_eq!(never_busy_settle(&chat("/tipsy")), None);
+        assert_eq!(never_busy_settle(&CommandType::ClaimSoldItem), None);
+        assert_eq!(never_busy_settle(&CommandType::CheckCookie), Some(Duration::from_millis(50)));
+        assert_eq!(never_busy_settle(&dummy_bazaar_buy()), Some(Duration::from_millis(50)));
+
+        let settle = Some(Duration::from_millis(75));
+        assert!(!never_busy_done(settle, None));
+        assert!(!never_busy_done(settle, Some(Duration::from_millis(74))));
+        assert!(never_busy_done(settle, Some(Duration::from_millis(75))));
+        assert!(!never_busy_done(None, Some(Duration::from_secs(1))));
     }
 }

@@ -413,6 +413,98 @@ fn tracked_finder_profit(
     }
 }
 
+/// Record a Coflnet flip with the challenge tracker (every copy, before the
+/// uuid dedupe). True when it is Coflnet's correction of a challenge flip
+/// (same auction again, target = starting bid) or a later copy of one: such a
+/// flip is never bought, and the first one is not bought or listed at its
+/// fake target from now on.
+fn is_challenge_correction(f: &Flip, uuid: &str) -> bool {
+    use frikadellen_baf::challenge::{observe_flip, FlipObservation};
+    match observe_flip(uuid, &f.item_name, f.starting_bid, f.target) {
+        FlipObservation::Correction {
+            item_name,
+            previous_target,
+            corrected_target,
+        } => {
+            warn!(
+                "[Challenge] Coflnet corrected the flip for {} ({}): target {} -> {} (overvalued on purpose). Not buying it; a bought one is listed at no more than {}",
+                item_name, uuid, previous_target, corrected_target, corrected_target
+            );
+            print_mc_chat(&format!(
+                "§f[§4BAF§f]: §c⚠ Coflnet challenge flip: §r{}§r §7was overvalued on purpose (target {} → {})",
+                item_name,
+                format_coins(previous_target as i64),
+                format_coins(corrected_target as i64)
+            ));
+            true
+        }
+        FlipObservation::AlreadyCorrected => {
+            debug!("[Challenge] Flip {} was corrected earlier — dropped", uuid);
+            true
+        }
+        FlipObservation::First | FlipObservation::Repeat => false,
+    }
+}
+
+/// The bought flip a COFL listing of `item_name` comes from, as (auction uuid,
+/// when the flip arrived, buy price). `None` when it is not tracked or was
+/// not bought. Coflnet's listing names can carry markers the flip name lacks
+/// ("-us", "!", "."), so a direct key miss falls back to the marker-free key.
+fn tracked_bought_flip(
+    tracker: &FlipTrackerMap,
+    item_name: &str,
+) -> Option<(Option<String>, Instant, u64)> {
+    let key = frikadellen_baf::utils::remove_minecraft_colors(item_name).to_lowercase();
+    let t = tracker.lock().ok()?;
+    let entry = t.get(&key).or_else(|| {
+        let wanted = frikadellen_baf::challenge::item_key(item_name);
+        t.iter()
+            .find(|(k, _)| frikadellen_baf::challenge::item_key(k) == wanted)
+            .map(|(_, e)| e)
+    })?;
+    (entry.1 > 0).then(|| (entry.0.uuid.clone(), entry.3, entry.1))
+}
+
+/// How long to hold a COFL listing of a freshly bought item, so a Coflnet
+/// challenge correction (sent 10 s after the flip) can still arrive.
+fn challenge_settle_wait(tracker: &FlipTrackerMap, item_name: &str) -> Duration {
+    tracked_bought_flip(tracker, item_name)
+        .map(|(_, received_at, _)| frikadellen_baf::challenge::settle_wait(received_at.elapsed()))
+        .unwrap_or(Duration::ZERO)
+}
+
+/// The price to list an item at. Coflnet prices a listing from the flips it
+/// sent, so an item bought from a challenge flip (overvalued on purpose)
+/// would go up at the fake target and not sell. Such a listing is capped at
+/// the corrected target (what we paid) or the dialog's "sell at/under" price
+/// when that is higher. Any other listing keeps `price`.
+fn challenge_capped_price(tracker: &FlipTrackerMap, item_name: &str, price: u64) -> u64 {
+    let Some((uuid, received_at, buy_price)) = tracked_bought_flip(tracker, item_name) else {
+        return price;
+    };
+    match frikadellen_baf::challenge::listing_cap(uuid.as_deref(), item_name, received_at, buy_price)
+    {
+        Some((cap, flag)) if cap < price => {
+            warn!(
+                "[Challenge] Listing \"{}\" at {} instead of Coflnet's {} (bought for {}): {}",
+                item_name,
+                cap,
+                price,
+                buy_price,
+                flag.describe()
+            );
+            print_mc_chat(&format!(
+                "§f[§4BAF§f]: §e⚠ §r{}§r §7was a Coflnet challenge flip — listing at §6{}§7, not §6{}",
+                item_name,
+                format_coins(cap as i64),
+                format_coins(price as i64)
+            ));
+            cap
+        }
+        _ => price,
+    }
+}
+
 /// Resolve the epoch-ms timestamps reported for an `ItemPurchased` event.
 ///
 /// `purchased_at_ms` is captured when the bot sees "Putting coins in escrow...";
@@ -978,6 +1070,11 @@ async fn main() -> Result<()> {
                 while let Some(ev) = rx.recv().await {
                     if let CoflEvent::AuctionFlip(ref f) = ev {
                         if let Some(u) = f.uuid.as_deref() {
+                            // Before the dedupe: a Coflnet challenge correction
+                            // is the same auction again, so it must be seen.
+                            if is_challenge_correction(f, u) {
+                                continue;
+                            }
                             if flip_already_seen(&seen, u) {
                                 debug!("[Multisocket] Duplicate flip {} (primary) — dropped", u);
                                 continue;
@@ -1023,6 +1120,9 @@ async fn main() -> Result<()> {
                             match ev {
                                 CoflEvent::AuctionFlip(ref f) => {
                                     if let Some(u) = f.uuid.as_deref() {
+                                        if is_challenge_correction(f, u) {
+                                            continue;
+                                        }
                                         if flip_already_seen(&seen, u) {
                                             debug!(
                                                 "[Multisocket] Duplicate flip {} ({}) — dropped",
@@ -4565,6 +4665,7 @@ async fn main() -> Result<()> {
                                         let undercut = config_clone.new_item_lbin_undercut_percent;
                                         let flag = bazaar_flips_paused_ws.clone();
                                         let queue = command_queue_clone.clone();
+                                        let tracker = flip_tracker_ws.clone();
                                         tokio::spawn(async move {
                                             let mut list_price = price;
                                             if let Some((lbin, age)) =
@@ -4584,6 +4685,16 @@ async fn main() -> Result<()> {
                                                     item_name, age, list_price, undercut, lbin, floor, price
                                                 );
                                             }
+                                            let deadline = tokio::time::Instant::now()
+                                                + tokio::time::Duration::from_secs(30);
+                                            while flag.load(Ordering::Relaxed)
+                                                && tokio::time::Instant::now() < deadline
+                                            {
+                                                sleep(Duration::from_millis(250)).await;
+                                            }
+                                            sleep(challenge_settle_wait(&tracker, &item_name)).await;
+                                            let list_price =
+                                                challenge_capped_price(&tracker, &item_name, list_price);
                                             let cmd = CommandType::SellToAuction {
                                                 item_name,
                                                 starting_bid: list_price,
@@ -4592,6 +4703,33 @@ async fn main() -> Result<()> {
                                                 item_id,
                                                 priced_count: 1,
                                             };
+                                            queue.enqueue(cmd, CommandPriority::High, false);
+                                        });
+                                        continue;
+                                    }
+                                    // A fresh buy may still be a Coflnet challenge flip
+                                    // whose correction is on its way: hold the listing
+                                    // until it could have arrived, then price it.
+                                    let settle = challenge_settle_wait(&flip_tracker_ws, &item_name);
+                                    // If bazaar flips are paused (AH flip window active), defer
+                                    // listing until the window ends so the listing flow does not
+                                    // race with ongoing AH purchases.
+                                    let paused = bazaar_flips_paused_ws.load(Ordering::Relaxed);
+                                    if paused || !settle.is_zero() {
+                                        if paused {
+                                            info!("[createAuction] AH flip window active — deferring listing until bazaar flips resume");
+                                        } else {
+                                            info!(
+                                                "[createAuction] Holding \"{}\" {} ms for a possible Coflnet challenge correction",
+                                                item_name,
+                                                settle.as_millis()
+                                            );
+                                        }
+                                        let flag = bazaar_flips_paused_ws.clone();
+                                        let queue = command_queue_clone.clone();
+                                        let tracker = flip_tracker_ws.clone();
+                                        tokio::spawn(async move {
+                                            sleep(settle).await;
                                             let deadline = tokio::time::Instant::now()
                                                 + tokio::time::Duration::from_secs(30);
                                             while flag.load(Ordering::Relaxed)
@@ -4599,43 +4737,36 @@ async fn main() -> Result<()> {
                                             {
                                                 sleep(Duration::from_millis(250)).await;
                                             }
-                                            queue.enqueue(cmd, CommandPriority::High, false);
-                                        });
-                                        continue;
-                                    }
-                                    let cmd = CommandType::SellToAuction {
-                                        item_name,
-                                        starting_bid: price,
-                                        duration_hours: duration,
-                                        item_slot,
-                                        item_id,
-                                        // COFL createAuction prices ONE item
-                                        priced_count: 1,
-                                    };
-                                    // If bazaar flips are paused (AH flip window active), defer
-                                    // listing until the window ends so the listing flow does not
-                                    // race with ongoing AH purchases.
-                                    if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
-                                        info!("[createAuction] AH flip window active — deferring listing until bazaar flips resume");
-                                        let flag = bazaar_flips_paused_ws.clone();
-                                        let queue = command_queue_clone.clone();
-                                        tokio::spawn(async move {
-                                            let deadline = tokio::time::Instant::now()
-                                                + tokio::time::Duration::from_secs(30);
-                                            loop {
-                                                sleep(Duration::from_millis(250)).await;
-                                                if !flag.load(Ordering::Relaxed)
-                                                    || tokio::time::Instant::now() >= deadline
-                                                {
-                                                    break;
-                                                }
-                                            }
+                                            let starting_bid =
+                                                challenge_capped_price(&tracker, &item_name, price);
                                             info!("[createAuction] Deferral complete — enqueueing SellToAuction");
-                                            queue.enqueue(cmd, CommandPriority::High, false);
+                                            queue.enqueue(
+                                                CommandType::SellToAuction {
+                                                    item_name,
+                                                    starting_bid,
+                                                    duration_hours: duration,
+                                                    item_slot,
+                                                    item_id,
+                                                    // COFL createAuction prices ONE item
+                                                    priced_count: 1,
+                                                },
+                                                CommandPriority::High,
+                                                false,
+                                            );
                                         });
                                     } else {
+                                        let starting_bid =
+                                            challenge_capped_price(&flip_tracker_ws, &item_name, price);
                                         command_queue_clone.enqueue(
-                                            cmd,
+                                            CommandType::SellToAuction {
+                                                item_name,
+                                                starting_bid,
+                                                duration_hours: duration,
+                                                item_slot,
+                                                item_id,
+                                                // COFL createAuction prices ONE item
+                                                priced_count: 1,
+                                            },
                                             CommandPriority::High,
                                             false,
                                         );
@@ -5269,9 +5400,14 @@ async fn main() -> Result<()> {
                 }
 
                 // Send command to bot for execution
+                let mut dispatched_seq = None;
                 if let Err(e) = bot_client_clone.send_command(cmd.clone()) {
                     warn!("Failed to send command to bot: {}", e);
+                } else {
+                    dispatched_seq = Some(bot_client_clone.dispatched_commands());
                 }
+                let never_busy_settle =
+                    frikadellen_baf::state::command_queue::never_busy_settle(&cmd.command_type);
 
                 // Per-command-type timeout: how long to wait for the bot to leave the
                 // busy state before declaring it stuck and forcing a reset.
@@ -5326,10 +5462,26 @@ async fn main() -> Result<()> {
                             sleep(Duration::from_millis(2)).await;
                         }
                     }
+                    // Read before the state: once execute_command has returned,
+                    // every state change it makes is already visible below.
+                    let executed_since =
+                        dispatched_seq.and_then(|seq| bot_client_clone.executed_since(seq));
                     let idle = bot_client_clone.state().allows_commands();
                     seen_busy |= !idle;
-                    let finished =
-                        idle && (seen_busy || sent_at.elapsed() >= Duration::from_millis(250));
+                    // A buy is waiting and this command never went busy: once
+                    // the bot task has finished it (its SafeClose wait included)
+                    // it is done. A chat line or a skipped order no longer holds
+                    // the buy for the full 250 ms.
+                    let done_early = !seen_busy
+                        && command_queue_processor.critical_queued()
+                        && frikadellen_baf::state::command_queue::never_busy_done(
+                            never_busy_settle,
+                            executed_since,
+                        );
+                    let finished = idle
+                        && (seen_busy
+                            || done_early
+                            || sent_at.elapsed() >= Duration::from_millis(250));
                     if finished || std::time::Instant::now() >= deadline {
                         break;
                     }
