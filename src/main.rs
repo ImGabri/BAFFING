@@ -788,6 +788,12 @@ async fn main() -> Result<()> {
     frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS
         .store(config.bazaar_instasell_leftovers, Ordering::Relaxed);
     {
+        // Live bazaar prices/volumes for the buy gates and sell floors
+        // (refreshes once a minute, never during the AH flip window).
+        let paused = bazaar_flips_paused.clone();
+        frikadellen_baf::bazaar_market::spawn_refresher(move || paused.load(Ordering::Relaxed));
+    }
+    {
         // Mirror the live bazaar switch for the cleanup module (the panel and
         // backend toggle the Arc).
         let flag = enable_bazaar_flips.clone();
