@@ -1,0 +1,289 @@
+//! Bazaar BUY decision: should a Coflnet buy recommendation be placed, at
+//! what price and size? Pure function over market data so it is testable.
+//!
+//! Backed by /root/backtest/bazaar (2026-12-21):
+//! - pnl-forensics.md: +83.9M over Dec 17-21, 639 wins / 13 losses; the
+//!   losses were items bought while unsold units were held (Packmaster: 17
+//!   buys, never a sell recommendation) and thin-margin items.
+//! - strategy-research.md: orders were ~1.5% of an item's hourly volume, so a
+//!   whole buy/claim/sell/claim cycle earned ~0.1-0.15M. Sizing to 5% of
+//!   hourly volume (cap 15M) took the model from 2.5 to 6.4M per online hour;
+//!   net margin 2-40% after tax, turnover >= 20M/h, no buying >10% above the
+//!   24 h median.
+
+use crate::bazaar_market::MarketQuote;
+
+/// Tunables (config keys `bazaar_buy_*`).
+#[derive(Clone, Debug)]
+pub struct BuyGateConfig {
+    pub tax_percent: f64,
+    pub min_margin_percent: f64,
+    pub max_margin_percent: f64,
+    pub min_turnover_per_hour: f64,
+    pub max_spike_percent: f64,
+    /// Order size as a share of the item's hourly instasell volume (0.05).
+    pub volume_share: f64,
+    pub max_order_value: f64,
+    pub min_order_value: f64,
+    /// Lower-case item names or upper-case product ids never bought.
+    pub skip_items: Vec<String>,
+}
+
+impl Default for BuyGateConfig {
+    fn default() -> Self {
+        Self {
+            tax_percent: 1.125,
+            min_margin_percent: 2.0,
+            max_margin_percent: 40.0,
+            min_turnover_per_hour: 20_000_000.0,
+            max_spike_percent: 10.0,
+            volume_share: 0.05,
+            max_order_value: 15_000_000.0,
+            min_order_value: 250_000.0,
+            skip_items: default_skip_items(),
+        }
+    }
+}
+
+/// Items the backtest and the Dec 17-21 trades found weak (2-4% net,
+/// 0.2-0.5M/h per slot), too volatile, or without a sell recommendation.
+pub fn default_skip_items() -> Vec<String> {
+    [
+        "REFINED_TUNGSTEN",
+        "REFINED_UMBER",
+        "REFINED_DIAMOND",
+        "REFINED_MITHRIL",
+        "TUNGSTEN_KEY",
+        "UMBER_KEY",
+        "SUMMONING_EYE",
+        "BOOSTER_COOKIE",
+        "RECOMBOBULATOR_3000",
+        "WET_SPONGE",
+        "ENCHANTMENT_ULTIMATE_WISE_5",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+static NO_EXIT: once_cell::sync::Lazy<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    once_cell::sync::Lazy::new(Default::default);
+const NO_EXIT_BLOCK: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn no_exit_key(name: &str) -> String {
+    crate::bazaar_cleanup::norm(name).to_lowercase()
+}
+
+/// Block BUYs of an item for 24 h: a lot of it got no Coflnet sell
+/// recommendation and had to be listed by the bot itself (Packmaster Shard:
+/// 17 buys over 4 days, never one sell recommendation).
+pub fn block_no_exit(name: &str) {
+    NO_EXIT.lock().insert(no_exit_key(name), std::time::Instant::now());
+}
+
+pub fn is_no_exit(name: &str) -> bool {
+    let mut m = NO_EXIT.lock();
+    m.retain(|_, t| t.elapsed() < NO_EXIT_BLOCK);
+    m.contains_key(&no_exit_key(name))
+}
+
+/// What the bot already has in this item.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Exposure {
+    /// An open BUY order for the same item.
+    pub open_buy: bool,
+    /// Units bought and not yet sold (inventory or on offer), with or
+    /// without a known cost.
+    pub held_units: u64,
+    /// Average cost of those units, if known.
+    pub avg_cost: Option<f64>,
+    /// Blocked because an earlier lot got no sell recommendation.
+    pub no_exit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BuyDecision {
+    Skip(String),
+    Buy { price_per_unit: f64, amount: u64 },
+}
+
+fn is_skipped(name: &str, tag: Option<&str>, cfg: &BuyGateConfig) -> Option<String> {
+    let lname = crate::bazaar_cleanup::norm(name).to_lowercase();
+    let utag = tag.map(|t| t.to_uppercase());
+    for s in &cfg.skip_items {
+        if utag.as_deref() == Some(s.as_str()) || lname == s.to_lowercase() {
+            return Some(format!("{} is on the skip list", name.trim()));
+        }
+    }
+    if utag.as_deref().is_some_and(|t| t.starts_with("ESSENCE_")) || lname.starts_with("essence") || lname.ends_with(" essence") {
+        return Some("essences are skipped".into());
+    }
+    // Attribute shards (Packmaster etc.): no sell recommendations, -10.65M on
+    // 2026-12-21. Dragon shards are ordinary bazaar items and stay.
+    let attribute_shard = utag.as_deref().is_some_and(|t| t.starts_with("SHARD_"))
+        || (lname.ends_with(" shard") && !lname.contains("dragon"));
+    if attribute_shard {
+        return Some("attribute shards are skipped".into());
+    }
+    None
+}
+
+/// Decide a buy. `coflnet_price`/`coflnet_amount` are the recommendation;
+/// `market` the live quote (None = no data yet: only the static rules apply
+/// and Coflnet's price/amount are kept); `median_24h` the item's 24 h median
+/// mid; `max_units` the stack/slot cap for this item.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_buy(
+    name: &str,
+    tag: Option<&str>,
+    coflnet_price: f64,
+    coflnet_amount: u64,
+    market: Option<MarketQuote>,
+    median_24h: Option<f64>,
+    exposure: Exposure,
+    max_units: u64,
+    cfg: &BuyGateConfig,
+) -> BuyDecision {
+    if let Some(why) = is_skipped(name, tag, cfg) {
+        return BuyDecision::Skip(why);
+    }
+    if exposure.no_exit {
+        return BuyDecision::Skip("an earlier lot got no sell recommendation (blocked 24 h)".into());
+    }
+    if exposure.open_buy {
+        return BuyDecision::Skip("a buy order for it is already open".into());
+    }
+    if exposure.held_units > 0 {
+        // Averaging down into a falling market lost money; a fresh buy at
+        // about the same price is fine.
+        let ok = exposure
+            .avg_cost
+            .is_some_and(|c| coflnet_price >= c * 0.98);
+        if !ok {
+            return BuyDecision::Skip(format!(
+                "{} unsold unit(s) still held{}",
+                exposure.held_units,
+                exposure
+                    .avg_cost
+                    .map(|c| format!(" (cost {:.1} vs new {:.1})", c, coflnet_price))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    let Some(q) = market else {
+        return BuyDecision::Buy {
+            price_per_unit: coflnet_price,
+            amount: coflnet_amount.min(max_units.max(1)),
+        };
+    };
+    if q.best_bid <= 0.0 || q.best_ask <= 0.0 {
+        return BuyDecision::Skip("no bids or no offers on the book".into());
+    }
+    // Someone already bid above Coflnet's price: join the top instead of
+    // queueing behind (the margin check below still applies).
+    let price = if q.best_bid > coflnet_price + 0.05 {
+        q.best_bid + 0.1
+    } else {
+        coflnet_price
+    };
+    let net = (q.best_ask - 0.1) * (1.0 - cfg.tax_percent / 100.0) / price - 1.0;
+    if net * 100.0 < cfg.min_margin_percent {
+        return BuyDecision::Skip(format!("net margin {:.2}% < {:.1}%", net * 100.0, cfg.min_margin_percent));
+    }
+    if net * 100.0 > cfg.max_margin_percent {
+        return BuyDecision::Skip(format!("net margin {:.0}% looks manipulated", net * 100.0));
+    }
+    if q.turnover_per_hour() < cfg.min_turnover_per_hour {
+        return BuyDecision::Skip(format!(
+            "turnover {:.1}M/h < {:.0}M/h",
+            q.turnover_per_hour() / 1e6,
+            cfg.min_turnover_per_hour / 1e6
+        ));
+    }
+    if let Some(med) = median_24h {
+        if med > 0.0 && q.mid() > med * (1.0 + cfg.max_spike_percent / 100.0) {
+            return BuyDecision::Skip(format!(
+                "price {:.0}% above its 24 h median",
+                (q.mid() / med - 1.0) * 100.0
+            ));
+        }
+    }
+    // Size: a share of the hourly instasell volume, at least Coflnet's
+    // amount, capped by value and by stacks/slots.
+    let by_volume = (q.instasells_per_hour() * cfg.volume_share).floor() as u64;
+    let by_value = (cfg.max_order_value / price).floor() as u64;
+    let amount = by_volume.max(coflnet_amount).min(by_value).min(max_units.max(1)).max(1);
+    if price * amount as f64 + 1e-6 < cfg.min_order_value {
+        return BuyDecision::Skip(format!("order worth {:.0}k < {:.0}k", price * amount as f64 / 1e3, cfg.min_order_value / 1e3));
+    }
+    BuyDecision::Buy {
+        price_per_unit: (price * 10.0).round() / 10.0,
+        amount,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(bid: f64, ask: f64, week_units: f64) -> MarketQuote {
+        MarketQuote {
+            best_bid: bid,
+            best_ask: ask,
+            sell_moving_week: week_units,
+            buy_moving_week: week_units,
+        }
+    }
+    fn cfg() -> BuyGateConfig {
+        BuyGateConfig::default()
+    }
+
+    #[test]
+    fn upsizes_to_five_percent_of_hourly_volume_capped_at_15m() {
+        // 168k units/week = 1000/h; 5% = 50 units; 50 x 100k = 5M < 15M.
+        let d = decide_buy("Glacite Jewel", Some("GLACITE_JEWEL"), 100_000.0, 10, Some(q(99_999.9, 110_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg());
+        assert_eq!(d, BuyDecision::Buy { price_per_unit: 100_000.0, amount: 50 });
+        // Expensive item: value cap 15M / 1M = 15 units.
+        let d = decide_buy("Precursor Gear", None, 1_000_000.0, 1, Some(q(999_999.9, 1_100_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg());
+        assert_eq!(d, BuyDecision::Buy { price_per_unit: 1_000_000.0, amount: 15 });
+    }
+
+    #[test]
+    fn thin_margin_and_low_turnover_and_spikes_are_skipped() {
+        // ask 101k: net = 100.9k*0.98875/100k - 1 = -0.2%.
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 101_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        // 168 units/week = 1/h * 100k = 0.1M/h turnover.
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 110_000.0, 168.0)), None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        // mid 104.5k vs median 90k = +16%.
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 110_000.0, 168_000.0)), Some(90_000.0), Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+    }
+
+    #[test]
+    fn outbid_recommendation_joins_the_top_bid() {
+        let d = decide_buy("X", None, 100_000.0, 10, Some(q(100_500.0, 110_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg());
+        assert_eq!(d, BuyDecision::Buy { price_per_unit: 100_500.1, amount: 50 });
+    }
+
+    #[test]
+    fn skip_list_shards_essences_and_exposure() {
+        let m = Some(q(99_000.0, 110_000.0, 168_000.0));
+        for (name, tag) in [("Refined Tungsten", Some("REFINED_TUNGSTEN")), ("Packmaster Shard", None), ("Wither Essence", Some("ESSENCE_WITHER"))] {
+            assert!(matches!(decide_buy(name, tag, 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)), "{name}");
+        }
+        // Power Dragon Shard is a normal bazaar item.
+        assert!(matches!(decide_buy("Power Dragon Shard", None, 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        let held = Exposure { held_units: 4, avg_cost: Some(120_000.0), ..Default::default() };
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, held, 128, &cfg()), BuyDecision::Skip(_)));
+        let held_same_price = Exposure { held_units: 4, avg_cost: Some(100_500.0), ..Default::default() };
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, held_same_price, 128, &cfg()), BuyDecision::Buy { .. }));
+        let open = Exposure { open_buy: true, ..Default::default() };
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, open, 128, &cfg()), BuyDecision::Skip(_)));
+    }
+
+    #[test]
+    fn without_market_data_coflnet_price_and_amount_are_kept() {
+        let d = decide_buy("X", None, 100_000.0, 10, None, None, Exposure::default(), 128, &cfg());
+        assert_eq!(d, BuyDecision::Buy { price_per_unit: 100_000.0, amount: 10 });
+    }
+}

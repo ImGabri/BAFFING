@@ -284,6 +284,32 @@ pub struct Config {
     #[serde(default)]
     pub bazaar_instasell_leftovers: bool,
 
+    /// Bazaar BUY gates, checked against live bazaar prices before a Coflnet
+    /// buy recommendation is placed (see src/bazaar_gates.rs and
+    /// /root/backtest/bazaar/strategy-research.md). Net margin after tax of
+    /// (lowest offer − 0.1) over the buy price, in percent: below the minimum
+    /// is too thin, above the maximum looks manipulated.
+    #[serde(default = "default_bz_min_margin")]
+    pub bazaar_buy_min_margin_percent: f64,
+    #[serde(default = "default_bz_max_margin")]
+    pub bazaar_buy_max_margin_percent: f64,
+    /// Minimum coins per hour the item's slower book side turns over.
+    #[serde(default = "default_bz_min_turnover")]
+    pub bazaar_buy_min_turnover_per_hour: u64,
+    /// Skip when the mid price is more than this % above its 24 h median.
+    #[serde(default = "default_bz_max_spike")]
+    pub bazaar_buy_max_spike_percent: f64,
+    /// Buy-order size as % of the item's hourly instasell volume (at least
+    /// Coflnet's amount), capped by `bazaar_buy_max_order_value` and 2 stacks.
+    #[serde(default = "default_bz_volume_share")]
+    pub bazaar_buy_volume_share_percent: f64,
+    #[serde(default = "default_bz_max_order_value")]
+    pub bazaar_buy_max_order_value: u64,
+    /// Product ids (REFINED_TUNGSTEN) or item names never bought. Attribute
+    /// shards and essences are always skipped.
+    #[serde(default = "frikadellen_default_bz_skip_items")]
+    pub bazaar_buy_skip_items: Vec<String>,
+
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
     /// both "Claim All" and the blind slot sweep happily collect their coins
@@ -651,8 +677,32 @@ fn default_new_item_lbin_undercut_percent() -> f64 {
     5.0
 }
 
+fn default_bz_min_margin() -> f64 {
+    2.0
+}
+fn default_bz_max_margin() -> f64 {
+    40.0
+}
+fn default_bz_min_turnover() -> u64 {
+    20_000_000
+}
+fn default_bz_max_spike() -> f64 {
+    10.0
+}
+fn default_bz_volume_share() -> f64 {
+    5.0
+}
+fn default_bz_max_order_value() -> u64 {
+    15_000_000
+}
+fn frikadellen_default_bz_skip_items() -> Vec<String> {
+    crate::bazaar_gates::default_skip_items()
+}
+
 fn default_startup_cleanup_huge_flip_profit() -> u64 {
-    30_000_000
+    // 0 = AH flips are never held for the login cleanup (2026-12-21 research:
+    // holding cost 7-18M/week; the cleanup's clicks give way to buys anyway).
+    0
 }
 
 fn default_max_items_in_inventory() -> u64 {
@@ -742,6 +792,13 @@ impl Default for Config {
             startup_bazaar_cleanup: true,
             startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
             bazaar_instasell_leftovers: false,
+            bazaar_buy_min_margin_percent: default_bz_min_margin(),
+            bazaar_buy_max_margin_percent: default_bz_max_margin(),
+            bazaar_buy_min_turnover_per_hour: default_bz_min_turnover(),
+            bazaar_buy_max_spike_percent: default_bz_max_spike(),
+            bazaar_buy_volume_share_percent: default_bz_volume_share(),
+            bazaar_buy_max_order_value: default_bz_max_order_value(),
+            bazaar_buy_skip_items: frikadellen_default_bz_skip_items(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             auto_cookie: 0,

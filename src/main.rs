@@ -363,6 +363,71 @@ fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) 
     )
 }
 
+/// Apply the bazaar BUY gates (src/bazaar_gates.rs) to a Coflnet buy
+/// recommendation: returns the price and amount to place, or None (logged).
+#[allow(clippy::too_many_arguments)]
+fn gate_bazaar_buy(
+    name: &str,
+    tag: Option<&str>,
+    price: f64,
+    amount: u64,
+    tracker: &frikadellen_baf::bazaar_tracker::BazaarOrderTracker,
+    empty_slots: u8,
+    unstackable: bool,
+    cfg: &frikadellen_baf::bazaar_gates::BuyGateConfig,
+) -> Option<(f64, u64)> {
+    use frikadellen_baf::bazaar_gates::{decide_buy, is_no_exit, BuyDecision, Exposure};
+    use frikadellen_baf::{bazaar_ledger as ledger, bazaar_market as market};
+    let key = frikadellen_baf::bazaar_cleanup::norm(name).to_lowercase();
+    let orders = tracker.get_orders();
+    let same = |n: &str| frikadellen_baf::bazaar_cleanup::norm(n).to_lowercase() == key;
+    let open_buy = orders.iter().any(|o| o.is_buy_order && same(&o.item_name));
+    let offered: u64 = orders
+        .iter()
+        .filter(|o| !o.is_buy_order && same(&o.item_name))
+        .map(|o| o.amount)
+        .sum();
+    let exposure = Exposure {
+        open_buy,
+        held_units: ledger::held_units(name).max(offered),
+        avg_cost: ledger::avg_cost(name),
+        no_exit: is_no_exit(name),
+    };
+    let resolved_tag = tag.map(str::to_string).or_else(|| market::tag_for_name(name));
+    let fresh = market::age().is_some_and(|a| a < Duration::from_secs(300));
+    let quote = if fresh {
+        resolved_tag.as_deref().and_then(market::quote_by_tag)
+    } else {
+        None
+    };
+    let median = resolved_tag.as_deref().and_then(market::median_mid_24h);
+    let max_units = if unstackable {
+        // Each unstackable unit takes a slot; keep 2 free for AH work.
+        (empty_slots as u64).saturating_sub(2)
+    } else {
+        128
+    };
+    if max_units == 0 {
+        info!("[BzGate] Not buying {}: no inventory room for unstackable units", name.trim());
+        return None;
+    }
+    match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, exposure, max_units, cfg) {
+        BuyDecision::Buy { price_per_unit, amount: a } => {
+            if a != amount || (price_per_unit - price).abs() > 0.01 {
+                info!(
+                    "[BzGate] {}: Coflnet x{} @ {:.1} → x{} @ {:.1}",
+                    name.trim(), amount, price, a, price_per_unit
+                );
+            }
+            Some((price_per_unit, a))
+        }
+        BuyDecision::Skip(why) => {
+            info!("[BzGate] Not buying {}: {}", name.trim(), why);
+            None
+        }
+    }
+}
+
 /// Commands that still run during a short in-session pause: AH buys (top
 /// priority, never delayed), plain chat and the island guard's return to the
 /// island. Bazaar, listing and claim GUI work waits until the pause is over.
@@ -787,6 +852,8 @@ async fn main() -> Result<()> {
         .store(config.startup_cleanup_huge_flip_profit, Ordering::Relaxed);
     frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS
         .store(config.bazaar_instasell_leftovers, Ordering::Relaxed);
+    frikadellen_baf::bazaar_cleanup::TAX_PERCENT_BITS
+        .store(config.bazaar_tax_rate.to_bits(), Ordering::Relaxed);
     {
         // Live bazaar prices/volumes for the buy gates and sell floors
         // (refreshes once a minute, never during the AH flip window).
@@ -2219,7 +2286,30 @@ async fn main() -> Result<()> {
                     {
                         static WATCH_STARTED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
-                        if frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS.load(Ordering::Relaxed)
+                        if !frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS.load(Ordering::Relaxed)
+                            && !WATCH_STARTED.swap(true, Ordering::Relaxed)
+                        {
+                            // Default: list leftovers as sell offers (no instasell).
+                            let queue = command_queue_clone.clone();
+                            let bot_inv = bot_client_clone.clone();
+                            let bot_idle = bot_client_clone.clone();
+                            let bot_win = bot_client_clone.clone();
+                            let tracker = bazaar_tracker_events.clone();
+                            tokio::spawn(frikadellen_baf::bazaar_cleanup::inventory_lister(
+                                queue,
+                                move || bot_inv.get_cached_inventory_json(),
+                                move || {
+                                    bot_idle.state().allows_commands()
+                                        && !bot_idle.is_startup_in_progress()
+                                },
+                                move || bot_win.bazaar_flips_paused.load(Ordering::Relaxed),
+                                move || {
+                                    frikadellen_baf::bazaar_tracker::BAZAAR_ORDER_LIMIT
+                                        .load(Ordering::Relaxed)
+                                        .saturating_sub(tracker.order_count())
+                                },
+                            ));
+                        } else if frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS.load(Ordering::Relaxed)
                             && !WATCH_STARTED.swap(true, Ordering::Relaxed)
                         {
                             let queue = command_queue_clone.clone();
@@ -3369,6 +3459,17 @@ async fn main() -> Result<()> {
     let ingame_name_ws = ingame_name.clone();
     let bazaar_tracker_ws = bazaar_tracker.clone();
     let profit_tracker_ws = profit_tracker.clone();
+    let bz_gate_cfg = std::sync::Arc::new(frikadellen_baf::bazaar_gates::BuyGateConfig {
+        tax_percent: config.bazaar_tax_rate,
+        min_margin_percent: config.bazaar_buy_min_margin_percent,
+        max_margin_percent: config.bazaar_buy_max_margin_percent,
+        min_turnover_per_hour: config.bazaar_buy_min_turnover_per_hour as f64,
+        max_spike_percent: config.bazaar_buy_max_spike_percent,
+        volume_share: config.bazaar_buy_volume_share_percent / 100.0,
+        max_order_value: config.bazaar_buy_max_order_value as f64,
+        min_order_value: frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE,
+        skip_items: config.bazaar_buy_skip_items.clone(),
+    });
     // Accumulator for `/cofl bz l` output: (total_profit, flip_count, last_update).
     // Reset when "Last Completed Bazaar Flips" header is seen; each parsed flip
     // line adds to the total.  A debounce task displays the summary after 2s idle.
@@ -3712,29 +3813,30 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
-                    // Cap BUY amounts for unstackable items (e.g. Enchanted Books)
-                    // to available inventory slots so the bot doesn't order more
-                    // than it can hold.  Each unstackable unit occupies one slot.
-                    let order_amount = if effective_is_buy
-                        && frikadellen_baf::utils::is_unstackable_item(
+                    // BUY gates: live margin/volume/spike checks, exposure,
+                    // skip list, and order sizing (src/bazaar_gates.rs).
+                    // Unstackable units (books) are capped to free slots.
+                    let mut bazaar_flip = bazaar_flip;
+                    let order_amount = if effective_is_buy {
+                        match gate_bazaar_buy(
                             &bazaar_flip.item_name,
                             bazaar_flip.item_tag.as_deref(),
+                            bazaar_flip.price_per_unit,
+                            bazaar_flip.amount,
+                            &bazaar_tracker_ws,
+                            bot_client_for_ws.empty_slot_count(),
+                            frikadellen_baf::utils::is_unstackable_item(
+                                &bazaar_flip.item_name,
+                                bazaar_flip.item_tag.as_deref(),
+                            ),
+                            &bz_gate_cfg,
                         ) {
-                        let empty = bot_client_for_ws.empty_slot_count() as u64;
-                        // Keep at least 2 slots free for AH/sell operations.
-                        let max_buy = empty.saturating_sub(2);
-                        if max_buy == 0 {
-                            debug!("Skipping unstackable BUY — not enough inventory space ({} empty): {}", empty, bazaar_flip.item_name);
-                            continue;
+                            Some((price, amount)) => {
+                                bazaar_flip.price_per_unit = price;
+                                amount
+                            }
+                            None => continue,
                         }
-                        let capped = bazaar_flip.amount.min(max_buy);
-                        if capped < bazaar_flip.amount {
-                            info!(
-                                "[BazaarFlips] Capping unstackable BUY amount {} → {} (only {} empty slots): {}",
-                                bazaar_flip.amount, capped, empty, bazaar_flip.item_name
-                            );
-                        }
-                        capped
                     } else {
                         bazaar_flip.amount
                     };
@@ -4119,26 +4221,28 @@ async fn main() -> Result<()> {
                                 {
                                     debug!("Skipping BUY bazaar flip from chat — filled orders pending: {}", rec.item_name);
                                 } else {
-                                    // Cap BUY amounts for unstackable items (e.g. Enchanted Books)
-                                    let order_amount = if effective_is_buy
-                                        && frikadellen_baf::utils::is_unstackable_item(
+                                    // Same BUY gates as the websocket path.
+                                    let mut rec = rec;
+                                    let order_amount = if effective_is_buy {
+                                        match gate_bazaar_buy(
                                             &rec.item_name,
                                             rec.item_tag.as_deref(),
+                                            rec.price_per_unit,
+                                            rec.amount,
+                                            &bazaar_tracker_ws,
+                                            bot_client_for_ws.empty_slot_count(),
+                                            frikadellen_baf::utils::is_unstackable_item(
+                                                &rec.item_name,
+                                                rec.item_tag.as_deref(),
+                                            ),
+                                            &bz_gate_cfg,
                                         ) {
-                                        let empty = bot_client_for_ws.empty_slot_count() as u64;
-                                        let max_buy = empty.saturating_sub(2);
-                                        if max_buy == 0 {
-                                            debug!("Skipping unstackable BUY from chat — not enough space ({} empty): {}", empty, rec.item_name);
-                                            continue;
+                                            Some((price, amount)) => {
+                                                rec.price_per_unit = price;
+                                                amount
+                                            }
+                                            None => continue,
                                         }
-                                        let capped = rec.amount.min(max_buy);
-                                        if capped < rec.amount {
-                                            info!(
-                                            "[BazaarFlips] Capping unstackable BUY amount {} → {} (chat): {}",
-                                            rec.amount, capped, rec.item_name
-                                        );
-                                        }
-                                        capped
                                     } else {
                                         rec.amount
                                     };

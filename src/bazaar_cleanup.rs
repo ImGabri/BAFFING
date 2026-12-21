@@ -100,13 +100,40 @@ pub fn expected_flip_profit(target: u64, starting_bid: u64) -> i64 {
 
 /// Profit from which an AH flip is bought even during the cleanup
 /// (`startup_cleanup_huge_flip_profit`, set from the config at startup).
-pub static HUGE_FLIP_PROFIT: AtomicU64 = AtomicU64::new(30_000_000);
+pub static HUGE_FLIP_PROFIT: AtomicU64 = AtomicU64::new(0);
 
 /// Config `bazaar_instasell_leftovers`: may "Sell Inventory Now" be used for
 /// bazaar leftovers (cleanup step 4 and the 2-stack inventory watch)? Off by
 /// default — the button sells every bazaar-sellable item in the inventory,
 /// not just the stacks this module counted.
 pub static INSTASELL_LEFTOVERS: AtomicBool = AtomicBool::new(false);
+
+/// Config `bazaar_tax_rate` (percent, f64 bits) for sell floors.
+pub static TAX_PERCENT_BITS: AtomicU64 = AtomicU64::new(0x3FF2_0000_0000_0000); // 1.125
+
+fn tax_fraction() -> f64 {
+    f64::from_bits(TAX_PERCENT_BITS.load(Ordering::Relaxed)) / 100.0
+}
+
+/// Lowest per-unit sell-offer price for an item the bot holds: break-even
+/// after tax while its oldest lot is under 2 h old, then up to 5% under cost
+/// (the AH rule's max loss). None when the cost isn't known.
+/// (strategy-research.md §5: buy price as the floor for the first 2 h.)
+pub fn sell_floor(item_name: &str) -> Option<f64> {
+    let cost = crate::bazaar_ledger::avg_cost(item_name)?;
+    let age = crate::bazaar_ledger::oldest_lot_unix(item_name)
+        .map(|t| unix_now().saturating_sub(t))
+        .unwrap_or(0);
+    let factor = if age < 2 * 3600 { 1.0 } else { 0.95 };
+    Some(cost * factor / (1.0 - tax_fraction()))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// [`allows_ah_flip`] with the configured threshold.
 pub fn allows_ah_flip_now(target: u64, starting_bid: u64) -> bool {
@@ -115,7 +142,9 @@ pub fn allows_ah_flip_now(target: u64, starting_bid: u64) -> bool {
 
 /// Whether an AH flip may be bought right now.
 pub fn allows_ah_flip(target: u64, starting_bid: u64, huge_profit: u64) -> bool {
-    !is_active() || expected_flip_profit(target, starting_bid) >= huge_profit as i64
+    // 0 = never hold AH flips (the cleanup's commands are interruptible by
+    // buys anyway; holding cost 7-18M/week in the Dec 14-21 backtest).
+    huge_profit == 0 || !is_active() || expected_flip_profit(target, starting_bid) >= huge_profit as i64
 }
 
 // ── Orders window snapshots ─────────────────────────────────────────────────
@@ -432,7 +461,7 @@ pub fn bazaar_stack_count(inventory_json: &str, is_product: impl Fn(&str) -> boo
 /// filled and refreshes the order list the web panel shows during the break.
 /// Waits at most 25 s; skipped when bazaar flips are off (the bot then never
 /// touches the orders window on its own).
-pub async fn pre_break_refresh(queue: &CommandQueue) {
+pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || !IN_GAME.load(Ordering::Relaxed) {
         return;
     }
@@ -448,6 +477,42 @@ pub async fn pre_break_refresh(queue: &CommandQueue) {
     .await;
     if !done {
         warn!("[BzCleanup] Pre-break order refresh did not finish in 25 s");
+        return;
+    }
+    // Cancel the unfilled BUY orders: a buy that fills while the bot is
+    // away means the price fell to it, and every Dec 17-21 loss was held
+    // across an offline gap (pnl-forensics.md). Sell offers stay up, they
+    // keep filling offline. At most 60 s.
+    if break_secs < 15 * 60 {
+        return; // short pause: keep the buy orders
+    }
+    let (_, orders, _) = snapshot();
+    let started = Instant::now();
+    let mut cancelled = 0;
+    for (name, is_buy, amount, price) in orders.into_iter().filter(|o| o.1) {
+        if started.elapsed() > Duration::from_secs(60) {
+            break;
+        }
+        info!("[BzCleanup] Cancelling BUY {} x{} @ {:.1} before the break", name, amount, price);
+        if run_cmd(
+            queue,
+            CommandType::ManageOrders {
+                cancel_open: true,
+                target_item: Some(crate::types::BazaarOrderTarget {
+                    item_name: name.clone(),
+                    is_buy,
+                    price_per_unit: Some(price),
+                }),
+            },
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            cancelled += 1;
+        }
+    }
+    if cancelled > 0 {
+        info!("[BzCleanup] {} buy order(s) cancelled before the break", cancelled);
     }
 }
 
@@ -520,6 +585,103 @@ pub async fn inventory_watch(
         run_cmd(&queue, CommandType::SellInventoryBz, Duration::from_secs(45)).await;
         cooldown_until = Instant::now() + Duration::from_secs(90);
         over_since = None;
+    }
+}
+
+/// How long a bazaar stack may sit in the inventory without a sell offer
+/// before the bot lists it itself.
+const LIST_AFTER: Duration = Duration::from_secs(600);
+
+/// Keep bazaar leftovers out of the inventory without instaselling: a bazaar
+/// stack that has sat in the inventory for 10 minutes (Coflnet usually
+/// recommends the sell within one) gets a sell offer at the lowest offer −0.1,
+/// never below `sell_floor`, one item per minute while the bot is idle and
+/// outside the AH flip window. Such an item had no exit through Coflnet, so
+/// its BUYs are blocked for 24 h (`bazaar_gates::block_no_exit`).
+pub async fn inventory_lister(
+    queue: CommandQueue,
+    inventory: impl Fn() -> Option<String>,
+    idle: impl Fn() -> bool,
+    in_ah_window: impl Fn() -> bool,
+    free_order_slots: impl Fn() -> usize,
+) {
+    let mut first_seen: HashMap<String, Instant> = HashMap::new();
+    let mut kept_logged: HashMap<String, Instant> = HashMap::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if !IN_GAME.load(Ordering::Relaxed) || !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || is_active() {
+            continue;
+        }
+        let quotes: HashMap<String, Quote> = {
+            let Some(inv) = inventory() else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&inv) else { continue };
+            let tags: Vec<String> = v
+                .get("slots")
+                .and_then(|s| s.as_array())
+                .map(|a| {
+                    a.iter()
+                        .enumerate()
+                        .filter(|(i, _)| (9..=44).contains(i))
+                        .filter_map(|(_, x)| x.get("tag").and_then(|t| t.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tags.into_iter()
+                .filter_map(|t| {
+                    crate::bazaar_market::quote_by_tag(&t)
+                        .map(|q| (t, Quote { best_bid: q.best_bid, best_ask: q.best_ask }))
+                })
+                .collect()
+        };
+        let Some(inv) = inventory() else { continue };
+        let items = bazaar_items_in_inventory(&inv, &quotes);
+        first_seen.retain(|tag, _| items.iter().any(|i| &i.tag == tag));
+        let now = Instant::now();
+        for it in &items {
+            first_seen.entry(it.tag.clone()).or_insert(now);
+        }
+        if in_ah_window() || !idle() || !queue.is_empty() || free_order_slots() == 0 {
+            continue;
+        }
+        let due = items
+            .iter()
+            .filter(|i| first_seen.get(&i.tag).is_some_and(|t| t.elapsed() >= LIST_AFTER))
+            .max_by(|a, b| {
+                let va = quotes[&a.tag].best_ask * a.count as f64;
+                let vb = quotes[&b.tag].best_ask * b.count as f64;
+                va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let Some(it) = due else { continue };
+        let Some(price) = sell_offer_price(&quotes[&it.tag], false) else { continue };
+        if let Some(floor) = sell_floor(&it.name) {
+            if price < floor {
+                if kept_logged.get(&it.tag).is_none_or(|t| t.elapsed() > Duration::from_secs(1800)) {
+                    info!(
+                        "[BzInventory] Keeping {} x{}: lowest offer {:.1} is under its floor {:.1} (cost after tax)",
+                        it.name.trim(), it.count, price + 0.1, floor
+                    );
+                    kept_logged.insert(it.tag.clone(), Instant::now());
+                }
+                continue;
+            }
+        }
+        info!(
+            "[BzInventory] {} x{} sat in the inventory for 10 min without a sell offer — offering at {:.1} (BUYs of it blocked 24 h)",
+            it.name.trim(), it.count, price
+        );
+        crate::bazaar_gates::block_no_exit(&it.name);
+        run_cmd(
+            &queue,
+            CommandType::BazaarSellOrder {
+                item_name: it.name.clone(),
+                item_tag: Some(it.tag.clone()),
+                amount: it.count,
+                price_per_unit: price,
+            },
+            Duration::from_secs(45),
+        )
+        .await;
+        first_seen.remove(&it.tag);
     }
 }
 
@@ -717,7 +879,22 @@ async fn run_inner(
     let limit = crate::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
     let open_now = orders.len().saturating_sub(cancelled);
     let free_slots = limit.saturating_sub(open_now);
-    let (offers, insta) = plan_sells(items, &quotes, free_slots, &own_top_sell_tags);
+    let (planned, insta) = plan_sells(items, &quotes, free_slots, &own_top_sell_tags);
+    // Never re-offer under the item's floor (cost after tax; 5% under after
+    // 2 h). On 2026-12-21 4 of 14 re-offers went under cost. Those stay in
+    // the inventory with the leftovers.
+    let mut offers = Vec::new();
+    for (it, price) in planned {
+        match sell_floor(&it.name) {
+            Some(floor) if price < floor => {
+                info!(
+                    "[BzCleanup] Not re-offering {} x{} at {:.1}: under its floor {:.1}",
+                    it.name.trim(), it.count, price, floor
+                );
+            }
+            _ => offers.push((it, price)),
+        }
+    }
     let mut placed = 0;
     for (it, price) in &offers {
         if !is_active() {

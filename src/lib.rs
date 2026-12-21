@@ -6,6 +6,7 @@
 pub mod auction_ownership;
 pub mod backend;
 pub mod bazaar_cleanup;
+pub mod bazaar_gates;
 pub mod bazaar_ledger;
 pub mod bazaar_market;
 pub mod bazaar_tracker;

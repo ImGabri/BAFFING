@@ -95,7 +95,7 @@ pub(crate) async fn take_rest_break_and_restart(
     // order list current during the break). Not before maintenance: the
     // server may already be going down.
     if !maintenance {
-        frikadellen_baf::bazaar_cleanup::pre_break_refresh(command_queue).await;
+        frikadellen_baf::bazaar_cleanup::pre_break_refresh(command_queue, break_secs).await;
     }
     macro_paused.store(true, std::sync::atomic::Ordering::Relaxed);
     command_queue.clear();
