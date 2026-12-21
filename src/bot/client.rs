@@ -6296,7 +6296,7 @@ async fn handle_window_interaction(
                             if stack_price_mismatch(
                                 slots[i].count(),
                                 *state.auction_priced_count.read(),
-                            ) {
+                            ) && !rescale_stacked_listing(state, &item_name, slots[i].count().max(0) as u32) {
                                 refuse_stacked_listing(
                                     bot,
                                     state,
@@ -6371,7 +6371,7 @@ async fn handle_window_interaction(
                             if stack_price_mismatch(
                                 slots[i].count(),
                                 *state.auction_priced_count.read(),
-                            ) {
+                            ) && !rescale_stacked_listing(state, &item_name, slots[i].count().max(0) as u32) {
                                 refuse_stacked_listing(
                                     bot,
                                     state,
@@ -6455,7 +6455,7 @@ async fn handle_window_interaction(
                             if stack_price_mismatch(
                                 slots[i].count(),
                                 *state.auction_priced_count.read(),
-                            ) {
+                            ) && !rescale_stacked_listing(state, &item_name, slots[i].count().max(0) as u32) {
                                 refuse_stacked_listing(
                                     bot,
                                     state,
@@ -7523,7 +7523,21 @@ async fn handle_window_interaction(
                     .take(27)
                     .filter_map(|(i, it)| get_item_display_name_from_slot(it).map(|n| format!("{}={}", i, n)))
                     .collect();
-                let confirm = find_slot_by_name(&slots, "whole inventory").unwrap_or(11);
+                // After the confirm click Hypixel reopens the bazaar menu, which
+                // lands here too (2026-12-21 it clicked "Woods & Fishes"): with no
+                // "whole inventory" button and a bazaar title there is nothing to
+                // confirm, so just close it.
+                let confirm = match find_slot_by_name(&slots, "whole inventory") {
+                    Some(s) => s,
+                    None if window_title.contains("Bazaar") => {
+                        debug!("[SellInventoryBz] Bazaar menu reopened after the sale — closing");
+                        send_raw_close(bot, window_id, &state.handlers);
+                        *state.bazaar_step.write() = BazaarStep::Initial;
+                        *state.bot_state.write() = BotState::Idle;
+                        return;
+                    }
+                    None => 11,
+                };
                 info!(
                     "[SellInventoryBz] Confirmation window \"{}\" — clicking slot {} (slots: {})",
                     window_title,
@@ -10327,6 +10341,32 @@ fn stack_price_mismatch(slot_count: i32, priced_count: u32) -> bool {
     slot_count.max(1) as u32 != priced_count.max(1)
 }
 
+/// Price for `slot_count` items when `starting_bid` was for `priced_count`
+/// (per-item price times the stack). None when it would not fit or be zero.
+fn scaled_stack_bid(starting_bid: u64, priced_count: u32, slot_count: u32) -> Option<u64> {
+    let priced = priced_count.max(1) as u128;
+    let v = (starting_bid as u128) * (slot_count.max(1) as u128) / priced;
+    (v > 0 && v <= u64::MAX as u128).then_some(v as u64)
+}
+
+/// A stacked slot (e.g. 3x Sunny Side Goblin Omelette) whose price was set
+/// for another count: list the whole stack at the per-item price times the
+/// stack size instead of refusing it. Returns false if it can't be scaled.
+fn rescale_stacked_listing(state: &BotClientState, item_name: &str, count: u32) -> bool {
+    let bid = *state.auction_starting_bid.read();
+    let priced = (*state.auction_priced_count.read()).max(1);
+    let Some(new_bid) = scaled_stack_bid(bid, priced, count) else {
+        return false;
+    };
+    info!(
+        "[Auction] \"{}\": slot holds {}x, price was for {}x — listing the stack at {} ({} each)",
+        item_name, count, priced, new_bid, new_bid / count.max(1) as u64
+    );
+    *state.auction_starting_bid.write() = new_bid;
+    *state.auction_priced_count.write() = count.max(1);
+    true
+}
+
 /// Refuse to list a slot whose stack size does not match the priced count
 /// (see `stack_price_mismatch`): warn, emit an event for the chat/panel layer,
 /// close the window and go idle. The item stays in the inventory.
@@ -10973,6 +11013,9 @@ mod tests {
     fn stack_with_per_unit_price_refuses() {
         // COFL createAuction per-unit price on a 32x stack
         assert!(super::stack_price_mismatch(32, 1));
+        assert_eq!(super::scaled_stack_bid(1_000_000, 1, 3), Some(3_000_000));
+        assert_eq!(super::scaled_stack_bid(32_000_000, 32, 20), Some(20_000_000));
+        assert_eq!(super::scaled_stack_bid(0, 1, 3), None);
         assert!(super::stack_price_mismatch(2, 1));
         // finder priced 32 but the slot now holds 31
         assert!(super::stack_price_mismatch(31, 32));
