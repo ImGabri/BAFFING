@@ -99,6 +99,22 @@ fn cofl_tls_connector() -> Option<Connector> {
 
 /// Read the `"type"` field of a modsocket message without failing on shape
 /// quirks (missing `data`, non-string `data`, …).
+/// A connection must have lasted this long for its drop to get the fast
+/// first retry: one the server keeps closing right away backs off as before,
+/// so a fast retry can never turn into a reconnect storm.
+const FAST_RETRY_MIN_UPTIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long to wait before the first reconnect after a drop: 0.6-1.4 s
+/// (`unit` in [0, 1) spreads it) after a connection that lasted
+/// [`FAST_RETRY_MIN_UPTIME`], else the old 5 s.
+fn first_retry_delay_ms(uptime: std::time::Duration, unit: f64) -> u64 {
+    if uptime >= FAST_RETRY_MIN_UPTIME {
+        600 + (unit.clamp(0.0, 1.0) * 800.0) as u64
+    } else {
+        5_000
+    }
+}
+
 fn peek_msg_type(text: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()?
@@ -220,6 +236,9 @@ impl CoflWebSocket {
 
         // Spawn task to handle incoming messages, with automatic reconnection
         tokio::spawn(async move {
+            // When the current connection came up: only one that lasted
+            // retries fast after a drop (see first_retry_delay_ms).
+            let mut connected_at = tokio::time::Instant::now();
             loop {
                 // A region switch reconnects immediately; a dropped connection
                 // backs off so a server-side outage isn't hammered.
@@ -297,8 +316,22 @@ impl CoflWebSocket {
                 }
 
                 let mut backoff_secs = if switched { 0 } else { 5u64 };
+                // The first retry after a drop of a connection that had been up
+                // a while comes after ~1 s, not 5 s (9 drops online cost 5.5 s
+                // of flips each, 2026-12-15..21). Later retries keep the backoff.
+                let mut first_wait_ms = if switched {
+                    0
+                } else {
+                    first_retry_delay_ms(connected_at.elapsed(), rand::random::<f64>())
+                };
                 loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                    if first_wait_ms > 0 {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(first_wait_ms))
+                            .await;
+                        first_wait_ms = 0;
+                    } else {
+                        tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                    }
                     // Re-read every attempt: a switch may land while we are backing off.
                     let full_url = full_url_for_task.lock().await.clone();
                     match connect_async_tls_with_config(
@@ -313,6 +346,7 @@ impl CoflWebSocket {
                             let (new_write, new_read) = new_stream.split();
                             *write_for_task.lock().await = new_write;
                             read = new_read;
+                            connected_at = tokio::time::Instant::now();
                             info!("[WS] Reconnected to COFL WebSocket");
                             let _ = tx_clone.send(CoflEvent::ChatMessage(
                                 "§f[§4BAF§f]: §aWebSocket reconnected!".to_string(),
@@ -1007,6 +1041,17 @@ pub fn normalize_flip_value(mut value: serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_connection_that_lasted_retries_fast_after_a_drop() {
+        use super::first_retry_delay_ms;
+        use std::time::Duration;
+        let d = first_retry_delay_ms(Duration::from_secs(600), 0.5);
+        assert!((600..=1_400).contains(&d), "{d}");
+        assert_eq!(first_retry_delay_ms(Duration::from_secs(600), 0.0), 600);
+        // Dropped right after connecting: the old 5 s, no storm.
+        assert_eq!(first_retry_delay_ms(Duration::from_secs(3), 0.5), 5_000);
+    }
+
     use super::*;
     use crate::types::Flip;
 

@@ -18,7 +18,7 @@
 //!   another short nap, it logs off for the night;
 //! * **the night** — anchored to the wall clock, not to the hours played. Each
 //!   account sleeps in its own window (a start between 02:00 and 04:00 UTC
-//!   derived from the name, ±45 min each day, 7.5–9.5 h long), so the first
+//!   derived from the name, ±45 min each day, 7–9 h long), so the first
 //!   login of every day lands at about the same clock time and a day lasts
 //!   24 h on average. The old "24 h minus online time" night ignored the short
 //!   breaks, so days ran 27–29 h and the login drifted 3–5 h later every day.
@@ -88,10 +88,15 @@ pub const NIGHT_BASE_EARLIEST_SECS: u64 = 2 * 60 * 60;
 pub const NIGHT_BASE_RANGE_SECS: u64 = 2 * 60 * 60;
 /// Daily wobble around the account's night start.
 pub const NIGHT_JITTER_SECS: u64 = 45 * 60;
-/// Shortest night.
-pub const NIGHT_MIN_SECS: u64 = 7 * 60 * 60 + 30 * 60;
+/// Shortest night. 7–9 h (was 7.5–9.5 h): the online audit of 2026-12-21
+/// found every 30 min of night is 30 min less online, with no hour of the
+/// day worth more than another.
+pub const NIGHT_MIN_SECS: u64 = 7 * 60 * 60;
 /// Longest night.
-pub const NIGHT_MAX_SECS: u64 = 9 * 60 * 60 + 30 * 60;
+pub const NIGHT_MAX_SECS: u64 = 9 * 60 * 60;
+/// Shortest stretch [`plan_break`] plays on until the night: anything less
+/// just starts the night.
+pub const PLAY_ON_MIN_SECS: u64 = 60;
 /// Shortest span a login inside (or right before) the night window gets: a
 /// person who sits down late still stays a few minutes.
 pub const LATE_SPAN_SECS: u64 = 10 * 60;
@@ -145,7 +150,7 @@ impl Night {
 }
 
 /// The night that starts on UTC day `day` (days since the epoch): the
-/// account's base start ±45 min, 7.5–9.5 h long, both drawn from the name and
+/// account's base start ±45 min, 7–9 h long, both drawn from the name and
 /// the date so a restart never redraws them.
 pub fn night_of_day(ign: &str, day: u64) -> Night {
     let seed = name_seed(ign);
@@ -246,14 +251,21 @@ pub enum BreakPlan {
     Short(u64),
     /// Off for the night: this many seconds, until the night window ends.
     Night(u64),
+    /// Stay online this many more seconds (until the night window starts,
+    /// or the budget runs out), then plan again.
+    PlayOn(u64),
 }
 
-/// Decide between a nap and the night.
+/// Decide between a nap, playing on, and the night.
 ///
-/// The night starts when today's budget is gone, or when the nap plus one more
-/// minimum session would run into the night window anyway. Either way it ends
-/// when the window ends, so the next day always starts at the account's usual
-/// wake-up time and the day length averages 24 h however the day went.
+/// The night starts when today's budget is gone, or once its window has
+/// begun. When the nap plus one more minimum session would run into the
+/// window, there is no nap: the session goes on until the window starts (or
+/// the budget runs out, `remaining_secs`; `u64::MAX` = no cap), like a person
+/// who plays until bedtime. It used to log off right there, a mean 20 min
+/// (up to ~90) before the night. The night always ends when the window ends,
+/// so the next day starts at the account's usual wake-up time and the day
+/// length averages 24 h however the day went.
 pub fn plan_break(
     now_unix: u64,
     night: Night,
@@ -261,16 +273,25 @@ pub fn plan_break(
     short_secs: u64,
     min_session_secs: u64,
     min_break_secs: u64,
+    remaining_secs: u64,
 ) -> BreakPlan {
     let into_night = now_unix
         .saturating_add(short_secs)
         .saturating_add(min_session_secs)
         > night.start_unix;
-    if day_over || into_night {
-        BreakPlan::Night(night.end_unix.saturating_sub(now_unix).max(min_break_secs))
-    } else {
-        BreakPlan::Short(short_secs)
+    let night_now = BreakPlan::Night(night.end_unix.saturating_sub(now_unix).max(min_break_secs));
+    if day_over {
+        return night_now;
     }
+    if into_night {
+        let play_on = night.start_unix.saturating_sub(now_unix).min(remaining_secs);
+        return if play_on >= PLAY_ON_MIN_SECS {
+            BreakPlan::PlayOn(play_on)
+        } else {
+            night_now
+        };
+    }
+    BreakPlan::Short(short_secs)
 }
 
 // ── In-session short pauses ──────────────────────────────────────────────────
@@ -337,6 +358,41 @@ pub fn note_ah_flip() {
 /// Unix millis of the last AH flip, 0 = none yet.
 pub fn last_ah_flip_ms() -> u64 {
     LAST_AH_FLIP_MS.load(Ordering::Relaxed)
+}
+
+/// Unix millis of Coflnet's last AH countdown, 0 = none yet.
+static LAST_AH_COUNTDOWN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Note Coflnet's AH countdown ("flips in ~10 s"), whether or not bazaar
+/// flipping is on (the bazaar pause only exists when it is).
+pub fn note_ah_countdown() {
+    LAST_AH_COUNTDOWN_MS.store(now_unix_ms(), Ordering::Relaxed);
+}
+
+/// A listing or claim (several seconds of GUI a buy can't interrupt) waits
+/// this long after an AH flip: flips come in clusters, and 13 flips waited
+/// a median 2.8 s behind a listing (2026-12-15..21, none won).
+pub const GUI_QUIET_AFTER_FLIP_MS: u64 = 5_000;
+/// ... and this long after Coflnet's countdown: the burst it announces lands
+/// ~10 s later and lasts a few seconds.
+pub const GUI_QUIET_AFTER_COUNTDOWN_MS: u64 = 20_000;
+
+/// Whether an AH flip is likely within the next few seconds: one came in
+/// the last [`GUI_QUIET_AFTER_FLIP_MS`], or a countdown in the last
+/// [`GUI_QUIET_AFTER_COUNTDOWN_MS`]. `0` = never.
+pub fn ah_flip_likely(now_ms: u64, last_flip_ms: u64, last_countdown_ms: u64) -> bool {
+    let recent = |at: u64, window: u64| at > 0 && now_ms.saturating_sub(at) < window;
+    recent(last_flip_ms, GUI_QUIET_AFTER_FLIP_MS)
+        || recent(last_countdown_ms, GUI_QUIET_AFTER_COUNTDOWN_MS)
+}
+
+/// [`ah_flip_likely`] now.
+pub fn ah_flip_likely_now() -> bool {
+    ah_flip_likely(
+        now_unix_ms(),
+        LAST_AH_FLIP_MS.load(Ordering::Relaxed),
+        LAST_AH_COUNTDOWN_MS.load(Ordering::Relaxed),
+    )
 }
 
 // ── Jitter helpers ───────────────────────────────────────────────────────────
@@ -883,6 +939,16 @@ mod tests {
     }
 
     #[test]
+    fn gui_work_waits_shortly_after_a_flip_or_a_countdown() {
+        let now = 1_000_000;
+        assert!(!ah_flip_likely(now, 0, 0));
+        assert!(ah_flip_likely(now, now - 1_000, 0));
+        assert!(!ah_flip_likely(now, now - GUI_QUIET_AFTER_FLIP_MS, 0));
+        assert!(ah_flip_likely(now, 0, now - 15_000));
+        assert!(!ah_flip_likely(now, now - 60_000, now - GUI_QUIET_AFTER_COUNTDOWN_MS));
+    }
+
+    #[test]
     fn breaks_turn_into_the_night_at_the_window() {
         let night = Night {
             start_unix: 100_000,
@@ -891,22 +957,37 @@ mod tests {
         let (min_session, min_break) = (3600, 1800);
         // A nap with a whole session after it, all before the night.
         assert_eq!(
-            plan_break(50_000, night, false, 5400, min_session, min_break),
+            plan_break(50_000, night, false, 5400, min_session, min_break, u64::MAX),
             BreakPlan::Short(5400)
         );
-        // The nap + one session would run into the night: night instead.
+        // The nap + one session would run into the night: no nap, play on
+        // until the window starts (8000 s here)...
         assert_eq!(
-            plan_break(92_000, night, false, 5400, min_session, min_break),
-            BreakPlan::Night(38_000)
+            plan_break(92_000, night, false, 5400, min_session, min_break, u64::MAX),
+            BreakPlan::PlayOn(8_000)
+        );
+        // ...or until the budget runs out, if that comes first.
+        assert_eq!(
+            plan_break(92_000, night, false, 5400, min_session, min_break, 3_000),
+            BreakPlan::PlayOn(3_000)
+        );
+        // At the window (or less than a minute before it): the night.
+        assert_eq!(
+            plan_break(100_000, night, false, 5400, min_session, min_break, u64::MAX),
+            BreakPlan::Night(30_000)
+        );
+        assert_eq!(
+            plan_break(99_950, night, false, 5400, min_session, min_break, u64::MAX),
+            BreakPlan::Night(30_050)
         );
         // Budget spent: night, until the window ends.
         assert_eq!(
-            plan_break(60_000, night, true, 5400, min_session, min_break),
+            plan_break(60_000, night, true, 5400, min_session, min_break, 0),
             BreakPlan::Night(70_000)
         );
         // Never a night shorter than a nap.
         assert_eq!(
-            plan_break(129_900, night, true, 5400, min_session, min_break),
+            plan_break(129_900, night, true, 5400, min_session, min_break, 0),
             BreakPlan::Night(min_break)
         );
     }
@@ -937,24 +1018,34 @@ mod tests {
             now += span;
             online_today += span;
             day.day.spent_secs += span;
-            let night = current_or_next_night(name, now);
-            let hi = paced_max_break_secs(
-                min_b,
-                max_b,
-                night.start_unix.saturating_sub(now),
-                day.remaining_secs(),
-                (min_s + max_s) / 2,
-            );
-            let short = sample_range(min_b, hi);
-            match plan_break(now, night, day.day_is_over(min_s), short, min_s, min_b) {
-                BreakPlan::Short(secs) => now += secs,
-                BreakPlan::Night(secs) => {
-                    out.push((wake, online_today));
-                    day.start_new_day(now, secs);
-                    now += secs;
-                    wake = now;
-                    online_today = 0;
+            loop {
+                let night = current_or_next_night(name, now);
+                let hi = paced_max_break_secs(
+                    min_b,
+                    max_b,
+                    night.start_unix.saturating_sub(now),
+                    day.remaining_secs(),
+                    (min_s + max_s) / 2,
+                );
+                let short = sample_range(min_b, hi);
+                let remaining = day.remaining_secs();
+                match plan_break(now, night, day.day_is_over(min_s), short, min_s, min_b, remaining) {
+                    BreakPlan::Short(secs) => now += secs,
+                    BreakPlan::Night(secs) => {
+                        out.push((wake, online_today));
+                        day.start_new_day(now, secs);
+                        now += secs;
+                        wake = now;
+                        online_today = 0;
+                    }
+                    BreakPlan::PlayOn(secs) => {
+                        now += secs;
+                        online_today += secs;
+                        day.day.spent_secs += secs;
+                        continue;
+                    }
                 }
+                break;
             }
         }
         let _ = std::fs::remove_file(&path);

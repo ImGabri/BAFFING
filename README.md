@@ -51,13 +51,19 @@ AH buys always come first. When Coflnet announces the next flip burst (about 10 
 - A window a flow left open is closed while the bot idles, about half a second after the flow ends. The next buy then doesn't have to close it first, which used to cost it 150 ms on about 1 in 20 buys.
 - Every command still goes out at least one server tick (50 ms) after the bot's last window close.
 - `/tip` and plain chat count as done 75 ms after they were sent, instead of 250 ms, while a buy is waiting.
-- A claim whose auction window doesn't open within 5 seconds gives way and is retried later, instead of blocking buys for up to a minute.
+- A claim whose auction window doesn't open within 5 seconds gives way and is retried later, instead of blocking buys for up to a minute. So does a claim Hypixel answers with "This auction has expired!", "wasn't found" or "can't use this when the server is about to restart".
+- Listings and claims (several seconds of GUI a buy can't interrupt) also wait out the 5 seconds after any AH flip, since flips come in clusters, and the 20 seconds after Coflnet's countdown even with bazaar flipping off.
+- Every kind of Manage Orders visit (the collect pass, the login cleanup's targeted cancels) gives way to a buy, but never between an order click (or its `/bz`) and the window that click opens: the buy waits for that window, at most 0.5 s.
 - Queued buys run most profitable first.
+- After a login the startup work begins once the sidebar shows SkyBlock (about 7 seconds after spawn), not after a 45-second timeout; the timeout stays as a fallback.
+- A Coflnet connection that drops after being up for a minute or more retries after about 1 second instead of 5; later retries back off as before.
 
 **Coflnet challenge flips.** Now and then Coflnet sends a flip that is overvalued on purpose and corrects it about 10 seconds later. The bot doesn't buy a flip that was corrected. If one was already bought, its listing is capped at the corrected price, and a warning shows in chat. Listings of freshly bought items wait until 12 seconds after the flip arrived, usually about 5 seconds more than before, so a correction can still come in. Buys are not held up by this.
 
 ### 💰 Automatic Selling & Relisting
 When your inventory is full the bot enters selling mode — it lists items to the auction house, claims sold auctions, and relist items automatically. An idle failsafe triggers every 30 minutes if no auctions have been listed, forcing a sell cycle so nothing sits idle.
+
+**Originally unprofitable flips are listed too.** When Coflnet's target for a bought flip no longer covers the buy price and fees, the item used to stay unlisted in the inventory. It is now listed at Coflnet's price, but never more than 5% under the buy price after the listing fee and claim tax, unless its lowest BIN is more than 20% under the buy price (the item crashed, e.g. after an update); then it goes up at Coflnet's price so it can still sell.
 
 **New items** (first recorded sale at most `new_item_max_age_days` ago, 30 by default) are listed `new_item_lbin_undercut_percent` (5%) under the current lowest BIN from other sellers, instead of at Coflnet's median-based price. Prices of fresh items fall for weeks as players unlock them, so the median runs ahead of what anyone pays. The price never goes below what the bot paid plus the listing fee and claim tax. Levelled pets and starred items keep Coflnet's price, because their lowest BIN is usually a cheaper variant. The data comes from Coflnet's public API; if a lookup fails, Coflnet's price is used.
 
@@ -392,7 +398,7 @@ stealth_daily_online_minutes = 600    # per-day online allowance, 0 = no cap
 ```
 
 - Every online span and every offline gap is drawn from its range with a triangular distribution, so draws cluster in the middle of the range instead of bouncing between two fixed endpoints.
-- The daily allowance is redrawn within ±9% every day (660 minutes gives 10–12 hours), so no two days match. Once it is spent the bot does not take another short nap: it logs off for the night. The night sits at a fixed time of day per account (starting between 02:00 and 04:00 UTC, ±45 minutes each day, lasting 7.5–9.5 hours), so days average 24 hours instead of drifting later. While online, the bot pauses bazaar work for 1–3 minutes every 30–60 minutes; AH flips are still bought and items still listed and claimed.
+- The daily allowance is redrawn within ±9% every day (660 minutes gives 10–12 hours), so no two days match. Once it is spent the bot does not take another short nap: it logs off for the night. The night sits at a fixed time of day per account (starting between 02:00 and 04:00 UTC, ±45 minutes each day, lasting 7–9 hours), so days average 24 hours instead of drifting later. When the next nap plus one more session would run into the night, there is no nap: the last session goes on until the night starts (or the allowance runs out), like a player who stays on until bedtime, instead of logging off a mean 20 minutes early. While online, the bot pauses bazaar work for 1–3 minutes every 30–60 minutes; AH flips are still bought and items still listed and claimed.
 - The day is persisted in `stealth_day.json` next to the executable, so a crash or a manual restart mid-day does not hand the account a fresh allowance, and only time spent online counts against it.
 - It overrides the humanization ranges above for scheduled breaks while it is on (those still drive the panel's on-demand break button).
 

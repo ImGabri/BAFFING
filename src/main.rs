@@ -548,6 +548,18 @@ fn tracked_bought_flip(
     (entry.1 > 0).then(|| (entry.0.uuid.clone(), entry.3, entry.1))
 }
 
+/// The SkyBlock item tag of inventory slot `slot` in the cached inventory
+/// JSON, if both are known.
+fn inventory_slot_tag(inventory_json: Option<String>, slot: Option<u64>) -> Option<String> {
+    let inv: serde_json::Value = serde_json::from_str(&inventory_json?).ok()?;
+    inv.get("slots")?
+        .as_array()?
+        .get(slot? as usize)?
+        .get("tag")?
+        .as_str()
+        .map(|t| t.to_string())
+}
+
 /// How long to hold a COFL listing of a freshly bought item, so a Coflnet
 /// challenge correction (sent 10 s after the flip) can still arrive.
 fn challenge_settle_wait(tracker: &FlipTrackerMap, item_name: &str) -> Duration {
@@ -4726,54 +4738,36 @@ async fn main() -> Result<()> {
                                     let item_name =
                                         frikadellen_baf::utils::remove_minecraft_colors(item_raw);
 
-                                    // Check if the ORIGINAL flip was unprofitable at the
-                                    // time of purchase.  We compare the COFL target price
-                                    // (entry.0.target) against the actual buy price (entry.1)
-                                    // to detect flips that should never have been bought.
-                                    // We do NOT compare against the current createAuction
-                                    // sell price — COFL may recommend a different sell price
-                                    // than the original target, and that is fine.
-                                    let skip_negative = {
+                                    // Was the ORIGINAL flip unprofitable at the time of
+                                    // purchase? We compare the COFL target price
+                                    // (entry.0.target) against the actual buy price (entry.1).
+                                    // Such an item used to stay in the inventory unlisted;
+                                    // the user's rule is to relist everything, so it is
+                                    // listed at Coflnet's price, but never more than 5%
+                                    // under cost after fees unless its lowest BIN is over
+                                    // 20% under the buy price (it crashed). `Some(buy)` here.
+                                    let unprofitable_buy: Option<u64> = {
                                         let key = item_name.to_lowercase();
                                         match flip_tracker_ws.lock() {
-                                            Ok(tracker) => {
-                                                if let Some(entry) = tracker.get(&key) {
-                                                    let buy_price = entry.1;
-                                                    let target = entry.0.target;
-                                                    if buy_price > 0 && target > 0 {
-                                                        let ah_fee = calculate_ah_fee(target);
-                                                        let expected_profit = target as i64
-                                                            - buy_price as i64
-                                                            - ah_fee as i64;
-                                                        if expected_profit < 0 {
-                                                            let loss_amount = expected_profit.abs();
-                                                            warn!("[createAuction] Skipping originally-unprofitable flip: {} — target {} - buy {} - fee {} = {} coins",
-                                                                item_name, target, buy_price, ah_fee, expected_profit);
-                                                            let baf_msg = format!(
-                                                                "§f[§4BAF§f]: §c❌ Skipping AH listing: §r{}§r §7— original flip would lose §c{}§7 coins",
-                                                                item_name, format_coins(loss_amount)
-                                                            );
-                                                            print_mc_chat(&baf_msg);
-                                                            let _ = chat_tx_ws.send(baf_msg);
-                                                            true
-                                                        } else {
-                                                            false
-                                                        }
-                                                    } else {
-                                                        false
-                                                    }
-                                                } else {
-                                                    false
+                                            Ok(tracker) => tracker.get(&key).and_then(|entry| {
+                                                let buy_price = entry.1;
+                                                let target = entry.0.target;
+                                                if buy_price == 0 || target == 0 {
+                                                    return None;
                                                 }
-                                            }
-                                            Err(_) => false,
+                                                let ah_fee = calculate_ah_fee(target);
+                                                let expected_profit = target as i64
+                                                    - buy_price as i64
+                                                    - ah_fee as i64;
+                                                (expected_profit < 0).then(|| {
+                                                    warn!("[createAuction] Originally-unprofitable flip: {} — target {} - buy {} - fee {} = {} coins; listing anyway, floor 5% under cost",
+                                                        item_name, target, buy_price, ah_fee, expected_profit);
+                                                    buy_price
+                                                })
+                                            }),
+                                            Err(_) => None,
                                         }
                                     };
-
-                                    if skip_negative {
-                                        // Don't list — keep item in inventory
-                                        continue;
-                                    }
 
                                     // do_not_relist blocklist (COFL + finder): hold the item
                                     // instead of auto-relisting when its item id, originating
@@ -4808,6 +4802,86 @@ async fn main() -> Result<()> {
                                             "[createAuction] Skipping \"{}\" — Hypixel refused to auction it earlier this session",
                                             item_name
                                         );
+                                        continue;
+                                    }
+
+                                    // An originally-unprofitable flip (see above): Coflnet's
+                                    // price, floored at a 5% loss, unless the lowest BIN
+                                    // shows the item crashed. Needs HTTP for the lowest
+                                    // BIN, so it runs in its own task like new items.
+                                    if let Some(buy_price) = unprofitable_buy {
+                                        let tag = frikadellen_baf::new_item_pricing::lbin_applies(
+                                            &item_name,
+                                        )
+                                        .then(|| {
+                                            inventory_slot_tag(
+                                                bot_client_for_ws.get_cached_inventory_json(),
+                                                item_slot,
+                                            )
+                                        })
+                                        .flatten();
+                                        let ign = ingame_name_listing.clone();
+                                        let flag = bazaar_flips_paused_ws.clone();
+                                        let queue = command_queue_clone.clone();
+                                        let tracker = flip_tracker_ws.clone();
+                                        let chat_tx = chat_tx_ws.clone();
+                                        tokio::spawn(async move {
+                                            let lbin = match tag.as_deref() {
+                                                Some(t) => {
+                                                    frikadellen_baf::new_item_pricing::lowest_bin(t, &ign)
+                                                        .await
+                                                }
+                                                None => None,
+                                            };
+                                            let list_price =
+                                                frikadellen_baf::new_item_pricing::unprofitable_flip_price(
+                                                    price, buy_price, lbin,
+                                                );
+                                            let crashed = lbin.is_some_and(|l| {
+                                                frikadellen_baf::new_item_pricing::crashed(l, buy_price)
+                                            });
+                                            info!(
+                                                "[createAuction] Listing originally-unprofitable \"{}\" at {} (Coflnet {}, bought {}, lowest BIN {:?}{})",
+                                                item_name,
+                                                list_price,
+                                                price,
+                                                buy_price,
+                                                lbin,
+                                                if crashed { ", crashed: no floor" } else { "" }
+                                            );
+                                            let baf_msg = format!(
+                                                "§f[§4BAF§f]: §e⚠ Listing §r{}§r §7at §6{}§7 (bought {}, original flip was unprofitable{})",
+                                                item_name,
+                                                format_coins(list_price as i64),
+                                                format_coins(buy_price as i64),
+                                                if crashed { ", item crashed" } else { "" }
+                                            );
+                                            print_mc_chat(&baf_msg);
+                                            let _ = chat_tx.send(baf_msg);
+                                            let deadline = tokio::time::Instant::now()
+                                                + tokio::time::Duration::from_secs(30);
+                                            while flag.load(Ordering::Relaxed)
+                                                && tokio::time::Instant::now() < deadline
+                                            {
+                                                sleep(Duration::from_millis(250)).await;
+                                            }
+                                            sleep(challenge_settle_wait(&tracker, &item_name)).await;
+                                            let list_price =
+                                                challenge_capped_price(&tracker, &item_name, list_price);
+                                            queue.enqueue(
+                                                CommandType::SellToAuction {
+                                                    item_name,
+                                                    starting_bid: list_price,
+                                                    duration_hours: duration,
+                                                    item_slot,
+                                                    item_id,
+                                                    // COFL createAuction prices ONE item
+                                                    priced_count: 1,
+                                                },
+                                                CommandPriority::High,
+                                                false,
+                                            );
+                                        });
                                         continue;
                                     }
 
@@ -4985,6 +5059,9 @@ async fn main() -> Result<()> {
                     warn!("runSequence is not yet fully implemented");
                 }
                 CoflEvent::Countdown => {
+                    // Listings and claims wait for the burst it announces,
+                    // with or without bazaar flipping (see the queue's hold).
+                    frikadellen_baf::stealth::note_ah_countdown();
                     // COFL sends this ~10 seconds before AH flips arrive.
                     // Matching TypeScript bazaarFlipPauser.ts: pause bazaar flips for 20 seconds
                     // when both AH flips and bazaar flips are enabled.
@@ -5015,7 +5092,14 @@ async fn main() -> Result<()> {
                         let claiming_order = current_state
                             == frikadellen_baf::types::BotState::ManagingOrders
                             && bot_client_for_ws.is_order_click_in_flight();
-                        if current_state.yields_to_ah_countdown() && !claiming_order {
+                        // Any other Manage Orders step is cut off only at a settled
+                        // point, never between a click and the window it asks for
+                        // (checked last: it switches the state itself).
+                        if current_state.yields_to_ah_countdown()
+                            && !claiming_order
+                            && (current_state != frikadellen_baf::types::BotState::ManagingOrders
+                                || bot_client_for_ws.try_yield_manage_orders())
+                        {
                             bot_client_for_ws.close_current_window();
                             bot_client_for_ws.set_state(frikadellen_baf::types::BotState::Idle);
                         } else {
@@ -5371,15 +5455,22 @@ async fn main() -> Result<()> {
                 // window (countdown → pause end, about :08-:28): 60% of flips
                 // land at :18-:22, and these flows can't be interrupted by a
                 // buy (a listing takes ~5.4 s). They wait for the window to end;
-                // a buy that arrives meanwhile goes first.
+                // a buy that arrives meanwhile goes first. They also wait out
+                // the 5 s after any AH flip (flips cluster; 10 of 13 flips held
+                // up by a listing came outside the window, at :27-:47) and the
+                // 20 s after a countdown when bazaar flipping is off.
+                let ah_window = || {
+                    bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                        || frikadellen_baf::stealth::ah_flip_likely_now()
+                };
                 if holds_for_ah_flip_window(&cmd.command_type)
-                    && bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                    && ah_window()
                     && !bot_client_clone.is_inventory_full()
                     && !bot_client_clone.is_startup_in_progress()
                 {
                     let held_at = std::time::Instant::now();
                     debug!("[Queue] Holding {:?} until the AH flip window ends", cmd.command_type);
-                    while bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                    while ah_window()
                         && !command_queue_processor.critical_queued()
                         && held_at.elapsed() < Duration::from_secs(AH_WINDOW_HOLD_MAX_SECS)
                     {
@@ -5669,28 +5760,37 @@ async fn main() -> Result<()> {
                     // Check if a higher-priority command is waiting and the
                     // current command is interruptible.  This lets AH flips
                     // (Critical priority) preempt bazaar operations.
-                    // ManageOrders gives way to AH buys too, except while a claim
-                    // is in flight. Only to those: yielding to bazaar sells or
-                    // listings would starve the claims.
-                    let interruptible = match cmd.command_type {
-                        frikadellen_baf::types::CommandType::ManageOrders {
-                            cancel_open: false,
-                            target_item: None,
-                        } => {
-                            command_queue_processor.critical_queued()
-                                && !bot_client_clone.is_order_click_in_flight()
-                        }
-                        _ => cmd.interruptible,
+                    // Every ManageOrders type (collect-only, the login cleanup's
+                    // targeted cancels, cancel_open) gives way to AH buys, and
+                    // only to those: yielding to bazaar sells or listings would
+                    // starve the claims. It yields only at a settled point, never
+                    // between an order click (or its /bz) and the window that
+                    // click asks for; that wait is bounded (ORDER_CLICK_SETTLE_MAX_MS).
+                    let manage_orders = matches!(
+                        cmd.command_type,
+                        frikadellen_baf::types::CommandType::ManageOrders { .. }
+                    );
+                    let interruptible = if manage_orders {
+                        command_queue_processor.critical_queued()
+                    } else {
+                        cmd.interruptible
                     };
                     if interruptible {
                         if let Some(next) = command_queue_processor.peek_queued() {
                             if next.priority < cmd.priority {
+                                if manage_orders {
+                                    // Not settled yet: look again in 2 ms.
+                                    if !bot_client_clone.try_yield_manage_orders() {
+                                        continue;
+                                    }
+                                } else {
+                                    bot_client_clone.set_state(BotState::Idle);
+                                }
                                 warn!(
                                     "[Queue] Interrupting {:?} ({:?}) for higher-priority {:?} ({:?})",
                                     cmd.command_type, cmd.priority,
                                     next.command_type, next.priority,
                                 );
-                                bot_client_clone.set_state(BotState::Idle);
                                 interrupted = true;
                                 break;
                             }
@@ -7062,40 +7162,60 @@ async fn main() -> Result<()> {
             // account's night window. Either way the night ends when the
             // window ends, so every day starts at about the same clock time.
             // Naps are paced so the rest of the budget fits before the night.
+            // When a nap would run into the night window, the session plays
+            // on until the window starts (BreakPlan::PlayOn) and plans again.
             let mut day_over_spent: Option<u64> = None;
-            let break_secs = if let Some(day) = &stealth_day_sched {
-                let guard = frikadellen_baf::stealth::lock(day);
-                if guard.cap_enabled() {
-                    let now = unix_now();
-                    let night = frikadellen_baf::stealth::current_or_next_night(guard.ign(), now);
-                    let max_nap = frikadellen_baf::stealth::paced_max_break_secs(
-                        min_break * 60,
-                        max_break * 60,
-                        night.start_unix.saturating_sub(now),
-                        guard.remaining_secs(),
-                        (min_interval + max_interval) * 30,
-                    );
-                    let nap = frikadellen_baf::stealth::sample_range(min_break * 60, max_nap);
-                    match frikadellen_baf::stealth::plan_break(
-                        now,
-                        night,
-                        guard.day_is_over(min_session_secs),
-                        nap,
-                        min_session_secs,
-                        min_break * 60,
-                    ) {
-                        frikadellen_baf::stealth::BreakPlan::Short(secs) => secs,
-                        frikadellen_baf::stealth::BreakPlan::Night(secs) => {
+            let break_secs = loop {
+                let plan = if let Some(day) = &stealth_day_sched {
+                    let guard = frikadellen_baf::stealth::lock(day);
+                    if guard.cap_enabled() {
+                        let now = unix_now();
+                        let night =
+                            frikadellen_baf::stealth::current_or_next_night(guard.ign(), now);
+                        let max_nap = frikadellen_baf::stealth::paced_max_break_secs(
+                            min_break * 60,
+                            max_break * 60,
+                            night.start_unix.saturating_sub(now),
+                            guard.remaining_secs(),
+                            (min_interval + max_interval) * 30,
+                        );
+                        let nap = frikadellen_baf::stealth::sample_range(min_break * 60, max_nap);
+                        let plan = frikadellen_baf::stealth::plan_break(
+                            now,
+                            night,
+                            guard.day_is_over(min_session_secs),
+                            nap,
+                            min_session_secs,
+                            min_break * 60,
+                            guard.remaining_secs(),
+                        );
+                        if matches!(plan, frikadellen_baf::stealth::BreakPlan::Night(_)) {
                             day_over_spent = Some(guard.spent_secs());
-                            secs
                         }
+                        plan
+                    } else {
+                        frikadellen_baf::stealth::BreakPlan::Short(
+                            frikadellen_baf::stealth::sample_range(min_break * 60, max_break * 60),
+                        )
                     }
                 } else {
-                    frikadellen_baf::stealth::sample_range(min_break * 60, max_break * 60)
+                    let mut rng = rand::rng();
+                    frikadellen_baf::stealth::BreakPlan::Short(
+                        rng.random_range(min_break * 60..=max_break * 60),
+                    )
+                };
+                match plan {
+                    frikadellen_baf::stealth::BreakPlan::Short(secs)
+                    | frikadellen_baf::stealth::BreakPlan::Night(secs) => break secs,
+                    frikadellen_baf::stealth::BreakPlan::PlayOn(secs) => {
+                        info!(
+                            "[Stealth] No nap this close to the night — online {:.1}m more, until {}",
+                            secs as f64 / 60.0,
+                            frikadellen_baf::stealth::utc_hhmm(unix_now() + secs)
+                        );
+                        sleep(Duration::from_secs(secs)).await;
+                    }
                 }
-            } else {
-                let mut rng = rand::rng();
-                rng.random_range(min_break * 60..=max_break * 60)
             };
             if let Some(spent) = day_over_spent {
                 info!(

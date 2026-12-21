@@ -791,6 +791,40 @@ static SOLD_FOR_PRICE_RE: Lazy<regex::Regex> = Lazy::new(|| {
 static SOLD_BUYER_RE: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r"(?i)buyer[: ]+\s*([^\n]+)").expect("valid sold-buyer regex"));
 
+/// Why Hypixel refused a claim's `/viewauction` or `/ah` with a chat line
+/// (no window follows such a reply), or `None` for any other line.
+fn claim_refusal(clean_message: &str) -> Option<&'static str> {
+    if clean_message.contains("This auction wasn't found!")
+        || clean_message.contains("The auction wasn't found!")
+    {
+        Some("auction not found, already claimed")
+    } else if clean_message.contains("This auction has expired!") {
+        Some("auction expired, already claimed")
+    } else if clean_message.contains("You can't use this when the server is about to restart") {
+        Some("server is about to restart")
+    } else {
+        None
+    }
+}
+
+/// Settle time after the sidebar first shows SkyBlock, before the startup
+/// workflow is scheduled (it then still waits the island-teleport delay).
+const SKYBLOCK_SIDEBAR_SETTLE_MS: (u64, u64) = (1_000, 2_000);
+
+/// The sidebar is SkyBlock's: a purse/piggy line or "Your Island". Neither
+/// is on any lobby board, and the sidebar is cleared on every server
+/// transfer, so the lobby's board is never taken for SkyBlock's.
+fn sidebar_shows_skyblock(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let clean = remove_mc_colors(line);
+        let text = clean
+            .trim()
+            .trim_start_matches(|c: char| ('\u{E000}'..='\u{F8FF}').contains(&c) || c == '⏣')
+            .trim();
+        text.starts_with("Purse:") || text.starts_with("Piggy:") || text.contains("Your Island")
+    })
+}
+
 fn is_skyblock_join_message(clean_message: &str) -> bool {
     clean_message.starts_with("Welcome to Hypixel SkyBlock")
         || SKYBLOCK_PROFILE_STATUS_RE.is_match(clean_message)
@@ -1917,6 +1951,33 @@ impl BotClient {
         self.order_click_in_flight.load(Ordering::Acquire)
     }
 
+    /// Hand a running ManageOrders (any type) over to a waiting AH buy, but
+    /// only at a settled point: no Manage Orders click or `/bz` waiting for
+    /// its window reaction (bounded by [`ORDER_CLICK_SETTLE_MAX_MS`]). Checked
+    /// and switched to Idle under the state lock, so the flow's next click
+    /// ([`begin_order_click`]) sees the buy and stops. False when it is not
+    /// settled yet (ask again shortly) or the bot is not in ManagingOrders.
+    pub fn try_yield_manage_orders(&self) -> bool {
+        let mut current = self.state.write();
+        if *current != BotState::ManagingOrders {
+            return false;
+        }
+        if !order_click_settled(
+            ORDER_CLICK_PENDING.load(Ordering::SeqCst),
+            ORDER_CLICK_AT_MS.load(Ordering::SeqCst),
+            mono_ms(),
+            ORDER_CLICK_WINDOWS.load(Ordering::SeqCst),
+            WINDOWS_OPENED.load(Ordering::SeqCst),
+        ) {
+            return false;
+        }
+        *current = BotState::Idle;
+        drop(current);
+        order_click_done();
+        info!("Bot state changed: ManagingOrders -> Idle (yielding to an AH buy at a settled point)");
+        true
+    }
+
     /// Returns true if the bazaar daily sell value limit has been hit.
     pub fn is_bazaar_daily_limit(&self) -> bool {
         self.bazaar_daily_limit.load(Ordering::Relaxed)
@@ -2581,6 +2642,29 @@ impl Default for BotClientState {
 }
 
 impl BotClientState {
+    /// The sidebar's lines (team prefix + suffix, else the score text), in
+    /// no particular order; empty until a sidebar objective is known.
+    fn sidebar_lines(&self) -> Vec<String> {
+        let Some(sidebar) = self.sidebar_objective.read().clone() else {
+            return Vec::new();
+        };
+        let scores = self.scoreboard_scores.read();
+        let Some(objective) = scores.get(&sidebar) else {
+            return Vec::new();
+        };
+        let teams = self.scoreboard_teams.read();
+        objective
+            .iter()
+            .map(|(owner, (display, _))| {
+                teams
+                    .values()
+                    .find(|(_, _, members)| members.iter().any(|m| m == owner))
+                    .map(|(prefix, suffix, _)| format!("{}{}", prefix, suffix))
+                    .unwrap_or_else(|| display.clone())
+            })
+            .collect()
+    }
+
     /// Read the player's current purse from the scoreboard sidebar.
     /// Mirrors BotClient::get_purse() for use within window/sign handlers.
     /// Uses team prefix+suffix display text (same as get_scoreboard_lines()) because
@@ -2805,18 +2889,50 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 // nothing ran at all and only the blunt watchdog recovered.
                 // Run the deadline on a real timer so the startup flow is
                 // guaranteed to start even with zero chat traffic.
+                //
+                // The join chat lines never matched (0 of 29 logins, 2026-12-15..21),
+                // so every login waited the whole timeout although the sidebar
+                // shows SkyBlock ("Purse:", "Your Island") ~7 s after spawn. The
+                // timer watches the sidebar too and starts after a short settle;
+                // the timeout stays as the fallback.
                 {
                     let state_timer = state.clone();
                     let bot_timer = bot.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(
-                            SKYBLOCK_JOIN_TIMEOUT_SECS,
-                        ))
-                        .await;
+                        let started = tokio::time::Instant::now();
+                        let timeout =
+                            tokio::time::Duration::from_secs(SKYBLOCK_JOIN_TIMEOUT_SECS);
+                        let mut via_sidebar = false;
+                        while started.elapsed() < timeout {
+                            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+                            if *state_timer.teleported_to_island.read() {
+                                return; // chat detection already ran the flow
+                            }
+                            if sidebar_shows_skyblock(&state_timer.sidebar_lines()) {
+                                via_sidebar = true;
+                                break;
+                            }
+                        }
+                        if via_sidebar {
+                            // Let the join settle, as a player who just loaded in.
+                            let settle_ms = rand::Rng::random_range(
+                                &mut rand::rng(),
+                                SKYBLOCK_SIDEBAR_SETTLE_MS.0..=SKYBLOCK_SIDEBAR_SETTLE_MS.1,
+                            );
+                            tokio::time::sleep(tokio::time::Duration::from_millis(settle_ms))
+                                .await;
+                        }
                         if !claim_startup_transition(&state_timer) {
                             return; // chat detection already ran the flow
                         }
-                        info!("Timeout waiting for SkyBlock confirmation - attempting to teleport to island anyway...");
+                        if via_sidebar {
+                            info!(
+                                "Detected SkyBlock join (sidebar, {:.1}s after spawn) - teleporting to island...",
+                                started.elapsed().as_secs_f64()
+                            );
+                        } else {
+                            info!("Timeout waiting for SkyBlock confirmation - attempting to teleport to island anyway...");
+                        }
                         spawn_startup_after_teleport(bot_timer, &state_timer);
                     });
                 }
@@ -2971,17 +3087,22 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         let _ = state.event_tx.send(BotEvent::NoCookieDetected);
                     }
                 }
-            } else if matches!(
+            } else if let Some(refusal) = matches!(
                 *state.bot_state.read(),
                 BotState::ClaimingSold | BotState::ClaimingPurchased
-            ) && (clean_message.contains("This auction wasn't found!")
-                || clean_message.contains("The auction wasn't found!"))
+            )
+            .then(|| claim_refusal(&clean_message))
+            .flatten()
             {
-                // "auction wasn't found" during a claim means the auction is already
-                // gone — it was ALREADY claimed/collected (e.g. via Claim All or the
-                // chat CLICK link). No window opens in this case, so the window
-                // handlers never fire and the claim would otherwise hang until the
-                // 60s queue timeout. Treat it as a completed claim, go idle now.
+                // Hypixel answered the claim's /viewauction or /ah with a chat
+                // line instead of a window: "auction wasn't found" / "has
+                // expired" (it was ALREADY claimed, e.g. via Claim All or the
+                // chat CLICK link, or a second claim of the same uuid), or "the
+                // server is about to restart". No window comes after such a
+                // reply, so going Idle now can't misread a late one; the claim
+                // would otherwise hang until the 60 s queue timeout and hold
+                // every buy (2026-12-15 12:49, 12-19 21:29). The claim sweep
+                // retries what is still unclaimed.
                 let was_claiming = {
                     let mut bs = state.bot_state.write();
                     if matches!(*bs, BotState::ClaimingSold | BotState::ClaimingPurchased) {
@@ -2992,7 +3113,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     }
                 };
                 if was_claiming {
-                    info!("[Claim] Auction not found (already claimed) — treating as done, going idle");
+                    info!("[Claim] Hypixel refused the claim ({}) — going idle", refusal);
                     let window_id = *state.last_window_id.read();
                     if window_id > 0 {
                         send_raw_close(&bot, window_id, &state.handlers);
@@ -4206,6 +4327,79 @@ fn close_gap_wait_ms(now: u64, closed_at: u64) -> u64 {
 /// did not move since its `/ah` got no window at all.
 static WINDOWS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// ── Manage Orders: never yield to a buy between a click and its reaction ────
+//
+// Every ManageOrders type (collect-only, the login cleanup's targeted cancels,
+// cancel_open) gives way to an AH buy, but only at a settled point: not
+// between a click (or the `/bz` that opens the menu) and the window reaction
+// it asks for. A buy cut in there would SafeClose and `/viewauction` while
+// Hypixel is still opening the order's next window: the kind of overlapping
+// GUI traffic that preceded the 2026-12-01 ban. The wait is bounded, so a
+// click whose reaction never comes cannot hold a buy for more than
+// [`ORDER_CLICK_SETTLE_MAX_MS`].
+
+/// A Manage Orders click (or `/bz`) is waiting for its reaction.
+static ORDER_CLICK_PENDING: AtomicBool = AtomicBool::new(false);
+/// When that click went out (`mono_ms`).
+static ORDER_CLICK_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`WINDOWS_OPENED`] when that click went out: a newer window is its reaction.
+static ORDER_CLICK_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Longest a buy waits for a Manage Orders click to settle: Hypixel answers a
+/// menu click in ~50-110 ms (median), so this is several times that.
+pub const ORDER_CLICK_SETTLE_MAX_MS: u64 = 500;
+
+/// Whether a Manage Orders click has settled: none pending, a window opened
+/// since it went out, or it is [`ORDER_CLICK_SETTLE_MAX_MS`] old.
+pub fn order_click_settled(
+    pending: bool,
+    clicked_at_ms: u64,
+    now_ms: u64,
+    windows_at_click: u64,
+    windows_now: u64,
+) -> bool {
+    !pending
+        || windows_now != windows_at_click
+        || now_ms.saturating_sub(clicked_at_ms) >= ORDER_CLICK_SETTLE_MAX_MS
+}
+
+/// Note a Manage Orders packet that waits for a reaction (no state check: the
+/// command itself, before its `/bz`).
+fn stamp_order_click() {
+    ORDER_CLICK_WINDOWS.store(WINDOWS_OPENED.load(Ordering::SeqCst), Ordering::SeqCst);
+    ORDER_CLICK_AT_MS.store(mono_ms(), Ordering::SeqCst);
+    ORDER_CLICK_PENDING.store(true, Ordering::SeqCst);
+}
+
+/// Claim the right to click for a Manage Orders flow: true while the bot is
+/// still in ManagingOrders, and the click is then marked pending under the
+/// state lock, so [`BotClient::try_yield_manage_orders`] can never hand the
+/// bot to a buy between this check and the click. False once a buy took
+/// over: the flow must not click (or touch the state) any more.
+fn begin_order_click(state: &BotClientState) -> bool {
+    let current = state.bot_state.read();
+    if *current != BotState::ManagingOrders {
+        debug!("[ManageOrders] An AH buy took over — not clicking");
+        return false;
+    }
+    stamp_order_click();
+    true
+}
+
+/// The pending Manage Orders click got its reaction (the flow saw it).
+fn order_click_done() {
+    ORDER_CLICK_PENDING.store(false, Ordering::SeqCst);
+}
+
+/// End a Manage Orders flow: Idle, but only if it still owns the bot. A flow
+/// a buy took over must not overwrite the buy's state.
+fn end_manage_orders(state: &BotClientState) {
+    order_click_done();
+    let mut current = state.bot_state.write();
+    if *current == BotState::ManagingOrders {
+        *current = BotState::Idle;
+    }
+}
+
 /// A claim that got no window this long after its `/ah` gives up, so a hung
 /// claim (server restart, lag) no longer holds buys for the 60 s queue
 /// timeout. The periodic claim sweep and the next purchase retry it.
@@ -4984,6 +5178,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Only processes ONE order per cycle, so 10s is plenty.
             *state.manage_orders_deadline.write() =
                 Some(tokio::time::Instant::now() + tokio::time::Duration::from_secs(10));
+            order_click_done();
+            // The /bz waits for its window like a click does: a buy does not
+            // cut in before the Bazaar menu is up (see begin_order_click).
+            stamp_order_click();
             send_chat_command(bot, "/bz");
             *state.bot_state.write() = BotState::ManagingOrders;
 
@@ -5004,24 +5202,33 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 let retry_bot = bot.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    if *retry_state.read() != BotState::ManagingOrders {
-                        return;
+                    {
+                        // Checked and stamped under the state lock: a buy that
+                        // took over meanwhile gets no /bz behind its back.
+                        let current = retry_state.read();
+                        if *current != BotState::ManagingOrders {
+                            return;
+                        }
+                        if *retry_wid.read() > 0 {
+                            return;
+                        } // window open, handler working
+                        stamp_order_click();
                     }
-                    if *retry_wid.read() > 0 {
-                        return;
-                    } // window open, handler working
                     warn!("[ManageOrders] No window after 5 s — retrying /bz");
                     send_chat_command(&retry_bot, "/bz");
 
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    if *retry_state.read() != BotState::ManagingOrders {
+                    let mut current = retry_state.write();
+                    if *current != BotState::ManagingOrders {
                         return;
                     }
                     if *retry_wid.read() > 0 {
                         return;
                     }
                     warn!("[ManageOrders] Still no window after retry — forcing Idle");
-                    *retry_state.write() = BotState::Idle;
+                    *current = BotState::Idle;
+                    drop(current);
+                    order_click_done();
                 });
             }
         }
@@ -6991,6 +7198,9 @@ async fn handle_window_interaction(
                     "[ManageOrders] Bazaar window open, clicking Manage Orders (slot {})",
                     manage_slot
                 );
+                if !begin_order_click(state) {
+                    return;
+                }
                 click_window_slot(bot, &state.last_window_id, window_id, manage_slot as i16).await;
             } else if is_bazaar_orders_window_title(window_title) {
                 // ── Process ONE order per ManageOrders cycle ──
@@ -7256,7 +7466,7 @@ async fn handle_window_interaction(
                         send_raw_close(bot, window_id, &state.handlers);
                         *state.manage_orders_deadline.write() = None;
                         state.bazaar_at_limit.store(false, Ordering::Relaxed);
-                        *state.bot_state.write() = BotState::Idle;
+                        end_manage_orders(state);
                     }
                     Some((
                         i,
@@ -7292,7 +7502,7 @@ async fn handle_window_interaction(
                                         .insert(normalize_bazaar_order_text(&order_name));
                                     send_raw_close(bot, window_id, &state.handlers);
                                     *state.manage_orders_deadline.write() = None;
-                                    *state.bot_state.write() = BotState::Idle;
+                                    end_manage_orders(state);
                                     return;
                                 }
                             }
@@ -7306,13 +7516,15 @@ async fn handle_window_interaction(
                             order_filled_amount,
                         ));
 
-                        // From here the claim must finish before an AH buy runs.
+                        // From here the AH countdown leaves the claim to finish,
+                        // and a buy waits until the click got its reaction.
                         {
                             let current = state.bot_state.read();
                             if *current != BotState::ManagingOrders {
                                 return;
                             }
                             state.order_click_in_flight.store(true, Ordering::Release);
+                            stamp_order_click();
                         }
                         info!(
                             "[ManageOrders] Clicking order at slot {}: \"{}\"",
@@ -7331,6 +7543,13 @@ async fn handle_window_interaction(
                         let mut order_options_opened = false;
                         loop {
                             tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+                            // An AH buy took over once the click had settled: the
+                            // window is the buy's now, so nothing here can tell
+                            // whether the order was collected. The next visit sees it.
+                            if *state.bot_state.read() != BotState::ManagingOrders {
+                                order_click_done();
+                                return;
+                            }
                             if *state.last_window_id.read() != window_id {
                                 // A new window opened — check its title to distinguish
                                 // "Order options" (order is open) from a refreshed
@@ -7358,6 +7577,7 @@ async fn handle_window_interaction(
                                 break;
                             }
                         }
+                        order_click_done();
 
                         if !order_options_opened {
                             // No "Order options" window → order was collected by clicking.
@@ -7404,7 +7624,7 @@ async fn handle_window_interaction(
                             // the Branch C handler and can cause it to miss the
                             // ManagingOrders state, leaving the window stuck open.
                             *state.manage_orders_deadline.write() = None;
-                            *state.bot_state.write() = BotState::Idle;
+                            end_manage_orders(state);
                         }
 
                         // If there are more orders to process, immediately
@@ -7468,7 +7688,7 @@ async fn handle_window_interaction(
                     );
                     send_raw_close(bot, window_id, &state.handlers);
                     *state.manage_orders_deadline.write() = None;
-                    *state.bot_state.write() = BotState::Idle;
+                    end_manage_orders(state);
                 } else {
                     // Protect recently-placed orders (< 5 min) from cancellation,
                     // even in cancel_open (startup) mode.
@@ -7523,7 +7743,7 @@ async fn handle_window_interaction(
                         }
                         *state.manage_orders_deadline.write() = None;
                         state.bazaar_at_limit.store(false, Ordering::Relaxed);
-                        *state.bot_state.write() = BotState::Idle;
+                        end_manage_orders(state);
                     } else if (!cancel_open && !cancel_due_to_age) || too_young_to_cancel {
                         // Collect-only mode (or order too young to cancel).
                         // "Order options" opened, so this order is not 100% filled (those
@@ -7567,11 +7787,15 @@ async fn handle_window_interaction(
                             // Partially filled order — collect before closing.
                             info!("[ManageOrders] Partially filled order \"{}\" — clicking Collect at slot {} (collect-only)", order_name, cs);
                             if *state.last_window_id.read() == window_id {
+                                if !begin_order_click(state) {
+                                    return;
+                                }
                                 click_window_slot(bot, &state.last_window_id, window_id, cs as i16)
                                     .await;
                                 if wait_for_collect_confirmation(
                                     bot,
                                     &state.last_window_id,
+                                    &state.bot_state,
                                     window_id,
                                 )
                                 .await
@@ -7616,7 +7840,7 @@ async fn handle_window_interaction(
                             send_raw_close(bot, window_id, &state.handlers);
                         }
                         *state.manage_orders_deadline.write() = None;
-                        *state.bot_state.write() = BotState::Idle;
+                        end_manage_orders(state);
 
                         // Re-queue so remaining orders are processed without
                         // waiting for the full periodic-check interval.
@@ -7692,11 +7916,15 @@ async fn handle_window_interaction(
                                     "[ManageOrders] Clicking Collect at slot {} in Order options",
                                     cs
                                 );
+                                if !begin_order_click(state) {
+                                    return;
+                                }
                                 click_window_slot(bot, &state.last_window_id, window_id, cs as i16)
                                     .await;
                                 if wait_for_collect_confirmation(
                                     bot,
                                     &state.last_window_id,
+                                    &state.bot_state,
                                     window_id,
                                 )
                                 .await
@@ -7724,6 +7952,9 @@ async fn handle_window_interaction(
                                     ) {
                                         if *state.last_window_id.read() == window_id {
                                             info!("[ManageOrders] Clicking Cancel at slot {} after collecting in Order options", cancel_after);
+                                            if !begin_order_click(state) {
+                                                return;
+                                            }
                                             click_window_slot(
                                                 bot,
                                                 &state.last_window_id,
@@ -7734,6 +7965,7 @@ async fn handle_window_interaction(
                                             if wait_for_cancel_confirmation(
                                                 bot,
                                                 &state.last_window_id,
+                                                &state.bot_state,
                                                 window_id,
                                             )
                                             .await
@@ -7778,6 +8010,9 @@ async fn handle_window_interaction(
                             if (cancel_open || cancel_due_to_age) && !cancel_exceeded {
                                 if *state.last_window_id.read() == window_id {
                                     info!("[ManageOrders] Clicking Cancel at slot {} in Order options", cs);
+                                    if !begin_order_click(state) {
+                                        return;
+                                    }
                                     click_window_slot(
                                         bot,
                                         &state.last_window_id,
@@ -7788,6 +8023,7 @@ async fn handle_window_interaction(
                                     if wait_for_cancel_confirmation(
                                         bot,
                                         &state.last_window_id,
+                                        &state.bot_state,
                                         window_id,
                                     )
                                     .await
@@ -7840,7 +8076,7 @@ async fn handle_window_interaction(
                         }
                         *state.manage_orders_deadline.write() = None;
                         state.bazaar_at_limit.store(false, Ordering::Relaxed);
-                        *state.bot_state.write() = BotState::Idle;
+                        end_manage_orders(state);
 
                         // Re-queue so remaining orders are processed promptly.
                         if let Some(queue) = state.command_queue.read().as_ref() {
@@ -10631,15 +10867,34 @@ fn send_raw_close(bot: &Client, window_id: u8, handlers: &BotEventHandlers) {
 /// confirmation that the server processed the cancellation.  Returns `true` when
 /// the Cancel button disappears from the window (or the window itself changes),
 /// `false` on timeout (meaning the cancel click was likely not processed).
+///
+/// The click has its reaction once this returns. `false` too when an AH buy
+/// took the bot over meanwhile: the window is the buy's then, so a changed
+/// window proves nothing about the order.
 async fn wait_for_cancel_confirmation(
     bot: &Client,
     last_window_id: &Arc<RwLock<u8>>,
+    bot_state: &Arc<RwLock<BotState>>,
+    window_id: u8,
+) -> bool {
+    let confirmed = wait_for_cancel_confirmation_inner(bot, last_window_id, bot_state, window_id).await;
+    order_click_done();
+    confirmed
+}
+
+async fn wait_for_cancel_confirmation_inner(
+    bot: &Client,
+    last_window_id: &Arc<RwLock<u8>>,
+    bot_state: &Arc<RwLock<BotState>>,
     window_id: u8,
 ) -> bool {
     let deadline = tokio::time::Instant::now()
         + tokio::time::Duration::from_secs(ORDER_ACTION_CONFIRMATION_TIMEOUT_SECS);
     loop {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        if *bot_state.read() != BotState::ManagingOrders {
+            return false;
+        }
         // Window changed — server processed the action
         if *last_window_id.read() != window_id {
             return true;
@@ -10659,15 +10914,34 @@ async fn wait_for_cancel_confirmation(
 /// confirmation that the server processed the collection.  Returns `true` when
 /// the Collect button disappears from the window (or the window itself changes),
 /// `false` on timeout (meaning the collect click was likely not processed).
+///
+/// The click has its reaction once this returns. `false` too when an AH buy
+/// took the bot over meanwhile: the window is the buy's then, so a changed
+/// window proves nothing about the order.
 async fn wait_for_collect_confirmation(
     bot: &Client,
     last_window_id: &Arc<RwLock<u8>>,
+    bot_state: &Arc<RwLock<BotState>>,
+    window_id: u8,
+) -> bool {
+    let confirmed = wait_for_collect_confirmation_inner(bot, last_window_id, bot_state, window_id).await;
+    order_click_done();
+    confirmed
+}
+
+async fn wait_for_collect_confirmation_inner(
+    bot: &Client,
+    last_window_id: &Arc<RwLock<u8>>,
+    bot_state: &Arc<RwLock<BotState>>,
     window_id: u8,
 ) -> bool {
     let deadline = tokio::time::Instant::now()
         + tokio::time::Duration::from_secs(ORDER_ACTION_CONFIRMATION_TIMEOUT_SECS);
     loop {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        if *bot_state.read() != BotState::ManagingOrders {
+            return false;
+        }
         // Window changed — server processed the action
         if *last_window_id.read() != window_id {
             return true;
@@ -10696,7 +10970,7 @@ fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id:
             *state.manage_orders_deadline.write() = None;
             // Clear the order-limit flag so new flips aren't blocked after timeout.
             state.bazaar_at_limit.store(false, Ordering::Relaxed);
-            *state.bot_state.write() = BotState::Idle;
+            end_manage_orders(state);
             return true;
         }
     }
@@ -10709,7 +10983,7 @@ fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id:
         send_raw_close(bot, window_id, &state.handlers);
         *state.manage_orders_deadline.write() = None;
         state.bazaar_at_limit.store(false, Ordering::Relaxed);
-        *state.bot_state.write() = BotState::Idle;
+        end_manage_orders(state);
         return true;
     }
     false
@@ -10724,6 +10998,10 @@ async fn close_window_and_reopen_bz(bot: &Client, state: &BotClientState, window
     if *state.last_window_id.read() == window_id {
         send_raw_close(bot, window_id, &state.handlers);
         tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
+        // A buy may have taken over during the wait: then no /bz.
+        if !begin_order_click(state) {
+            return;
+        }
         send_chat_command(bot, "/bz");
     }
 }
@@ -12544,6 +12822,23 @@ mod tests {
         ));
         assert!(is_skyblock_join_message("you are playing on profile: Pear"));
         assert!(is_skyblock_join_message("Welcome to Hypixel SkyBlock"));
+        // The sidebar: SkyBlock's board, not a lobby's.
+        let island = vec![
+            "§712/21/26 §8m96AJ".to_string(),
+            " \u{e067} §aYour Island".to_string(),
+            "Purse: §6384,774,127".to_string(),
+        ];
+        assert!(sidebar_shows_skyblock(&island));
+        assert!(sidebar_shows_skyblock(&["Piggy: §61,234".to_string()]));
+        assert!(sidebar_shows_skyblock(&[" ⏣ §bVillage".to_string(), "§fPurse: §61".to_string()]));
+        let lobby = vec![
+            "§fRank: §bMVP§c++".to_string(),
+            "§fAchievements: §e1,234".to_string(),
+            "§fLobby: §a#3".to_string(),
+            "www.hypixel.net".to_string(),
+        ];
+        assert!(!sidebar_shows_skyblock(&lobby));
+        assert!(!sidebar_shows_skyblock(&[]));
         assert!(!is_skyblock_join_message("You are playing SkyBlock"));
     }
 
@@ -12816,5 +13111,55 @@ mod tests {
         assert!(!claim_window_overdue(BotState::Idle, s, (5, 5), (40, 40)));
         assert!(!claim_window_overdue(BotState::Purchasing, s, (6, 5), (40, 40)));
         assert!(!claim_window_overdue(s, s, (6, 5), (40, 40)));
+    }
+
+    #[test]
+    fn an_order_click_settles_on_its_window_or_after_the_bound() {
+        use super::{order_click_settled, ORDER_CLICK_SETTLE_MAX_MS};
+        // Nothing pending: settled.
+        assert!(order_click_settled(false, 1_000, 1_001, 7, 7));
+        // Pending, fresh, no window yet: a buy must wait.
+        assert!(!order_click_settled(true, 1_000, 1_100, 7, 7));
+        assert!(!order_click_settled(true, 1_000, 1_000 + ORDER_CLICK_SETTLE_MAX_MS - 1, 7, 7));
+        // The reaction (a newer window) arrived.
+        assert!(order_click_settled(true, 1_000, 1_050, 7, 8));
+        // No reaction, but the wait is bounded.
+        assert!(order_click_settled(true, 1_000, 1_000 + ORDER_CLICK_SETTLE_MAX_MS, 7, 7));
+    }
+
+    #[test]
+    fn manage_orders_yields_to_a_buy_only_at_a_settled_point_and_then_stops_clicking() {
+        use super::{
+            begin_order_click, end_manage_orders, stamp_order_click, BotClient, BotClientState,
+            BotState, WINDOWS_OPENED,
+        };
+        use std::sync::atomic::Ordering;
+        let bot = BotClient::new();
+        // Not running ManageOrders: nothing to yield.
+        bot.set_state(BotState::Idle);
+        assert!(!bot.try_yield_manage_orders());
+
+        // A click (or /bz) just went out and its window is not there yet.
+        bot.set_state(BotState::ManagingOrders);
+        stamp_order_click();
+        assert!(!bot.try_yield_manage_orders());
+        assert_eq!(bot.state(), BotState::ManagingOrders);
+        // The reaction arrives: the buy may take over now.
+        WINDOWS_OPENED.fetch_add(1, Ordering::SeqCst);
+        assert!(bot.try_yield_manage_orders());
+        assert_eq!(bot.state(), BotState::Idle);
+
+        // The flow, still running, may not click once the buy took over, and
+        // its end does not overwrite the buy's state.
+        let flow = BotClientState::default();
+        *flow.bot_state.write() = BotState::ManagingOrders;
+        assert!(begin_order_click(&flow));
+        *flow.bot_state.write() = BotState::Purchasing;
+        assert!(!begin_order_click(&flow));
+        end_manage_orders(&flow);
+        assert_eq!(*flow.bot_state.read(), BotState::Purchasing);
+        *flow.bot_state.write() = BotState::ManagingOrders;
+        end_manage_orders(&flow);
+        assert_eq!(*flow.bot_state.read(), BotState::Idle);
     }
 }
