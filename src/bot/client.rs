@@ -7508,13 +7508,29 @@ async fn handle_window_interaction(
                 click_window_slot(bot, &state.last_window_id, window_id, sell_inv_slot as i16)
                     .await;
             } else if step == BazaarStep::SearchResults {
-                // Confirmation page — click slot 11 ("Selling whole inventory")
-                info!("[SellInventoryBz] Confirmation window open — clicking slot 11 to sell");
+                // Confirmation page — "Selling whole inventory" (slot 11 in the
+                // layout this was written for). Looked up by name like the other
+                // steps; on 2026-12-21 this path had never run live, so the slot
+                // names are logged for checking.
                 human_wait(state, 300).await;
                 if *state.last_window_id.read() != window_id {
                     return;
                 }
-                click_window_slot(bot, &state.last_window_id, window_id, 11).await;
+                let slots = bot.menu().expect("client inventory unavailable").slots();
+                let names: Vec<String> = slots
+                    .iter()
+                    .enumerate()
+                    .take(27)
+                    .filter_map(|(i, it)| get_item_display_name_from_slot(it).map(|n| format!("{}={}", i, n)))
+                    .collect();
+                let confirm = find_slot_by_name(&slots, "whole inventory").unwrap_or(11);
+                info!(
+                    "[SellInventoryBz] Confirmation window \"{}\" — clicking slot {} (slots: {})",
+                    window_title,
+                    confirm,
+                    names.join(", ")
+                );
+                click_window_slot(bot, &state.last_window_id, window_id, confirm as i16).await;
                 human_wait(state, 500).await;
                 info!("[SellInventoryBz] Done — closing window and going idle");
                 send_raw_close(bot, window_id, &state.handlers);
@@ -10272,7 +10288,9 @@ fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id:
     }
     // Also abort if AH flips are incoming — ManageOrders would block the
     // AH purchase flow.  The order will be re-queued after the AH pause.
-    if state.bazaar_flips_paused.load(Ordering::Relaxed) {
+    // Not during the login bazaar cleanup: it lets only huge AH flips through,
+    // and those preempt it via the queue anyway.
+    if state.bazaar_flips_paused.load(Ordering::Relaxed) && !crate::bazaar_cleanup::is_active() {
         info!("[ManageOrders] AH flips incoming — aborting ManageOrders to free queue");
         send_raw_close(bot, window_id, &state.handlers);
         *state.manage_orders_deadline.write() = None;
@@ -10477,7 +10495,15 @@ async fn run_startup_workflow(
     // from under them fills the inventory and stops AH flips.  With bazaar flips
     // off the bot never touches the orders window on its own; only explicit
     // user actions (web panel buttons) still manage orders.
-    let orders_cancelled = if enable_bazaar_flips.load(Ordering::Relaxed) {
+    let cleanup = enable_bazaar_flips.load(Ordering::Relaxed)
+        && crate::bazaar_cleanup::ENABLED.load(Ordering::Relaxed);
+    let orders_cancelled = if cleanup {
+        // The login bazaar cleanup (src/bazaar_cleanup.rs) runs right after
+        // startup instead: it keeps orders that still hold the best price and
+        // cancels only undercut/outbid ones, where this step cancelled all.
+        info!("[Startup] Step 2/4: Deferred to the login bazaar cleanup (keeps top-priced orders)");
+        0
+    } else if enable_bazaar_flips.load(Ordering::Relaxed) {
         info!("[Startup] Step 2/4: Managing bazaar orders (startup: cancel + collect)...");
         await_queued_command(
             &queue,
@@ -10513,6 +10539,11 @@ async fn run_startup_workflow(
 
     // Step 4/4: Emit StartupComplete — main.rs requests bazaar flips and sends webhook
     info!("[Startup] Step 4/4: Startup complete - bot is ready to flip!");
+    // Arm the cleanup before flips are let through, so no ordinary AH flip
+    // slips in between; main.rs starts it on StartupComplete.
+    if cleanup {
+        crate::bazaar_cleanup::begin();
+    }
     startup_in_progress.store(false, Ordering::Relaxed);
     let _ = event_tx.send(BotEvent::StartupComplete { orders_cancelled });
 }

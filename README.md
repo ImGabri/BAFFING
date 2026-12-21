@@ -63,6 +63,19 @@ Bazaar runs in the gaps between AH flip bursts and is built not to get stuck:
 - **No pointless clicks.** A sell is skipped when the item is already listed and none is left in the inventory. Manage Orders is only opened when an order filled or the orders were last checked 2.5 minutes ago or more.
 - **Humanized clicks.** Every bazaar click waits a short, randomized pause, and a click is abandoned if the window changed in the meantime.
 
+**Login cleanup.** After every login (end of a rest break or the night), the bot tidies the bazaar before it starts AH flips:
+
+1. Collects every filled order.
+2. Cancels sell offers someone has undercut and buy orders someone has outbid. Prices come from Hypixel's public bazaar API at that moment. Orders that still hold the best price stay.
+3. Puts the inventory's bazaar items back up as sell offers, one tick under the lowest offer (level with it if that offer is the bot's own). Free order slots go first to the items that would lose most by instaselling.
+4. Instasells the rest with "Sell Inventory Now".
+
+During the cleanup, AH flips are skipped unless the expected profit is at least `startup_cleanup_huge_flip_profit` (30M). A huge flip is bought at once and the cleanup carries on. Coflnet's bazaar recommendations wait until it is done. It ends after 3 minutes at the latest; a typical run takes about a minute. On the logs of Dec 14-21 (64 logins), holding normal flips for the first 2 minutes after login would have cost about 7M a week, against bazaar orders that sat undercut for hours.
+
+**Before each break** the bot reads the orders window once more (at most 25 seconds), collecting fills, so the web panel shows the current orders while it is offline.
+
+**At most 2 bazaar stacks in the inventory.** Whenever more than 2 inventory slots hold bazaar items for over 25 seconds while the bot is idle, it instasells them with "Sell Inventory Now", so bazaar leftovers never block AH flips. The instasell is skipped (and logged) when an item would sell for under half its lowest offer and lose more than 2M doing so.
+
 ### 🔄 Multi-Account Rotation
 Provide a comma-separated list of Minecraft usernames and set a rotation interval. The bot automatically switches between accounts on schedule, authenticating each one independently.
 
@@ -418,6 +431,8 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `bazaar_order_check_interval_seconds` | integer | `60` | How often to check bazaar order status (seconds) |
 | `bazaar_order_cancel_minutes_per_million` | integer | `1` | Minutes to wait per million coins before cancelling stale orders (at least 5 minutes). Sell offers use this age only once Coflnet recommends a lower price; otherwise they wait two hours |
 | `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage (1.0 if you have the tax perk) |
+| `startup_bazaar_cleanup` | bool | `true` | Run the login cleanup (collect, cancel undercut/outbid orders, re-offer, instasell the rest) before AH flips start. Only with bazaar flips on |
+| `startup_cleanup_huge_flip_profit` | integer | `30000000` | AH flips with at least this expected profit are still bought during the login cleanup |
 
 ### Webhooks
 

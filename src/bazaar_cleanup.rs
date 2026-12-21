@@ -1,0 +1,874 @@
+//! Login bazaar cleanup.
+//!
+//! When the bot comes back from a rest break or a night, it first tidies the
+//! bazaar and only then starts AH flips (the user's rule, 2026-12-21):
+//!
+//! 1. collect every filled order;
+//! 2. cancel open orders that are no longer the best price: sell offers someone
+//!    undercut, buy orders someone outbid;
+//! 3. put the bazaar items now in the inventory back up as sell offers at the
+//!    top of the book, as far as free order slots allow;
+//! 4. instasell the rest ("Sell Inventory Now").
+//!
+//! While it runs, AH flips are skipped unless the expected profit is at least
+//! `startup_cleanup_huge_flip_profit`; such a flip is bought at once (the
+//! purchase jumps the queue) and the cleanup carries on afterwards. Coflnet's
+//! own bazaar recommendations are skipped too, so they cannot race the plan.
+//!
+//! Prices come from Hypixel's public bazaar endpoint. Orders are known only by
+//! display name, so names are mapped to product IDs through Coflnet's item list
+//! (and its search for enchanted books); inventory items carry their ID already.
+//!
+//! The cleanup always ends within [`MAX_SECS`], whatever happens, so it can
+//! never hold AH flips back for long.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use tracing::{info, warn};
+
+use crate::bazaar_tracker::BazaarOrderTracker;
+use crate::state::CommandQueue;
+use crate::types::{BazaarOrderTarget, CommandPriority, CommandType};
+
+/// Hard cap on how long AH flips can be held back by the cleanup.
+/// Backtest (Dec 14-21, 64 logins): holding normal flips for the first 2 min
+/// after login cost ~7M/week, 3 min 18M, 5 min 71M. A typical cleanup takes
+/// about a minute.
+pub const MAX_SECS: u64 = 180;
+/// Sell offers are priced in 0.1-coin steps.
+const TICK: f64 = 0.1;
+/// Price differences below this are treated as equal (float noise).
+const EPS: f64 = 0.05;
+/// "Sell Inventory Now" is skipped when a leftover item would sell instantly
+/// for less than this share of its lowest sell offer and lose more than
+/// [`INSTASELL_GUARD_LOSS`] coins doing so (thin or manipulated books).
+const INSTASELL_GUARD_RATIO: f64 = 0.5;
+const INSTASELL_GUARD_LOSS: f64 = 2_000_000.0;
+
+/// Set from the config (`startup_bazaar_cleanup`) at startup and on reload.
+pub static ENABLED: AtomicBool = AtomicBool::new(true);
+/// Mirror of the live "bazaar flips enabled" switch (main.rs keeps it in sync).
+pub static BAZAAR_FLIPS_ON: AtomicBool = AtomicBool::new(false);
+/// Set once the startup workflow has finished, i.e. the bot is in SkyBlock.
+/// A rest break restarts the process, which resets it.
+pub static IN_GAME: AtomicBool = AtomicBool::new(false);
+/// Bazaar stacks (inventory slots) allowed before the inventory watch
+/// instasells them (the user's rule, 2026-12-21: never more than 2).
+pub const MAX_BAZAAR_STACKS: usize = 2;
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static STARTED_AT: AtomicU64 = AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Mark the cleanup as running. Called by the startup workflow right before it
+/// lets flips through, so no ordinary AH flip can slip in between.
+pub fn begin() {
+    STARTED_AT.store(now_secs(), Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::Relaxed);
+}
+
+pub fn end() {
+    ACTIVE.store(false, Ordering::Relaxed);
+}
+
+/// Whether the cleanup is running. Expires by itself after [`MAX_SECS`].
+pub fn is_active() -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    if now_secs().saturating_sub(STARTED_AT.load(Ordering::Relaxed)) > MAX_SECS {
+        ACTIVE.store(false, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Expected profit of an AH flip the way the other analyses on this bot count
+/// it: target minus about 3.5% AH fees, minus the price.
+pub fn expected_flip_profit(target: u64, starting_bid: u64) -> i64 {
+    (target as f64 * 0.965) as i64 - starting_bid as i64
+}
+
+/// Profit from which an AH flip is bought even during the cleanup
+/// (`startup_cleanup_huge_flip_profit`, set from the config at startup).
+pub static HUGE_FLIP_PROFIT: AtomicU64 = AtomicU64::new(30_000_000);
+
+/// [`allows_ah_flip`] with the configured threshold.
+pub fn allows_ah_flip_now(target: u64, starting_bid: u64) -> bool {
+    allows_ah_flip(target, starting_bid, HUGE_FLIP_PROFIT.load(Ordering::Relaxed))
+}
+
+/// Whether an AH flip may be bought right now.
+pub fn allows_ah_flip(target: u64, starting_bid: u64, huge_profit: u64) -> bool {
+    !is_active() || expected_flip_profit(target, starting_bid) >= huge_profit as i64
+}
+
+// ── Orders window snapshots ─────────────────────────────────────────────────
+
+/// (item name, is buy order, amount, price per unit)
+pub type IngameOrder = (String, bool, u64, f64);
+
+struct Snapshot {
+    seq: u64,
+    orders: Vec<IngameOrder>,
+    claimable: usize,
+}
+
+static SNAPSHOT: Lazy<Mutex<Snapshot>> = Lazy::new(|| {
+    Mutex::new(Snapshot {
+        seq: 0,
+        orders: Vec::new(),
+        claimable: 0,
+    })
+});
+
+/// Record a read of the in-game orders window (called for every
+/// `BazaarOrdersSnapshot` event).
+pub fn note_snapshot(orders: &[IngameOrder], claimable: usize) {
+    let mut s = SNAPSHOT.lock();
+    s.seq += 1;
+    s.orders = orders.to_vec();
+    s.claimable = claimable;
+}
+
+fn snapshot() -> (u64, Vec<IngameOrder>, usize) {
+    let s = SNAPSHOT.lock();
+    (s.seq, s.orders.clone(), s.claimable)
+}
+
+// ── Prices and item IDs ─────────────────────────────────────────────────────
+
+/// Top of the book for one product.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quote {
+    /// Highest buy order: what an instasell gets.
+    pub best_bid: f64,
+    /// Lowest sell offer: what an instabuy pays. 0 when nobody sells.
+    pub best_ask: f64,
+}
+
+fn http() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("frikadellen-baf")
+        .build()
+        .ok()
+}
+
+/// Hypixel's bazaar, product ID -> top of the book. In Hypixel's naming,
+/// `sell_summary` holds the buy orders (highest first) and `buy_summary` the
+/// sell offers (lowest first).
+pub async fn fetch_quotes(client: &reqwest::Client) -> Option<HashMap<String, Quote>> {
+    let v: serde_json::Value = client
+        .get("https://api.hypixel.net/v2/skyblock/bazaar")
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let products = v.get("products")?.as_object()?;
+    let top = |p: &serde_json::Value, key: &str| {
+        p.get(key)
+            .and_then(|a| a.get(0))
+            .and_then(|o| o.get("pricePerUnit"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+    };
+    Some(
+        products
+            .iter()
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    Quote {
+                        best_bid: top(p, "sell_summary"),
+                        best_ask: top(p, "buy_summary"),
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Lower-case, colour codes and punctuation removed, single spaces.
+pub fn norm(name: &str) -> String {
+    let mut out = String::new();
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            chars.next();
+            continue;
+        }
+        if c.is_alphanumeric() || c == ' ' {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Coflnet's item list, normalised display name -> tag, bazaar items only.
+async fn fetch_bazaar_names(client: &reqwest::Client) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(resp) = client.get("https://sky.coflnet.com/api/items").send().await else {
+        return map;
+    };
+    let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+        return map;
+    };
+    for it in items {
+        let flags = it.get("flags").and_then(|f| f.as_str()).unwrap_or("");
+        if !flags.contains("BAZAAR") {
+            continue;
+        }
+        if let (Some(name), Some(tag)) = (
+            it.get("name").and_then(|n| n.as_str()),
+            it.get("tag").and_then(|t| t.as_str()),
+        ) {
+            map.entry(norm(name)).or_insert_with(|| tag.to_string());
+        }
+    }
+    map
+}
+
+/// Coflnet's search, for names the item list lacks (enchanted books such as
+/// "Vampiric Vitality V" -> ENCHANTMENT_MANA_VAMPIRE_5). Takes the first hit
+/// that is a bazaar product.
+async fn search_tag(
+    client: &reqwest::Client,
+    name: &str,
+    quotes: &HashMap<String, Quote>,
+) -> Option<String> {
+    let mut url = reqwest::Url::parse("https://sky.coflnet.com/api/item/search").ok()?;
+    url.path_segments_mut().ok()?.push(name.trim());
+    let hits: Vec<serde_json::Value> = client.get(url).send().await.ok()?.json().await.ok()?;
+    hits.iter()
+        .filter_map(|h| h.get("id").and_then(|i| i.as_str()))
+        .find(|id| quotes.contains_key(*id))
+        .map(str::to_string)
+}
+
+// ── Decisions (pure, unit-tested) ───────────────────────────────────────────
+
+fn round_tick(p: f64) -> f64 {
+    (p * 10.0).round() / 10.0
+}
+
+/// Whether someone else now has the better price than our order.
+pub fn is_undercut(is_buy: bool, price: f64, q: &Quote) -> bool {
+    if is_buy {
+        q.best_bid > price + EPS
+    } else {
+        q.best_ask > 0.0 && q.best_ask < price - EPS
+    }
+}
+
+/// Price for a new sell offer: one tick under the lowest offer, or level with
+/// it when that offer is our own, never at or under the best buy order (that
+/// would just be a worse instasell).
+pub fn sell_offer_price(q: &Quote, we_hold_top: bool) -> Option<f64> {
+    if q.best_ask <= 0.0 {
+        return None;
+    }
+    let p = if we_hold_top {
+        q.best_ask
+    } else {
+        round_tick(q.best_ask - TICK)
+    };
+    if q.best_bid > 0.0 && p <= q.best_bid + EPS {
+        return None;
+    }
+    Some(p)
+}
+
+/// A stack of one bazaar product in the inventory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvItem {
+    pub tag: String,
+    pub name: String,
+    pub count: u64,
+}
+
+/// Bazaar products in the inventory JSON (slots 9..=44), merged per tag.
+pub fn bazaar_items_in_inventory(
+    inventory_json: &str,
+    quotes: &HashMap<String, Quote>,
+) -> Vec<InvItem> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(inventory_json) else {
+        return Vec::new();
+    };
+    let Some(slots) = v.get("slots").and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    let mut merged: Vec<InvItem> = Vec::new();
+    for slot in slots.iter().skip(9).take(36) {
+        let (Some(tag), Some(count)) = (
+            slot.get("tag").and_then(|t| t.as_str()),
+            slot.get("count").and_then(|c| c.as_u64()),
+        ) else {
+            continue;
+        };
+        if !quotes.contains_key(tag) {
+            continue;
+        }
+        let name = slot
+            .get("displayName")
+            .and_then(|n| n.as_str())
+            .map(|n| norm_display(n))
+            .unwrap_or_default();
+        match merged.iter_mut().find(|i| i.tag == tag) {
+            Some(i) => i.count += count,
+            None => merged.push(InvItem {
+                tag: tag.to_string(),
+                name,
+                count,
+            }),
+        }
+    }
+    merged
+}
+
+/// Display name without colour codes, original case (for the /bz search).
+fn norm_display(name: &str) -> String {
+    let mut out = String::new();
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+/// Coins lost by instaselling the whole stack instead of selling at the top.
+fn instasell_loss(item: &InvItem, q: &Quote) -> f64 {
+    let ask = if q.best_ask > 0.0 { q.best_ask } else { q.best_bid };
+    (ask - q.best_bid).max(0.0) * item.count as f64
+}
+
+/// Which stacks get a sell offer (with its price) and which are instasold.
+/// Offers go to the stacks that would lose the most by instaselling.
+pub fn plan_sells(
+    mut items: Vec<InvItem>,
+    quotes: &HashMap<String, Quote>,
+    free_slots: usize,
+    own_top_sell_tags: &[String],
+) -> (Vec<(InvItem, f64)>, Vec<InvItem>) {
+    items.sort_by(|a, b| {
+        let la = instasell_loss(a, &quotes[&a.tag]);
+        let lb = instasell_loss(b, &quotes[&b.tag]);
+        lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut offers = Vec::new();
+    let mut insta = Vec::new();
+    for it in items {
+        let q = quotes[&it.tag];
+        let price = sell_offer_price(&q, own_top_sell_tags.contains(&it.tag));
+        match price {
+            Some(p) if offers.len() < free_slots => offers.push((it, p)),
+            _ => insta.push(it),
+        }
+    }
+    (offers, insta)
+}
+
+/// Whether "Sell Inventory Now" is reasonable for the leftovers: refused when
+/// one of them would sell far under its offer price for a lot of coins.
+pub fn instasell_ok(leftover: &[InvItem], quotes: &HashMap<String, Quote>) -> Result<(), String> {
+    for it in leftover {
+        let q = quotes[&it.tag];
+        if q.best_ask > 0.0
+            && q.best_bid < INSTASELL_GUARD_RATIO * q.best_ask
+            && instasell_loss(it, &q) > INSTASELL_GUARD_LOSS
+        {
+            return Err(format!(
+                "{} x{} would instasell at {:.1} against offers at {:.1}",
+                it.name, it.count, q.best_bid, q.best_ask
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Number of inventory slots (9..=44) holding a bazaar product.
+pub fn bazaar_stack_count(inventory_json: &str, is_product: impl Fn(&str) -> bool) -> usize {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(inventory_json) else {
+        return 0;
+    };
+    v.get("slots")
+        .and_then(|s| s.as_array())
+        .map(|slots| {
+            slots
+                .iter()
+                .skip(9)
+                .take(36)
+                .filter_map(|s| s.get("tag").and_then(|t| t.as_str()))
+                .filter(|t| is_product(t))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+// ── Before a break ──────────────────────────────────────────────────────────
+
+/// One last look at the orders window before a rest break: collects what has
+/// filled and refreshes the order list the web panel shows during the break.
+/// Waits at most 25 s; skipped when bazaar flips are off (the bot then never
+/// touches the orders window on its own).
+pub async fn pre_break_refresh(queue: &CommandQueue) {
+    if !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || !IN_GAME.load(Ordering::Relaxed) {
+        return;
+    }
+    info!("[BzCleanup] Refreshing bazaar orders before the break");
+    let done = run_cmd(
+        queue,
+        CommandType::ManageOrders {
+            cancel_open: false,
+            target_item: None,
+        },
+        Duration::from_secs(25),
+    )
+    .await;
+    if !done {
+        warn!("[BzCleanup] Pre-break order refresh did not finish in 25 s");
+    }
+}
+
+// ── Inventory watch ─────────────────────────────────────────────────────────
+
+/// Background loop: when more than [`MAX_BAZAAR_STACKS`] inventory slots hold
+/// bazaar items on two checks 30 s apart (so freshly claimed items get the
+/// normal sell offer first), instasell them with "Sell Inventory Now".
+/// Waits while the bot is busy, during the login cleanup and before the bot
+/// is in game. The product list is refreshed hourly; prices only when selling.
+pub async fn inventory_watch(
+    queue: CommandQueue,
+    inventory: impl Fn() -> Option<String>,
+    idle: impl Fn() -> bool,
+) {
+    let Some(client) = http() else { return };
+    let mut products: std::collections::HashSet<String> = Default::default();
+    let mut products_at: Option<Instant> = None;
+    let mut over_since: Option<Instant> = None;
+    let mut cooldown_until = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        if !IN_GAME.load(Ordering::Relaxed) || is_active() || Instant::now() < cooldown_until {
+            over_since = None;
+            continue;
+        }
+        if products_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            if let Some(q) = fetch_quotes(&client).await {
+                products = q.into_keys().collect();
+                products_at = Some(Instant::now());
+            }
+        }
+        if products.is_empty() {
+            continue;
+        }
+        let Some(inv) = inventory() else { continue };
+        let stacks = bazaar_stack_count(&inv, |t| products.contains(t));
+        if stacks <= MAX_BAZAAR_STACKS {
+            over_since = None;
+            continue;
+        }
+        let first = *over_since.get_or_insert_with(Instant::now);
+        if first.elapsed() < Duration::from_secs(25) || !idle() || !queue.is_empty() {
+            continue;
+        }
+        // Fresh prices for the guard against thin books.
+        let Some(quotes) = fetch_quotes(&client).await else { continue };
+        let items = bazaar_items_in_inventory(&inv, &quotes);
+        if let Err(why) = instasell_ok(&items, &quotes) {
+            warn!("[BzInventory] {} bazaar stacks, but not instaselling: {}", stacks, why);
+            cooldown_until = Instant::now() + Duration::from_secs(600);
+            over_since = None;
+            continue;
+        }
+        let worth: f64 = items
+            .iter()
+            .map(|i| quotes[&i.tag].best_bid * i.count as f64)
+            .sum();
+        info!(
+            "[BzInventory] {} bazaar stacks in the inventory (max {}) — instaselling for about {:.2}M: {}",
+            stacks,
+            MAX_BAZAAR_STACKS,
+            worth / 1e6,
+            items
+                .iter()
+                .map(|i| format!("{} x{}", i.name, i.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        run_cmd(&queue, CommandType::SellInventoryBz, Duration::from_secs(45)).await;
+        cooldown_until = Instant::now() + Duration::from_secs(90);
+        over_since = None;
+    }
+}
+
+// ── The run ─────────────────────────────────────────────────────────────────
+
+/// Enqueue a command and wait until the queue has finished it. Interruptible:
+/// a huge AH flip (Critical) takes over at once; the step it cut short is
+/// then simply not done (an unsold stack ends up in the instasell).
+async fn run_cmd(queue: &CommandQueue, cmd: CommandType, timeout: Duration) -> bool {
+    let id = queue.enqueue(cmd, CommandPriority::High, true);
+    let deadline = Instant::now() + timeout;
+    while queue.contains_command_id(&id) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    true
+}
+
+/// Open the orders window (collect-only pass) and wait for its snapshot.
+async fn visit_orders(queue: &CommandQueue) -> Option<(Vec<IngameOrder>, usize)> {
+    let before = snapshot().0;
+    run_cmd(
+        queue,
+        CommandType::ManageOrders {
+            cancel_open: false,
+            target_item: None,
+        },
+        Duration::from_secs(45),
+    )
+    .await;
+    let (seq, orders, claimable) = snapshot();
+    (seq != before).then_some((orders, claimable))
+}
+
+/// The whole cleanup. `inventory` returns the cached inventory JSON, `say`
+/// prints a line to the console / web panel chat.
+pub async fn run(
+    queue: CommandQueue,
+    tracker: std::sync::Arc<BazaarOrderTracker>,
+    inventory: impl Fn() -> Option<String>,
+    say: impl Fn(String),
+) {
+    let started = Instant::now();
+    info!("[BzCleanup] Login bazaar cleanup started — AH flips wait unless huge");
+    say("§f[§4BAF§f]: §e[Bazaar] Login cleanup: collecting, re-pricing, selling...".into());
+    let result = run_inner(&queue, &tracker, &inventory, &say).await;
+    end();
+    match result {
+        Ok(summary) => {
+            info!(
+                "[BzCleanup] Done in {}s — {}",
+                started.elapsed().as_secs(),
+                summary
+            );
+            say(format!("§f[§4BAF§f]: §a[Bazaar] Login cleanup done — {}", summary));
+        }
+        Err(e) => {
+            warn!(
+                "[BzCleanup] Stopped after {}s: {} — AH flips resume",
+                started.elapsed().as_secs(),
+                e
+            );
+            say(format!("§f[§4BAF§f]: §c[Bazaar] Login cleanup stopped: {}", e));
+        }
+    }
+}
+
+async fn run_inner(
+    queue: &CommandQueue,
+    tracker: &BazaarOrderTracker,
+    inventory: &impl Fn() -> Option<String>,
+    say: &impl Fn(String),
+) -> Result<String, String> {
+    let client = http().ok_or("no HTTP client")?;
+    // Prices and names load while the orders are being collected.
+    let quotes_task = {
+        let c = client.clone();
+        tokio::spawn(async move { fetch_quotes(&c).await })
+    };
+    let names_task = {
+        let c = client.clone();
+        tokio::spawn(async move { fetch_bazaar_names(&c).await })
+    };
+
+    // 1. Collect filled orders. Each pass claims one; stop once nothing is
+    //    claimable or two passes in a row change nothing (e.g. buy orders
+    //    that need inventory space we do not have).
+    let mut orders = Vec::new();
+    let mut last_claimable = usize::MAX;
+    let mut stuck = 0;
+    for _ in 0..25 {
+        if !is_active() {
+            return Err("time limit reached while collecting".into());
+        }
+        let Some((o, claimable)) = visit_orders(queue).await else {
+            stuck += 1;
+            if stuck >= 2 {
+                break;
+            }
+            continue;
+        };
+        orders = o;
+        if claimable == 0 {
+            break;
+        }
+        if claimable >= last_claimable {
+            stuck += 1;
+            if stuck >= 2 {
+                break;
+            }
+        } else {
+            stuck = 0;
+        }
+        last_claimable = claimable;
+    }
+    if orders.is_empty() {
+        // Nothing open, or the window could not be read: use the latest read.
+        orders = snapshot().1;
+    }
+
+    // 2. Prices, and IDs for the open orders.
+    let quotes = quotes_task
+        .await
+        .ok()
+        .flatten()
+        .ok_or("Hypixel bazaar prices unavailable")?;
+    let names = names_task.await.unwrap_or_default();
+    let mut tag_of: HashMap<String, Option<String>> = HashMap::new();
+    for (name, ..) in &orders {
+        let key = norm(name);
+        if tag_of.contains_key(&key) {
+            continue;
+        }
+        let tag = match names.get(&key) {
+            Some(t) if quotes.contains_key(t) => Some(t.clone()),
+            _ => search_tag(&client, name, &quotes).await,
+        };
+        if tag.is_none() {
+            warn!("[BzCleanup] No bazaar ID for order item \"{}\" — leaving it", name);
+        }
+        tag_of.insert(key, tag);
+    }
+
+    // 3. Cancel orders that lost the top spot.
+    let mut cancelled = 0;
+    let mut own_top_sell_tags = Vec::new();
+    for (name, is_buy, amount, price) in &orders {
+        if !is_active() {
+            return Err("time limit reached while cancelling".into());
+        }
+        let Some(tag) = tag_of.get(&norm(name)).cloned().flatten() else {
+            continue;
+        };
+        let q = quotes[&tag];
+        if !is_undercut(*is_buy, *price, &q) {
+            if !is_buy {
+                own_top_sell_tags.push(tag);
+            }
+            continue;
+        }
+        let best = if *is_buy { q.best_bid } else { q.best_ask };
+        info!(
+            "[BzCleanup] Cancelling {} {} x{} @ {:.1} — best is now {:.1}",
+            if *is_buy { "BUY" } else { "SELL" },
+            name,
+            amount,
+            price,
+            best
+        );
+        tracker.mark_cancelling(name, *is_buy);
+        let ok = run_cmd(
+            queue,
+            CommandType::ManageOrders {
+                cancel_open: true,
+                target_item: Some(BazaarOrderTarget {
+                    item_name: name.clone(),
+                    is_buy: *is_buy,
+                    price_per_unit: Some(*price),
+                }),
+            },
+            Duration::from_secs(45),
+        )
+        .await;
+        if ok {
+            cancelled += 1;
+        }
+    }
+
+    // 4. Sell what is in the inventory now: offers first, the rest instantly.
+    tokio::time::sleep(Duration::from_secs(2)).await; // let cancelled items arrive
+    let inv = inventory().ok_or("inventory not available")?;
+    let items = bazaar_items_in_inventory(&inv, &quotes);
+    let limit = crate::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
+    let open_now = orders.len().saturating_sub(cancelled);
+    let free_slots = limit.saturating_sub(open_now);
+    let (offers, insta) = plan_sells(items, &quotes, free_slots, &own_top_sell_tags);
+    let mut placed = 0;
+    for (it, price) in &offers {
+        if !is_active() {
+            return Err("time limit reached while placing sell offers".into());
+        }
+        info!(
+            "[BzCleanup] Sell offer {} x{} @ {:.1}",
+            it.name, it.count, price
+        );
+        if run_cmd(
+            queue,
+            CommandType::BazaarSellOrder {
+                item_name: it.name.clone(),
+                item_tag: Some(it.tag.clone()),
+                amount: it.count,
+                price_per_unit: *price,
+            },
+            Duration::from_secs(45),
+        )
+        .await
+        {
+            placed += 1;
+        }
+    }
+    let mut instasold = 0;
+    if !insta.is_empty() {
+        match instasell_ok(&insta, &quotes) {
+            Ok(()) => {
+                let worth: f64 = insta
+                    .iter()
+                    .map(|i| quotes[&i.tag].best_bid * i.count as f64)
+                    .sum();
+                info!(
+                    "[BzCleanup] Instaselling {} stack(s) for about {:.1}M: {}",
+                    insta.len(),
+                    worth / 1e6,
+                    insta
+                        .iter()
+                        .map(|i| format!("{} x{}", i.name, i.count))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                if run_cmd(queue, CommandType::SellInventoryBz, Duration::from_secs(45)).await {
+                    instasold = insta.len();
+                }
+            }
+            Err(why) => {
+                warn!("[BzCleanup] Not instaselling: {}", why);
+                say(format!("§f[§4BAF§f]: §e[Bazaar] Kept leftovers: {}", why));
+            }
+        }
+    }
+    Ok(format!(
+        "{} order(s) seen, {} cancelled (undercut/outbid), {} sell offer(s) placed, {} stack(s) instasold",
+        orders.len(),
+        cancelled,
+        placed,
+        instasold
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(bid: f64, ask: f64) -> Quote {
+        Quote {
+            best_bid: bid,
+            best_ask: ask,
+        }
+    }
+
+    #[test]
+    fn undercut_and_outbid_are_detected() {
+        let book = q(100.0, 120.0);
+        assert!(is_undercut(false, 125.0, &book), "sell above best offer");
+        assert!(!is_undercut(false, 120.0, &book), "we are the best offer");
+        assert!(is_undercut(true, 90.0, &book), "buy below best bid");
+        assert!(!is_undercut(true, 100.0, &book), "we are the best bid");
+        assert!(!is_undercut(false, 125.0, &q(100.0, 0.0)), "no offers at all");
+    }
+
+    #[test]
+    fn sell_price_is_one_tick_under_or_level_with_own_top() {
+        assert_eq!(sell_offer_price(&q(100.0, 120.0), false), Some(119.9));
+        assert_eq!(sell_offer_price(&q(100.0, 120.0), true), Some(120.0));
+        assert_eq!(sell_offer_price(&q(100.0, 100.1), false), None, "no gap left");
+        assert_eq!(sell_offer_price(&q(100.0, 0.0), false), None);
+    }
+
+    #[test]
+    fn widest_spread_gets_the_offer_slot() {
+        let quotes: HashMap<String, Quote> = [
+            ("A".to_string(), q(90.0, 100.0)), // loss 10 x 64 = 640
+            ("B".to_string(), q(1000.0, 2000.0)), // loss 1000 x 1
+        ]
+        .into_iter()
+        .collect();
+        let items = vec![
+            InvItem { tag: "A".into(), name: "A".into(), count: 64 },
+            InvItem { tag: "B".into(), name: "B".into(), count: 1 },
+        ];
+        let (offers, insta) = plan_sells(items, &quotes, 1, &[]);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].0.tag, "B");
+        assert_eq!(insta[0].tag, "A");
+    }
+
+    #[test]
+    fn instasell_guard_blocks_only_big_thin_books() {
+        let quotes: HashMap<String, Quote> = [
+            ("THIN".to_string(), q(1_000_000.0, 5_000_000.0)),
+            ("OK".to_string(), q(90.0, 100.0)),
+        ]
+        .into_iter()
+        .collect();
+        let thin = InvItem { tag: "THIN".into(), name: "Thin".into(), count: 1 };
+        let ok = InvItem { tag: "OK".into(), name: "Ok".into(), count: 64 };
+        assert!(instasell_ok(&[ok.clone()], &quotes).is_ok());
+        assert!(instasell_ok(&[ok, thin], &quotes).is_err());
+    }
+
+    #[test]
+    fn inventory_stacks_merge_per_tag_and_skip_non_bazaar() {
+        let quotes: HashMap<String, Quote> =
+            [("TREASURITE".to_string(), q(1.0, 2.0))].into_iter().collect();
+        let mut slots = vec![serde_json::Value::Null; 45];
+        slots[10] = serde_json::json!({"tag":"TREASURITE","count":64,"displayName":"§aTreasurite"});
+        slots[11] = serde_json::json!({"tag":"TREASURITE","count":10,"displayName":"§aTreasurite"});
+        slots[12] = serde_json::json!({"tag":"HYPERION","count":1,"displayName":"Hyperion"});
+        slots[5] = serde_json::json!({"tag":"TREASURITE","count":5}); // armor slot, ignored
+        let inv = serde_json::json!({ "slots": slots }).to_string();
+        let items = bazaar_items_in_inventory(&inv, &quotes);
+        assert_eq!(
+            items,
+            vec![InvItem { tag: "TREASURITE".into(), name: "Treasurite".into(), count: 74 }]
+        );
+    }
+
+    #[test]
+    fn stack_count_counts_bazaar_slots_only() {
+        let mut slots = vec![serde_json::Value::Null; 45];
+        slots[9] = serde_json::json!({"tag":"TREASURITE","count":64});
+        slots[10] = serde_json::json!({"tag":"TREASURITE","count":64});
+        slots[20] = serde_json::json!({"tag":"HYPERION","count":1});
+        slots[44] = serde_json::json!({"tag":"RUSTY_COIN","count":3});
+        slots[2] = serde_json::json!({"tag":"RUSTY_COIN","count":3}); // armor/crafting, ignored
+        let inv = serde_json::json!({ "slots": slots }).to_string();
+        assert_eq!(bazaar_stack_count(&inv, |t| t != "HYPERION"), 3);
+    }
+
+    #[test]
+    fn huge_flips_pass_while_active() {
+        begin();
+        assert!(!allows_ah_flip(30_000_000, 25_000_000, 30_000_000));
+        assert!(allows_ah_flip(1_000_000_000, 800_000_000, 30_000_000));
+        end();
+        assert!(allows_ah_flip(30_000_000, 25_000_000, 30_000_000));
+    }
+}

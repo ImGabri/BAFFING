@@ -2125,6 +2125,10 @@ const CONFIG_SCHEMA = [
      help:'How long an order may sit unfilled per million coins of value before it is cancelled.'},
     {key:'bazaar_tax_rate', group:'bazaar', type:'float', label:'Sell tax rate (%)', min:0, max:5, step:0.05,
      help:'Hypixel charges 1.25%. The maxed Bazaar Flipper perk from the Community Shop lowers it to 1.0.'},
+    {key:'startup_bazaar_cleanup', group:'bazaar', type:'bool', label:'Login bazaar cleanup',
+     help:'After each login: collect filled orders, cancel undercut/outbid ones, re-offer bazaar items at the top price, instasell the rest, before AH flips start (3 min cap).'},
+    {key:'startup_cleanup_huge_flip_profit', group:'bazaar', type:'number', label:'Huge flip profit during cleanup', min:0,
+     help:'AH flips with at least this expected profit are still bought during the login cleanup.'},
 
     // ── Coflnet ──
     {key:'websocket_url', group:'cofl', type:'text', label:'Coflnet websocket URL', wide:true,

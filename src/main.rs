@@ -766,6 +766,21 @@ async fn main() -> Result<()> {
     // existing orders.  The web panel can still toggle these at runtime.
     let enable_ah_flips = Arc::new(AtomicBool::new(config.enable_ah_flips));
     let enable_bazaar_flips = Arc::new(AtomicBool::new(config.enable_bazaar_flips));
+    frikadellen_baf::bazaar_cleanup::ENABLED.store(config.startup_bazaar_cleanup, Ordering::Relaxed);
+    frikadellen_baf::bazaar_cleanup::HUGE_FLIP_PROFIT
+        .store(config.startup_cleanup_huge_flip_profit, Ordering::Relaxed);
+    {
+        // Mirror the live bazaar switch for the cleanup module (the panel and
+        // backend toggle the Arc).
+        let flag = enable_bazaar_flips.clone();
+        tokio::spawn(async move {
+            loop {
+                frikadellen_baf::bazaar_cleanup::BAZAAR_FLIPS_ON
+                    .store(flag.load(Ordering::Relaxed), Ordering::Relaxed);
+                sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
     // Transient pause flag flipped by the web panel's Disconnect button.
     // When true the COFL WS event loop below drops incoming flips instead
     // of queueing them.  Cleared by the Connect button (or process restart).
@@ -2162,7 +2177,9 @@ async fn main() -> Result<()> {
                     // the startup pass is skipped entirely and the user's open orders
                     // are still in-game — clearing the tracker would wrongly empty the
                     // web panel, so we keep whatever the tracker already holds.
-                    if enable_bazaar_flips_events.load(Ordering::Relaxed) {
+                    // (On 2026-12-20 the startup pass was deferred by the AH flip
+                    // window, cancelled nothing, and this still wiped 16 live orders.)
+                    if enable_bazaar_flips_events.load(Ordering::Relaxed) && orders_cancelled > 0 {
                         let removed = bazaar_tracker_events.clear_all_orders();
                         if removed > 0 {
                             info!(
@@ -2173,6 +2190,44 @@ async fn main() -> Result<()> {
                     }
                     // Also clear the auction slot blocked flag on startup
                     bot_client_clone.clear_auction_slot_blocked();
+                    frikadellen_baf::bazaar_cleanup::IN_GAME.store(true, Ordering::Relaxed);
+                    // Never more than 2 bazaar stacks in the inventory (spawned once).
+                    {
+                        static WATCH_STARTED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WATCH_STARTED.swap(true, Ordering::Relaxed) {
+                            let queue = command_queue_clone.clone();
+                            let bot_inv = bot_client_clone.clone();
+                            let bot_idle = bot_client_clone.clone();
+                            tokio::spawn(frikadellen_baf::bazaar_cleanup::inventory_watch(
+                                queue,
+                                move || bot_inv.get_cached_inventory_json(),
+                                move || {
+                                    bot_idle.state().allows_commands()
+                                        && !bot_idle.is_startup_in_progress()
+                                },
+                            ));
+                        }
+                    }
+                    // Login bazaar cleanup (armed by the startup workflow).
+                    if frikadellen_baf::bazaar_cleanup::is_active() {
+                        let queue = command_queue_clone.clone();
+                        let tracker = bazaar_tracker_events.clone();
+                        let bot_inv = bot_client_clone.clone();
+                        let chat = chat_tx_events.clone();
+                        tokio::spawn(async move {
+                            frikadellen_baf::bazaar_cleanup::run(
+                                queue,
+                                tracker,
+                                move || bot_inv.get_cached_inventory_json(),
+                                move |msg: String| {
+                                    print_mc_chat(&msg);
+                                    let _ = chat.send(msg);
+                                },
+                            )
+                            .await;
+                        });
+                    }
                     // Upload scoreboard to COFL (with real data matching TypeScript runStartupWorkflow)
                     {
                         let scoreboard_lines = bot_client_clone.get_scoreboard_lines();
@@ -3243,6 +3298,7 @@ async fn main() -> Result<()> {
                     claimable,
                 } => {
                     bazaar_tracker_events.note_scan(claimable);
+                    frikadellen_baf::bazaar_cleanup::note_snapshot(&ingame_orders, claimable);
                     let open_buys = ingame_orders.iter().filter(|o| o.1).count();
                     frikadellen_baf::webhook::digest_order_status(
                         open_buys,
@@ -3390,6 +3446,20 @@ async fn main() -> Result<()> {
                     // state can briefly be Idle between queued startup commands,
                     // so checking is_startup_in_progress() covers that gap.
                     if bot_client_for_ws.is_startup_in_progress() {
+                        flip_diag_ws.record_drop(
+                            frikadellen_baf::state::FlipDropReason::StartupInProgress,
+                            &flip.item_name,
+                        );
+                        continue;
+                    }
+
+                    // Login bazaar cleanup: only huge flips are bought meanwhile.
+                    if !frikadellen_baf::bazaar_cleanup::allows_ah_flip_now(flip.target, flip.starting_bid) {
+                        info!(
+                            "[BzCleanup] Skipping AH flip during login cleanup (not huge): {} (~{:.1}M profit)",
+                            flip.item_name,
+                            frikadellen_baf::bazaar_cleanup::expected_flip_profit(flip.target, flip.starting_bid) as f64 / 1e6
+                        );
                         flip_diag_ws.record_drop(
                             frikadellen_baf::state::FlipDropReason::StartupInProgress,
                             &flip.item_name,
@@ -3568,6 +3638,15 @@ async fn main() -> Result<()> {
                         }
                     }
 
+                    // The login bazaar cleanup places its own orders; Coflnet
+                    // recommends again afterwards.
+                    if frikadellen_baf::bazaar_cleanup::is_active() {
+                        debug!(
+                            "Bazaar flip skipped during login cleanup: {}",
+                            bazaar_flip.item_name
+                        );
+                        continue;
+                    }
                     // Skip if bazaar flips are paused due to incoming AH flip (matching bazaarFlipPauser.ts)
                     if bazaar_flips_paused_ws.load(Ordering::Relaxed) {
                         debug!(
@@ -4919,9 +4998,12 @@ async fn main() -> Result<()> {
 
                 // During AH pause, drop incoming bazaar buy orders and defer
                 // ManageOrders — they will be re-queued when bazaar flips resume.
+                // The login bazaar cleanup must run even while AH flips arrive
+                // (it already holds back all but huge ones).
                 if should_drop_bazaar_command_during_ah_pause(
                     &cmd.command_type,
-                    bazaar_flips_paused_proc.load(Ordering::Relaxed),
+                    bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                        && !frikadellen_baf::bazaar_cleanup::is_active(),
                     bot_client_clone.is_inventory_full(),
                 ) {
                     if matches!(

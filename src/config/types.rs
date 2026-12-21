@@ -266,6 +266,17 @@ pub struct Config {
     #[serde(default = "default_new_item_lbin_undercut_percent")]
     pub new_item_lbin_undercut_percent: f64,
 
+    /// After each login (rest break or night), tidy the bazaar before AH
+    /// flips start: collect filled orders, cancel undercut sell offers and
+    /// outbid buy orders, re-offer the inventory's bazaar items at the top of
+    /// the book and instasell the rest. Only with bazaar flips enabled.
+    #[serde(default = "default_true")]
+    pub startup_bazaar_cleanup: bool,
+    /// AH flips with at least this expected profit are still bought during
+    /// that cleanup (which then carries on).
+    #[serde(default = "default_startup_cleanup_huge_flip_profit")]
+    pub startup_cleanup_huge_flip_profit: u64,
+
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
     /// both "Claim All" and the blind slot sweep happily collect their coins
@@ -633,6 +644,10 @@ fn default_new_item_lbin_undercut_percent() -> f64 {
     5.0
 }
 
+fn default_startup_cleanup_huge_flip_profit() -> u64 {
+    30_000_000
+}
+
 fn default_max_items_in_inventory() -> u64 {
     12
 }
@@ -717,6 +732,8 @@ impl Default for Config {
             new_item_lbin_relist: true,
             new_item_max_age_days: default_new_item_max_age_days(),
             new_item_lbin_undercut_percent: default_new_item_lbin_undercut_percent(),
+            startup_bazaar_cleanup: true,
+            startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             auto_cookie: 0,

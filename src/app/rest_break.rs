@@ -91,6 +91,12 @@ pub(crate) async fn take_rest_break_and_restart(
     // the fresh process waits out the remaining break offline, with the web
     // panel still up, before it reconnects.
     flip_intake_paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Last look at the bazaar orders (collect fills, keep the web panel's
+    // order list current during the break). Not before maintenance: the
+    // server may already be going down.
+    if !maintenance {
+        frikadellen_baf::bazaar_cleanup::pre_break_refresh(command_queue).await;
+    }
     macro_paused.store(true, std::sync::atomic::Ordering::Relaxed);
     command_queue.clear();
 
