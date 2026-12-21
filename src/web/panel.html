@@ -2169,8 +2169,10 @@ const CONFIG_SCHEMA = [
      help:'Upper limit for one buy order.'},
     {key:'bazaar_buy_skip_items', group:'bazaar', type:'list', label:'Buy: never buy these', wide:true,
      help:'Product ids (REFINED_TUNGSTEN) or item names. Attribute shards and essences are always skipped.'},
+    {key:'bazaar_max_inventory_stacks', group:'bazaar', type:'number', label:'Max bazaar stacks in inventory', min:0, step:1,
+     help:'At this many inventory slots of bazaar items the bot stops placing buy orders and puts the stacks up for sale after 2 minutes instead of 10. 0 = no cap.'},
     {key:'bazaar_instasell_leftovers', group:'bazaar', type:'bool', label:'Instasell bazaar leftovers',
-     help:'Use "Sell Inventory Now" for bazaar items without a sell offer (login cleanup, and more than 2 bazaar stacks in the inventory). It sells EVERY bazaar-sellable item, shards and books included. Off by default.'},
+     help:'Use "Sell Inventory Now" for bazaar items without a sell offer (login cleanup, and more bazaar stacks in the inventory than the max). It sells EVERY bazaar-sellable item, shards and books included. Off by default.'},
 
     // ── Coflnet ──
     {key:'websocket_url', group:'cofl', type:'text', label:'Coflnet websocket URL', wide:true,

@@ -295,12 +295,18 @@ pub struct Config {
     #[serde(default = "default_startup_cleanup_huge_flip_profit")]
     pub startup_cleanup_huge_flip_profit: u64,
     /// Use Hypixel's "Sell Inventory Now" for bazaar leftovers: in the login
-    /// cleanup (items without a free order slot) and whenever more than 2
-    /// inventory slots hold bazaar items. Off by default: that button sells
+    /// cleanup (items without a free order slot) and whenever more than
+    /// `bazaar_max_inventory_stacks` inventory slots hold bazaar items. Off by default: that button sells
     /// EVERY bazaar-sellable item, and on 2026-12-21 it sold 15 Packmaster
     /// Shards (cost 45.1M) for 34.5M along with the 4 rubies it was meant for.
     #[serde(default)]
     pub bazaar_instasell_leftovers: bool,
+
+    /// Inventory slots of bazaar items at which the bot stops placing BUY
+    /// orders and lists the stacks it holds after 2 minutes instead of 10
+    /// (the user's rule, 2026-12-21: at most 6). 0 = no cap.
+    #[serde(default = "default_bazaar_max_inventory_stacks")]
+    pub bazaar_max_inventory_stacks: usize,
 
     /// Bazaar BUY gates, checked against live bazaar prices before a Coflnet
     /// buy recommendation is placed (see src/bazaar_gates.rs and
@@ -725,6 +731,10 @@ fn frikadellen_default_bz_skip_items() -> Vec<String> {
     crate::bazaar_gates::default_skip_items()
 }
 
+fn default_bazaar_max_inventory_stacks() -> usize {
+    6
+}
+
 fn default_startup_cleanup_huge_flip_profit() -> u64 {
     // 0 = AH flips are never held for the login cleanup (2026-12-21 research:
     // holding cost 7-18M/week; the cleanup's clicks give way to buys anyway).
@@ -820,6 +830,7 @@ impl Default for Config {
             startup_bazaar_cleanup: true,
             startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
             bazaar_instasell_leftovers: false,
+            bazaar_max_inventory_stacks: default_bazaar_max_inventory_stacks(),
             bazaar_buy_min_margin_percent: default_bz_min_margin(),
             bazaar_buy_max_margin_percent: default_bz_max_margin(),
             bazaar_buy_min_turnover_per_hour: default_bz_min_turnover(),

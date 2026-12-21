@@ -23,7 +23,7 @@
 //! never hold AH flips back for long.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
@@ -56,9 +56,22 @@ pub static BAZAAR_FLIPS_ON: AtomicBool = AtomicBool::new(false);
 /// Set once the startup workflow has finished, i.e. the bot is in SkyBlock.
 /// A rest break restarts the process, which resets it.
 pub static IN_GAME: AtomicBool = AtomicBool::new(false);
-/// Bazaar stacks (inventory slots) allowed before the inventory watch
-/// instasells them (the user's rule, 2026-12-21: never more than 2).
-pub const MAX_BAZAAR_STACKS: usize = 2;
+/// Inventory slots of bazaar items at which BUY orders stop and the held
+/// stacks are put up for sale sooner (config `bazaar_max_inventory_stacks`;
+/// the user's rule, 2026-12-21: at most 6). 0 = no cap.
+pub static MAX_INVENTORY_STACKS: AtomicUsize = AtomicUsize::new(6);
+
+/// Inventory slots holding bazaar products, when that is at or above
+/// [`MAX_INVENTORY_STACKS`]. None below the cap, with the cap off, without an
+/// inventory, or before the bazaar product list has loaded.
+pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
+    let cap = MAX_INVENTORY_STACKS.load(Ordering::Relaxed);
+    if cap == 0 {
+        return None;
+    }
+    let stacks = bazaar_stack_count(inventory_json?, |t| crate::bazaar_market::quote_by_tag(t).is_some());
+    (stacks >= cap).then_some(stacks)
+}
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STARTED_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -508,7 +521,7 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
 
 // ── Inventory watch ─────────────────────────────────────────────────────────
 
-/// Background loop: when more than [`MAX_BAZAAR_STACKS`] inventory slots hold
+/// Background loop: when more than [`MAX_INVENTORY_STACKS`] inventory slots hold
 /// bazaar items on two checks 30 s apart (so freshly claimed items get the
 /// normal sell offer first), instasell them with "Sell Inventory Now".
 /// Waits while the bot is busy, during the login cleanup and before the bot
@@ -540,7 +553,7 @@ pub async fn inventory_watch(
         }
         let Some(inv) = inventory() else { continue };
         let stacks = bazaar_stack_count(&inv, |t| products.contains(t));
-        if stacks <= MAX_BAZAAR_STACKS {
+        if stacks <= MAX_INVENTORY_STACKS.load(Ordering::Relaxed).max(1) {
             over_since = None;
             continue;
         }
@@ -564,7 +577,7 @@ pub async fn inventory_watch(
         info!(
             "[BzInventory] {} bazaar stacks in the inventory (max {}) — instaselling for about {:.2}M: {}",
             stacks,
-            MAX_BAZAAR_STACKS,
+            MAX_INVENTORY_STACKS.load(Ordering::Relaxed),
             worth / 1e6,
             items
                 .iter()
@@ -581,13 +594,18 @@ pub async fn inventory_watch(
 /// How long a bazaar stack may sit in the inventory without a sell offer
 /// before the bot lists it itself.
 const LIST_AFTER: Duration = Duration::from_secs(600);
+/// The same at the stack cap ([`MAX_INVENTORY_STACKS`]): Coflnet normally
+/// recommends the sell within a minute, so 2 minutes still leaves it first go.
+const LIST_AFTER_AT_CAP: Duration = Duration::from_secs(120);
 
 /// Keep bazaar leftovers out of the inventory without instaselling: a bazaar
-/// stack that has sat in the inventory for 10 minutes (Coflnet usually
-/// recommends the sell within one) gets a sell offer at the lowest offer −0.1,
-/// never below `sell_floor`, one item per minute while the bot is idle and
-/// outside the AH flip window. Such an item had no exit through Coflnet, so
-/// its BUYs are blocked for 24 h (`bazaar_gates::block_no_exit`).
+/// stack that has sat in the inventory for 10 minutes (2 at the stack cap)
+/// gets a sell offer at the lowest offer −0.1, never below `sell_floor` (the
+/// offer then waits above the market instead of in the inventory). One item
+/// per minute, every 20 s at the cap, while the bot is idle and outside the
+/// AH flip window. An item that waited the full 10 minutes had no exit
+/// through Coflnet, so its BUYs are blocked for 24 h
+/// (`bazaar_gates::block_no_exit`).
 pub async fn inventory_lister(
     queue: CommandQueue,
     inventory: impl Fn() -> Option<String>,
@@ -596,14 +614,14 @@ pub async fn inventory_lister(
     free_order_slots: impl Fn() -> usize,
 ) {
     let mut first_seen: HashMap<String, Instant> = HashMap::new();
-    let mut kept_logged: HashMap<String, Instant> = HashMap::new();
+    let mut last_listed = Instant::now();
     loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
         if !IN_GAME.load(Ordering::Relaxed) || !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || is_active() {
             continue;
         }
+        let Some(inv) = inventory() else { continue };
         let quotes: HashMap<String, Quote> = {
-            let Some(inv) = inventory() else { continue };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&inv) else { continue };
             let tags: Vec<String> = v
                 .get("slots")
@@ -623,43 +641,51 @@ pub async fn inventory_lister(
                 })
                 .collect()
         };
-        let Some(inv) = inventory() else { continue };
         let items = bazaar_items_in_inventory(&inv, &quotes);
         first_seen.retain(|tag, _| items.iter().any(|i| &i.tag == tag));
         let now = Instant::now();
         for it in &items {
             first_seen.entry(it.tag.clone()).or_insert(now);
         }
+        let at_cap = at_stack_cap(Some(&inv)).is_some();
+        if !at_cap && last_listed.elapsed() < Duration::from_secs(60) {
+            continue;
+        }
         if in_ah_window() || !idle() || !queue.is_empty() || free_order_slots() == 0 {
             continue;
         }
+        let wait = if at_cap { LIST_AFTER_AT_CAP } else { LIST_AFTER };
         let due = items
             .iter()
-            .filter(|i| first_seen.get(&i.tag).is_some_and(|t| t.elapsed() >= LIST_AFTER))
+            .filter(|i| first_seen.get(&i.tag).is_some_and(|t| t.elapsed() >= wait))
             .max_by(|a, b| {
                 let va = quotes[&a.tag].best_ask * a.count as f64;
                 let vb = quotes[&b.tag].best_ask * b.count as f64;
                 va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
             });
         let Some(it) = due else { continue };
-        let Some(price) = sell_offer_price(&quotes[&it.tag], false) else { continue };
+        let Some(mut price) = sell_offer_price(&quotes[&it.tag], false) else { continue };
+        let mut note = String::new();
         if let Some(floor) = sell_floor(&it.name) {
             if price < floor {
-                if kept_logged.get(&it.tag).is_none_or(|t| t.elapsed() > Duration::from_secs(1800)) {
-                    info!(
-                        "[BzInventory] Keeping {} x{}: lowest offer {:.1} is under its floor {:.1} (cost after tax)",
-                        it.name.trim(), it.count, price + 0.1, floor
-                    );
-                    kept_logged.insert(it.tag.clone(), Instant::now());
-                }
-                continue;
+                note = format!(" (its floor; the lowest offer is {:.1})", price + 0.1);
+                price = floor;
             }
         }
+        let no_exit = first_seen.get(&it.tag).is_some_and(|t| t.elapsed() >= LIST_AFTER);
         info!(
-            "[BzInventory] {} x{} sat in the inventory for 10 min without a sell offer — offering at {:.1} (BUYs of it blocked 24 h)",
-            it.name.trim(), it.count, price
+            "[BzInventory] {} x{} sat in the inventory for {} min without a sell offer{} — offering at {:.1}{}{}",
+            it.name.trim(),
+            it.count,
+            first_seen.get(&it.tag).map(|t| t.elapsed().as_secs() / 60).unwrap_or(0),
+            if at_cap { " (bazaar stack cap reached)" } else { "" },
+            price,
+            note,
+            if no_exit { " (BUYs of it blocked 24 h)" } else { "" }
         );
-        crate::bazaar_gates::block_no_exit(&it.name);
+        if no_exit {
+            crate::bazaar_gates::block_no_exit(&it.name);
+        }
         run_cmd(
             &queue,
             CommandType::BazaarSellOrder {
@@ -672,6 +698,7 @@ pub async fn inventory_lister(
         )
         .await;
         first_seen.remove(&it.tag);
+        last_listed = Instant::now();
     }
 }
 
@@ -965,6 +992,32 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_cap_counts_bazaar_slots_only() {
+        let mut by_tag = HashMap::new();
+        by_tag.insert("ENCHANTED_GOLD".to_string(), crate::bazaar_market::MarketQuote::default());
+        by_tag.insert("GLACITE_JEWEL".to_string(), crate::bazaar_market::MarketQuote::default());
+        crate::bazaar_market::set_for_test(by_tag, HashMap::new());
+        let inv = |bz: usize| {
+            let mut slots = vec![serde_json::Value::Null; 45];
+            for (i, slot) in slots.iter_mut().enumerate().skip(9).take(bz) {
+                let tag = if i % 2 == 0 { "ENCHANTED_GOLD" } else { "GLACITE_JEWEL" };
+                *slot = serde_json::json!({"tag": tag, "count": 64});
+            }
+            // Not bazaar products: an AH flip and the SkyBlock menu.
+            slots[30] = serde_json::json!({"tag": "HYPERION", "count": 1});
+            slots[44] = serde_json::json!({"tag": "SKYBLOCK_MENU", "count": 1});
+            // Armor slots are not counted.
+            slots[5] = serde_json::json!({"tag": "ENCHANTED_GOLD", "count": 1});
+            serde_json::json!({ "slots": slots }).to_string()
+        };
+        assert_eq!(MAX_INVENTORY_STACKS.load(Ordering::Relaxed), 6);
+        assert_eq!(at_stack_cap(Some(&inv(5))), None, "5 stacks: still buying");
+        assert_eq!(at_stack_cap(Some(&inv(6))), Some(6), "6 stacks: cap reached");
+        assert_eq!(at_stack_cap(Some(&inv(9))), Some(9));
+        assert_eq!(at_stack_cap(None), None, "no inventory yet");
+    }
 
     fn q(bid: f64, ask: f64) -> Quote {
         Quote {

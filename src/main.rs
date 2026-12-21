@@ -374,9 +374,27 @@ fn gate_bazaar_buy(
     tracker: &frikadellen_baf::bazaar_tracker::BazaarOrderTracker,
     empty_slots: u8,
     unstackable: bool,
+    inventory_json: Option<String>,
     cfg: &frikadellen_baf::bazaar_gates::BuyGateConfig,
 ) -> Option<(f64, u64)> {
     use frikadellen_baf::bazaar_gates::{decide_buy, is_no_exit, BuyDecision, Exposure};
+    // The user's cap: at most `bazaar_max_inventory_stacks` (6) inventory
+    // slots of bazaar items; at the cap, sell those before buying more.
+    if let Some(stacks) = frikadellen_baf::bazaar_cleanup::at_stack_cap(inventory_json.as_deref()) {
+        static LAST_LOG: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            info!(
+                "[BzGate] Not buying bazaar flips: {} inventory slots hold bazaar items (max {}) — selling those first",
+                stacks,
+                frikadellen_baf::bazaar_cleanup::MAX_INVENTORY_STACKS.load(Ordering::Relaxed)
+            );
+            *last = Some(std::time::Instant::now());
+        } else {
+            debug!("[BzGate] Not buying {}: bazaar stack cap reached ({})", name, stacks);
+        }
+        return None;
+    }
     use frikadellen_baf::{bazaar_ledger as ledger, bazaar_market as market};
     let key = frikadellen_baf::bazaar_cleanup::norm(name).to_lowercase();
     let orders = tracker.get_orders();
@@ -946,6 +964,8 @@ async fn main() -> Result<()> {
         .store(config.bazaar_instasell_leftovers, Ordering::Relaxed);
     frikadellen_baf::bazaar_cleanup::TAX_PERCENT_BITS
         .store(config.bazaar_tax_rate.to_bits(), Ordering::Relaxed);
+    frikadellen_baf::bazaar_cleanup::MAX_INVENTORY_STACKS
+        .store(config.bazaar_max_inventory_stacks, Ordering::Relaxed);
     // Buy-order max age, sell relist age and tax for the repricing rules.
     frikadellen_baf::bazaar_pricing::configure(
         config.bazaar_buy_order_max_minutes,
@@ -3969,6 +3989,7 @@ async fn main() -> Result<()> {
                                 &bazaar_flip.item_name,
                                 bazaar_flip.item_tag.as_deref(),
                             ),
+                            bot_client_for_ws.get_cached_inventory_json(),
                             &bz_gate_cfg,
                         ) {
                             Some((price, amount)) => {
@@ -4374,6 +4395,7 @@ async fn main() -> Result<()> {
                                                 &rec.item_name,
                                                 rec.item_tag.as_deref(),
                                             ),
+                                            bot_client_for_ws.get_cached_inventory_json(),
                                             &bz_gate_cfg,
                                         ) {
                                             Some((price, amount)) => {

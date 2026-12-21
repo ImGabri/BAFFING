@@ -83,9 +83,11 @@ AH flips are not held back during the cleanup: its clicks give way to every buy,
 
 **Before each break** the bot reads the orders window once more (at most 25 seconds), collecting fills, so the web panel shows the current orders while it is offline.
 
-**At most 2 bazaar stacks in the inventory** (only with `bazaar_instasell_leftovers = true`). Whenever more than 2 inventory slots hold bazaar items for over 25 seconds while the bot is idle, it instasells them with "Sell Inventory Now". That button sells every bazaar-sellable item in the inventory, not only the counted stacks: on 2026-12-21 it also sold 15 Packmaster Shards bought for 45.1M for 34.5M. That is why it is off by default.
+**At most 6 bazaar stacks in the inventory** (`bazaar_max_inventory_stacks`). While 6 or more inventory slots hold bazaar items, the bot places no new buy orders and puts those stacks up for sale after 2 minutes instead of 10, one every 20 seconds. Sell offers already placed and buy orders already open carry on as normal.
 
-**Leftovers get sell offers, not instasells.** A bazaar stack that sits in the inventory for 10 minutes without a sell offer (Coflnet normally recommends the sell within a minute) is offered at the lowest offer − 0.1, one item per minute, while the bot is idle and outside the AH flip window. Never below the item's floor: break-even after tax while the lot is under 2 hours old, then at most 5% under cost. An item that needed this had no exit through Coflnet, so the bot doesn't buy it again for 24 hours (Packmaster Shard was bought 17 times over 4 days and never got a sell recommendation).
+With `bazaar_instasell_leftovers = true`, stacks above the cap are instasold with "Sell Inventory Now" instead. That button sells every bazaar-sellable item in the inventory, not only the counted stacks: on 2026-12-21 it also sold 15 Packmaster Shards bought for 45.1M for 34.5M. That is why it is off by default.
+
+**Leftovers get sell offers, not instasells.** A bazaar stack that sits in the inventory for 10 minutes without a sell offer (Coflnet normally recommends the sell within a minute) is offered at the lowest offer − 0.1, one item per minute, while the bot is idle and outside the AH flip window. Never below the item's floor: break-even after tax while the lot is under 2 hours old, then at most 5% under cost. If the market is below the floor, the offer goes up at the floor and waits there, instead of the stack waiting in the inventory. An item that needed this had no exit through Coflnet, so the bot doesn't buy it again for 24 hours (Packmaster Shard was bought 17 times over 4 days and never got a sell recommendation).
 
 **Buy rules** (`src/bazaar_gates.rs`). Each Coflnet buy recommendation is checked against live bazaar prices, refreshed once a minute outside the AH flip window:
 
@@ -459,7 +461,8 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage: 1.25, minus 0.125 per Bazaar Flipper level (1.125 with one level). Used for the break-even sell floor |
 | `startup_bazaar_cleanup` | bool | `true` | Run the login cleanup (collect, cancel undercut/outbid orders, re-offer, instasell the rest) before AH flips start. Only with bazaar flips on |
 | `startup_cleanup_huge_flip_profit` | integer | `0` | During the login cleanup, only AH flips with at least this expected profit are bought. `0` holds none back: the cleanup's clicks give way to buys anyway, and holding flips cost 7–18M a week in the Dec 14–21 backtest |
-| `bazaar_instasell_leftovers` | bool | `false` | Instasell bazaar leftovers with "Sell Inventory Now" (login cleanup, more than 2 bazaar stacks). It sells every bazaar-sellable item, shards and books included |
+| `bazaar_max_inventory_stacks` | integer | `6` | Inventory slots of bazaar items at which buy orders stop and the stacks are put up for sale after 2 minutes. `0` = no cap |
+| `bazaar_instasell_leftovers` | bool | `false` | Instasell bazaar leftovers with "Sell Inventory Now" (login cleanup, more bazaar stacks than the cap). It sells every bazaar-sellable item, shards and books included |
 | `bazaar_buy_min_margin_percent` | float | `2.0` | Minimum net margin after tax for a buy: (lowest offer − 0.1) × (1 − tax) ÷ buy price − 1 |
 | `bazaar_buy_max_margin_percent` | float | `40.0` | Wider margins look manipulated and are skipped |
 | `bazaar_buy_min_turnover_per_hour` | integer | `20000000` | Coins per hour the slower side of the item's book must trade |
