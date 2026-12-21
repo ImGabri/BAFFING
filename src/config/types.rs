@@ -284,6 +284,21 @@ pub struct Config {
     #[serde(default = "default_new_item_lbin_undercut_percent")]
     pub new_item_lbin_undercut_percent: f64,
 
+    /// Before listing, look up the cheapest comparable BIN (same tag,
+    /// rarity, stars, pet level) on Coflnet's public API and list at
+    /// max(Coflnet's price, that BIN − 1%), at most 10% above Coflnet's
+    /// price. Only ever raises Coflnet's price; a failed lookup keeps it.
+    #[serde(default = "default_true")]
+    pub comparable_lbin_pricing: bool,
+
+    /// When the AH is full and a fresh flip with at least this estimated
+    /// profit waits in the inventory, cancel the worst active listing
+    /// (relisted twice, at the loss floor, or a slow category unsold 12 h)
+    /// and list the flip instead. At most one swap per 5 minutes, never in
+    /// the AH flip window. 0 turns it off.
+    #[serde(default = "default_ah_slot_swap_flip_profit")]
+    pub ah_slot_swap_flip_profit: u64,
+
     /// After each login (rest break or night), tidy the bazaar before AH
     /// flips start: collect filled orders, cancel undercut sell offers and
     /// outbid buy orders, re-offer the inventory's bazaar items at the top of
@@ -698,7 +713,13 @@ fn default_auction_listing_delay_ms() -> u64 {
 }
 
 fn default_auction_duration_hours() -> u64 {
-    24
+    // 48 h: the 2-day duration fee is ~850 coins more than 24 h, a re-listing
+    // after an expiry costs a new 1–2.5% fee (7.7 expiries/day, 2026-12-15..21).
+    48
+}
+
+fn default_ah_slot_swap_flip_profit() -> u64 {
+    5_000_000
 }
 
 fn default_new_item_max_age_days() -> u64 {
@@ -827,6 +848,8 @@ impl Default for Config {
             new_item_lbin_relist: true,
             new_item_max_age_days: default_new_item_max_age_days(),
             new_item_lbin_undercut_percent: default_new_item_lbin_undercut_percent(),
+            comparable_lbin_pricing: true,
+            ah_slot_swap_flip_profit: default_ah_slot_swap_flip_profit(),
             startup_bazaar_cleanup: true,
             startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
             bazaar_instasell_leftovers: false,

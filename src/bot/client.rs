@@ -2980,6 +2980,11 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             // stayed true after the claim and every listing was dropped.
             if clean_message.starts_with("You collected")
                 && clean_message.contains("in an auction")
+            {
+                crate::ah_claims::note_collected();
+            }
+            if clean_message.starts_with("You collected")
+                && clean_message.contains("in an auction")
                 && state.auction_at_limit.swap(false, Ordering::Relaxed)
             {
                 info!("[Auction] Sold auction claimed — clearing auction-limit flag (slot freed)");
@@ -5091,6 +5096,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bot_state.write() = BotState::Selling;
         }
         CommandType::ClaimSoldItem => {
+            crate::ah_claims::note_claim_started();
             *state.claiming_purchased.write() = false;
             let uuid = state
                 .claim_sold_uuid_queue
@@ -6845,6 +6851,16 @@ async fn handle_window_interaction(
                             if lore_text.contains("maximum") || lore_text.contains("limit") {
                                 warn!("[Auction] Maximum auction count reached, going idle");
                                 state.auction_at_limit.store(true, Ordering::Relaxed);
+                                // The flip waits in the inventory: a slot swap
+                                // may make room for it (ah_slot_swap).
+                                if *state.auction_priced_count.read() <= 1 {
+                                    crate::ah_slot_swap::note_waiting(
+                                        &item_name,
+                                        *state.auction_starting_bid.read(),
+                                        *state.auction_duration_hours.read(),
+                                        state.auction_item_id.read().clone(),
+                                    );
+                                }
                                 send_raw_close(bot, window_id, &state.handlers);
                                 *state.bot_state.write() = BotState::Idle;
                                 return;

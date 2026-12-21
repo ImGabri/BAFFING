@@ -2118,7 +2118,7 @@ const CONFIG_SCHEMA = [
 
     // ── Auction House ──
     {key:'auction_duration_hours', group:'ah', type:'number', label:'Listing duration (hours)', min:1, max:48,
-      help:'How long the bot lists its own auctions for. On COFL accounts this is also pushed to COFL (/cofl set listhours), so its listings use the same duration.'},
+      help:'How long the bot lists its own auctions for. On COFL accounts this is also pushed to COFL (/cofl set listhours), so its listings use the same duration. 48 h costs about 850 coins more per listing than 24 h but saves the 1–2.5% fee of re-listing items that would have expired.'},
     {key:'auction_listing_delay_ms', group:'ah', type:'number', label:'Delay between listings (ms)', min:500,
      help:'Too low and Hypixel kicks the bot for "Sending packets too fast!" during bulk listings.'},
     {key:'new_item_lbin_relist', group:'ah', type:'bool', label:'List new items under lowest BIN',
@@ -2127,6 +2127,10 @@ const CONFIG_SCHEMA = [
      help:'An item counts as new for this many days after its first recorded sale.'},
     {key:'new_item_lbin_undercut_percent', group:'ah', type:'float', label:'New item undercut (%)', min:0, max:50, step:0.5,
      help:'How far under the lowest BIN new items are listed.'},
+    {key:'comparable_lbin_pricing', group:'ah', type:'bool', label:'Raise listings to the market',
+     help:'Before listing, look up the cheapest BIN of the same item (tag, rarity, stars, pet level) on Coflnet and list 1% under it when that is above Coflnet\'s price, at most 10% above Coflnet\'s price. Never lowers Coflnet\'s price; if the lookup fails, Coflnet\'s price is used.'},
+    {key:'ah_slot_swap_flip_profit', group:'ah', type:'number', label:'Swap stale listings for flips worth (coins)', min:0,
+     help:'When the AH is full and a fresh flip with at least this estimated profit waits in the inventory, cancel the worst listing (relisted twice, at the 5% loss floor, or runes/accessories/armor unsold 12 h) and list the flip. The cancelled item goes back to the inventory and is listed again later. At most one swap per 5 minutes, never in the AH flip window. 0 = off.'},
     {key:'only_claim_own_auctions', group:'ah', type:'bool', label:'Only claim my own auctions',
      help:'For co-op profiles. Manage Auctions also shows what your co-op members listed, and Claim All pays their sales into this bot\'s purse. With this on the bot never presses Claim All and only claims auctions it can prove it listed (its own history, plus this account\'s auctions from the Hypixel/Coflnet API). Anything it cannot attribute is left alone.'},
 

@@ -3,6 +3,8 @@
 //! A high-performance Minecraft bot for automated bazaar and auction house flipping.
 //! Rust port of the original TypeScript implementation using the Azalea framework.
 
+pub mod ah_claims;
+pub mod ah_slot_swap;
 pub mod auction_ownership;
 pub mod backend;
 pub mod bazaar_cleanup;

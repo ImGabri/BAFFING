@@ -67,6 +67,14 @@ When your inventory is full the bot enters selling mode — it lists items to th
 
 **New items** (first recorded sale at most `new_item_max_age_days` ago, 30 by default) are listed `new_item_lbin_undercut_percent` (5%) under the current lowest BIN from other sellers, instead of at Coflnet's median-based price. Prices of fresh items fall for weeks as players unlock them, so the median runs ahead of what anyone pays. The price never goes below what the bot paid plus the listing fee and claim tax. Levelled pets and starred items keep Coflnet's price, because their lowest BIN is usually a cheaper variant. The data comes from Coflnet's public API; if a lookup fails, Coflnet's price is used.
 
+**Not under the market** (`comparable_lbin_pricing`). Coflnet prices from median sales, which lag a rising market: 12% of listings were bought within 5 minutes (2026-12-15 to 21). Before every other listing the bot looks up the cheapest BIN of the same item from other sellers (same tag, rarity, stars, pet level and pet skin). If that is above Coflnet's price, the item goes up 1% under it, but never more than 10% above Coflnet's price. Coflnet's price is never lowered. Stacks, master-starred items, enchanted books, potions, runes and Midas weapons keep Coflnet's price.
+
+**Slot swaps when the AH is full** (`ah_slot_swap_flip_profit`, 5M). The AH was full 59–89% of online time, and fresh flips waited for a slot while old relists held them. When a fresh flip (never listed since its buy, estimated profit at least 5M and at least twice the extra listing fee) can't be listed because all slots are taken, the bot cancels the worst listing and lists the flip in its place. The worst listing is one that went up 3+ times since its buy, sits at the 5% loss floor, or is a rune, accessory or armor piece unsold for 12 hours; listings under 2 hours old are kept. The cancelled item goes back to the inventory and is listed again by the normal flow. At most one swap every 5 minutes, only when the bot is idle with nothing queued, and never in the AH flip window.
+
+**Claims follow sales.** The bot opens the AH to claim when Hypixel announces a sale ("[Auction] X bought …"), when Coflnet says something is collectable, when one of its listings has passed its end time, and again if an announced sale wasn't collected within 3 minutes (up to 3 times). The blind sweep runs about every 45 minutes instead of every 5, and the login sweep is unchanged. Before, 973 of 1,015 claim visits found nothing.
+
+**Listing duration.** Listings run 48 hours by default (`auction_duration_hours`, also sent to Coflnet as `/cofl set listhours`). The 2-day duration fee is about 850 coins more than 24 hours, while every expiry means a new 1–2.5% listing fee when the item goes up again.
+
 ### 📊 Bazaar Trading
 Automated bazaar flip macro: places buy/sell orders, monitors fill status, collects filled orders, and cancels stale orders based on their age and value. Partially-filled buy orders are auto-cancelled and items relisted. The bot tracks order history and profit persistently across restarts.
 
@@ -451,11 +459,13 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `auction_duration_hours` | integer | `24` | Duration for new auction listings (hours) |
+| `auction_duration_hours` | integer | `48` | Duration for new auction listings (hours); also pushed to Coflnet as `/cofl set listhours` |
 | `auction_listing_delay_ms` | integer | `1500` | Delay in ms between listing items |
 | `new_item_lbin_relist` | boolean | `true` | List new items under the lowest BIN instead of at Coflnet's price (see Automatic Selling & Relisting) |
 | `new_item_max_age_days` | integer | `30` | An item counts as new for this many days after its first recorded sale |
 | `new_item_lbin_undercut_percent` | float | `5.0` | How far under the lowest BIN new items are listed (%) |
+| `comparable_lbin_pricing` | boolean | `true` | List at max(Coflnet's price, cheapest comparable BIN − 1%), at most 10% above Coflnet's price (see Automatic Selling & Relisting) |
+| `ah_slot_swap_flip_profit` | integer | `5000000` | With a full AH, swap the worst listing out for a waiting fresh flip with at least this estimated profit; `0` = off |
 | `only_claim_own_auctions` | boolean | `false` | Co-op profiles: never press "Claim All" and only claim auctions this account listed itself, leaving co-op members' sales for them |
 | `max_items_in_inventory` | integer | `12` | Maximum flip items to hold in inventory |
 
