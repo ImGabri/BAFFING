@@ -76,13 +76,50 @@ fn listing_fee(price: u64) -> u64 {
 /// Lowest price that still covers the buy price, the listing fee and the
 /// 1% claim tax on sales over 1M.
 pub fn break_even_price(buy_price: u64) -> u64 {
-    let mut price = buy_price;
+    proceeds_at_least(buy_price)
+}
+
+/// Lowest price whose proceeds after the listing fee and the 1% claim tax
+/// (sales over 1M) are about `wanted`.
+fn proceeds_at_least(wanted: u64) -> u64 {
+    let mut price = wanted;
     for _ in 0..4 {
         let fee = listing_fee(price);
         let tax = if price > 1_000_000 { price / 100 } else { 0 };
-        price = buy_price + fee + tax;
+        price = wanted + fee + tax;
     }
     price
+}
+
+/// The user's loss cap for a listing: at most this many percent of the buy
+/// price lost after fees.
+pub const MAX_LOSS_PERCENT: u64 = 5;
+/// ... unless the item crashed: its lowest BIN is more than this many
+/// percent under the buy price (an update made it cheaper), and then it is
+/// sold at the market's price instead of sitting unsold.
+pub const CRASH_PERCENT: u64 = 20;
+
+/// Lowest listing price that loses at most [`MAX_LOSS_PERCENT`] of
+/// `buy_price` after the listing fee and the claim tax.
+pub fn max_loss_floor(buy_price: u64) -> u64 {
+    proceeds_at_least(buy_price - buy_price * MAX_LOSS_PERCENT / 100)
+}
+
+/// Whether the lowest BIN is more than [`CRASH_PERCENT`] under the buy price.
+pub fn crashed(lbin: u64, buy_price: u64) -> bool {
+    (lbin as u128) * 100 < (buy_price as u128) * (100 - CRASH_PERCENT) as u128
+}
+
+/// Listing price for a flip whose original target no longer covered the buy
+/// price and fees (it used to be kept unlisted in the inventory): Coflnet's
+/// `price`, raised to [`max_loss_floor`], except when `lbin` (if known)
+/// shows the item [`crashed`]; then Coflnet's price as it is.
+pub fn unprofitable_flip_price(price: u64, buy_price: u64, lbin: Option<u64>) -> u64 {
+    if lbin.is_some_and(|l| crashed(l, buy_price)) {
+        price
+    } else {
+        price.max(max_loss_floor(buy_price))
+    }
 }
 
 /// `lbin` minus `undercut_percent`, rounded down to a tidy number the way
@@ -135,10 +172,24 @@ pub async fn new_item_lbin(tag: &str, ingame_name: &str, max_age_days: u64) -> O
     if age > max_age_days as i64 {
         return None;
     }
-    let own = own_uuid(&client, ingame_name).await;
+    Some((foreign_lbin(&client, tag, ingame_name).await?, age))
+}
+
+/// The lowest BIN of a single item of `tag` from other sellers, any age.
+/// `None` when anything fails.
+pub async fn lowest_bin(tag: &str, ingame_name: &str) -> Option<u64> {
+    if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let client = client()?;
+    foreign_lbin(&client, tag, ingame_name).await
+}
+
+async fn foreign_lbin(client: &reqwest::Client, tag: &str, ingame_name: &str) -> Option<u64> {
+    let own = own_uuid(client, ingame_name).await;
     let url = format!("{}/auctions/tag/{}/active/bin", API, tag);
     let json: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
-    Some((lowest_foreign_bin(&json, own.as_deref())?, age))
+    lowest_foreign_bin(&json, own.as_deref())
 }
 
 #[cfg(test)]
@@ -165,6 +216,24 @@ mod tests {
         ]);
         assert_eq!(lowest_foreign_bin(&a, Some("abcd")), Some(24_490_000));
         assert_eq!(lowest_foreign_bin(&a, None), Some(20_000_000));
+    }
+
+    #[test]
+    fn unprofitable_flips_list_at_most_five_percent_under_cost_unless_crashed() {
+        // 10M buy: keep >= 9.5M after the 2% fee and 1% tax.
+        let floor = max_loss_floor(10_000_000);
+        let proceeds = floor - listing_fee(floor) - floor / 100;
+        assert!((9_490_000..=9_510_000).contains(&proceeds), "{floor} -> {proceeds}");
+        assert!(floor < break_even_price(10_000_000));
+        // Coflnet says 8M: raised to the floor.
+        assert_eq!(unprofitable_flip_price(8_000_000, 10_000_000, None), floor);
+        assert_eq!(unprofitable_flip_price(8_000_000, 10_000_000, Some(9_000_000)), floor);
+        // Coflnet above the floor: kept.
+        assert_eq!(unprofitable_flip_price(11_000_000, 10_000_000, None), 11_000_000);
+        // Crashed (lowest BIN more than 20% under the buy): Coflnet's price.
+        assert!(crashed(7_900_000, 10_000_000));
+        assert!(!crashed(8_000_000, 10_000_000));
+        assert_eq!(unprofitable_flip_price(7_500_000, 10_000_000, Some(7_900_000)), 7_500_000);
     }
 
     #[test]
