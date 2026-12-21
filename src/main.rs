@@ -24,7 +24,11 @@ mod app;
 use app::*;
 
 const VERSION: &str = "af-3.0";
-const PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS: u64 = 300;
+/// At most one AH slot swap per this many seconds (src/ah_slot_swap.rs).
+const AH_SLOT_SWAP_COOLDOWN_SECS: u64 = 5 * 60;
+/// How often the claim task checks for a claim signal (src/ah_claims.rs).
+/// The check itself opens nothing; the blind sweep is ~45 min.
+const PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS: u64 = 60;
 /// If no auction has been listed for this many seconds, force a `/cofl sellinventory`
 /// plus claim sold/purchased auctions to unblock stuck inventory.
 const INVENTORY_IDLE_SELLINVENTORY_SECS: u64 = 30 * 60; // 30 minutes
@@ -554,6 +558,44 @@ fn challenge_settle_wait(tracker: &FlipTrackerMap, item_name: &str) -> Duration 
     tracked_bought_flip(tracker, item_name)
         .map(|(_, received_at, _)| frikadellen_baf::challenge::settle_wait(received_at.elapsed()))
         .unwrap_or(Duration::ZERO)
+}
+
+/// Buy price, seconds since the buy and Coflnet's estimated profit
+/// (target − buy − AH fee) of a tracked bought flip, by item name (slot swap).
+fn tracked_buy_facts(tracker: &FlipTrackerMap, item_name: &str) -> Option<(u64, u64, i64)> {
+    let wanted = frikadellen_baf::challenge::item_key(item_name);
+    let t = tracker.lock().ok()?;
+    let entry = t.get(&wanted).or_else(|| {
+        t.iter()
+            .find(|(k, _)| frikadellen_baf::challenge::item_key(k) == wanted)
+            .map(|(_, e)| e)
+    })?;
+    let (flip, buy, purchased_at, _) = entry;
+    if *buy == 0 || flip.target == 0 {
+        return None;
+    }
+    let profit = flip.target as i64 - *buy as i64 - calculate_ah_fee(flip.target) as i64;
+    Some((*buy, purchased_at.elapsed().as_secs(), profit))
+}
+
+/// Mineflayer slot (9–44) of the single item named `item_name` in the
+/// cached inventory JSON.
+fn inventory_slot_of(inventory_json: &str, item_name: &str) -> Option<u64> {
+    let inv: serde_json::Value = serde_json::from_str(inventory_json).ok()?;
+    let wanted = frikadellen_baf::challenge::item_key(item_name);
+    inv.get("slots")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| (9..=44).contains(i))
+        .find(|(_, it)| {
+            it.get("count").and_then(|c| c.as_u64()).unwrap_or(1) == 1
+                && it
+                    .get("displayName")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| frikadellen_baf::challenge::item_key(n) == wanted)
+        })
+        .map(|(i, _)| i as u64)
 }
 
 /// The price to list an item at. Coflnet prices a listing from the flips it
@@ -2932,6 +2974,7 @@ async fn main() -> Result<()> {
                     price,
                     buyer,
                 } => {
+                    frikadellen_baf::ah_claims::note_sale();
                     // Not interruptible: a buy cutting a claim off could take
                     // the claim's own "BIN Auction View" for the flip and click
                     // into a confirm window that never opens (the 2026-12-01
@@ -3144,6 +3187,11 @@ async fn main() -> Result<()> {
                     // Reset the idle-inventory timer so the 30-minute failsafe doesn't fire
                     // while items are being actively listed.
                     *last_auction_listed_at_events.lock().unwrap() = Instant::now();
+                    // Claim it when it ends unsold (ah_claims).
+                    frikadellen_baf::ah_claims::note_listing(
+                        chrono::Utc::now().timestamp_millis()
+                            + duration_hours as i64 * 3_600_000,
+                    );
                     let baf_msg = format!(
                         "§f[§4BAF§f]: §a🏷️ BIN listed: §r{} §7@ §6{}§7 coins for §e{}h",
                         item_name,
@@ -4796,6 +4844,18 @@ async fn main() -> Result<()> {
                                         continue;
                                     }
 
+                                    // Every other listing: never under the cheapest
+                                    // comparable BIN (new_item_pricing::raise_to_market).
+                                    let comparable = if config_clone.comparable_lbin_pricing {
+                                        item_slot.and_then(|slot| {
+                                            frikadellen_baf::new_item_pricing::comparable_inputs(
+                                                &bot_client_for_ws.get_cached_inventory_json()?,
+                                                slot,
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    };
                                     // New items: list under the lowest BIN, not at
                                     // Coflnet's median. Needs HTTP, so it runs in its
                                     // own task and enqueues from there.
@@ -4849,6 +4909,12 @@ async fn main() -> Result<()> {
                                                     "[createAuction] New item {} ({} days old): listing at {} ({}% under lowest BIN {}, floor {}) instead of Coflnet's {}",
                                                     item_name, age, list_price, undercut, lbin, floor, price
                                                 );
+                                            } else if let Some((ctag, rarity)) = &comparable {
+                                                list_price =
+                                                    frikadellen_baf::new_item_pricing::raise_to_market(
+                                                        price, ctag, rarity, &item_name, &ign,
+                                                    )
+                                                    .await;
                                             }
                                             let deadline = tokio::time::Instant::now()
                                                 + tokio::time::Duration::from_secs(30);
@@ -4880,10 +4946,10 @@ async fn main() -> Result<()> {
                                     // listing until the window ends so the listing flow does not
                                     // race with ongoing AH purchases.
                                     let paused = bazaar_flips_paused_ws.load(Ordering::Relaxed);
-                                    if paused || !settle.is_zero() {
+                                    if paused || !settle.is_zero() || comparable.is_some() {
                                         if paused {
                                             info!("[createAuction] AH flip window active — deferring listing until bazaar flips resume");
-                                        } else {
+                                        } else if !settle.is_zero() {
                                             info!(
                                                 "[createAuction] Holding \"{}\" {} ms for a possible Coflnet challenge correction",
                                                 item_name,
@@ -4893,8 +4959,21 @@ async fn main() -> Result<()> {
                                         let flag = bazaar_flips_paused_ws.clone();
                                         let queue = command_queue_clone.clone();
                                         let tracker = flip_tracker_ws.clone();
+                                        let ign = ingame_name_listing.clone();
                                         tokio::spawn(async move {
-                                            sleep(settle).await;
+                                            // The lookup runs inside the settle wait.
+                                            let lookup = async {
+                                                match &comparable {
+                                                    Some((ctag, rarity)) => {
+                                                        frikadellen_baf::new_item_pricing::raise_to_market(
+                                                            price, ctag, rarity, &item_name, &ign,
+                                                        )
+                                                        .await
+                                                    }
+                                                    None => price,
+                                                }
+                                            };
+                                            let ((), price) = tokio::join!(sleep(settle), lookup);
                                             let deadline = tokio::time::Instant::now()
                                                 + tokio::time::Duration::from_secs(30);
                                             while flag.load(Ordering::Relaxed)
@@ -5394,6 +5473,24 @@ async fn main() -> Result<()> {
                         "[Queue] Dropping SellToAuction — auction limit reached: {:?}",
                         cmd.command_type
                     );
+                    if let frikadellen_baf::types::CommandType::SellToAuction {
+                        item_name,
+                        starting_bid,
+                        duration_hours,
+                        item_id,
+                        priced_count,
+                        ..
+                    } = &cmd.command_type
+                    {
+                        if *priced_count <= 1 {
+                            frikadellen_baf::ah_slot_swap::note_waiting(
+                                item_name,
+                                *starting_bid,
+                                *duration_hours,
+                                item_id.clone(),
+                            );
+                        }
+                    }
                     command_queue_processor.complete_current();
                     rest_unless_critical(&command_queue_processor, 50).await;
                     continue;
@@ -6242,7 +6339,10 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Periodic "My Auctions" check to claim sold/expired auctions that don't emit chat events.
+    // Claims follow signals (src/ah_claims.rs): a sale that was announced but
+    // not collected, a listing past its end time, and a blind sweep about
+    // every 45 min (it was every 5 min and found nothing 973 of 1,015 times).
+    // Announced sales and Coflnet's CollectAuctions queue their claim directly.
     if config.enable_ah_flips {
         let bot_client_ah_claim = bot_client.clone();
         let command_queue_ah_claim = command_queue.clone();
@@ -6250,24 +6350,175 @@ async fn main() -> Result<()> {
             use frikadellen_baf::types::{CommandPriority, CommandType};
             // Give startup workflow time to complete before periodic checks.
             sleep(Duration::from_secs(120)).await;
+            let mut sweep_secs = frikadellen_baf::stealth::jittered_secs(
+                frikadellen_baf::ah_claims::SWEEP_INTERVAL_SECS,
+            );
             loop {
                 sleep(Duration::from_secs(
                     frikadellen_baf::stealth::jittered_secs(PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS),
                 ))
                 .await;
+                let snapshot = bot_client_ah_claim.get_cached_my_auctions_json();
+                let Some(reason) =
+                    frikadellen_baf::ah_claims::claim_due(snapshot.as_deref(), sweep_secs)
+                else {
+                    continue;
+                };
                 let bot_state = bot_client_ah_claim.state();
                 let queue_empty = command_queue_ah_claim.is_empty();
-                if should_enqueue_periodic_auction_claim(bot_state, queue_empty) {
-                    debug!(
-                        "[ClaimSold] Periodic My Auctions check triggered (every ~{}s)",
-                        PERIODIC_AH_CLAIM_CHECK_INTERVAL_SECS
-                    );
+                if should_enqueue_periodic_auction_claim(bot_state, queue_empty)
+                    && !command_queue_ah_claim.has_claim_sold()
+                {
+                    info!("[ClaimSold] Claiming: {}", reason.describe());
                     command_queue_ah_claim.enqueue(
                         CommandType::ClaimSoldItem,
                         CommandPriority::Normal,
                         false,
                     );
+                    if reason == frikadellen_baf::ah_claims::ClaimReason::Sweep {
+                        sweep_secs = frikadellen_baf::stealth::jittered_secs(
+                            frikadellen_baf::ah_claims::SWEEP_INTERVAL_SECS,
+                        );
+                    }
                 }
+            }
+        });
+    }
+
+    // Slot swap (src/ah_slot_swap.rs): with the AH full, cancel the worst
+    // listing so a waiting fresh flip worth ah_slot_swap_flip_profit can go
+    // up. Only when the bot is idle with nothing queued (AH buys first),
+    // outside the AH flip window, at most once per AH_SLOT_SWAP_COOLDOWN_SECS.
+    if config.enable_ah_flips && config.ah_slot_swap_flip_profit > 0 {
+        let bot = bot_client.clone();
+        let queue = command_queue.clone();
+        let tracker = flip_tracker.clone();
+        let ah_window = bazaar_flips_paused.clone();
+        let min_profit = config.ah_slot_swap_flip_profit;
+        let chat = chat_tx.clone();
+        tokio::spawn(async move {
+            use frikadellen_baf::ah_slot_swap as swap;
+            use frikadellen_baf::types::{CommandPriority, CommandType};
+            sleep(Duration::from_secs(180)).await;
+            loop {
+                sleep(Duration::from_secs(frikadellen_baf::stealth::jittered_secs(60))).await;
+                if !bot.is_auction_at_limit()
+                    || bot.is_startup_in_progress()
+                    || !bot.state().allows_commands()
+                    || ah_window.load(Ordering::Relaxed)
+                    || !queue.is_empty()
+                    || !swap::swap_allowed(AH_SLOT_SWAP_COOLDOWN_SECS)
+                {
+                    continue;
+                }
+                let (Some(inv), Some(snapshot)) =
+                    (bot.get_cached_inventory_json(), bot.get_cached_my_auctions_json())
+                else {
+                    continue;
+                };
+                // A sold or expired auction still holds a slot: claiming it
+                // frees one without a cancel (the claim task does that).
+                if serde_json::from_str::<Vec<serde_json::Value>>(&snapshot)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|a| a.get("status").and_then(|s| s.as_str()) != Some("active"))
+                {
+                    continue;
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_s = (now_ms / 1000).max(0) as u64;
+                // The most profitable fresh flip waiting in the inventory.
+                let mut best: Option<(swap::WaitingListing, u64, i64)> = None;
+                for w in swap::waiting() {
+                    let Some(slot) = inventory_slot_of(&inv, &w.item_name) else {
+                        swap::forget_waiting(&w.item_name);
+                        continue;
+                    };
+                    let Some((_, held, profit)) = tracked_buy_facts(&tracker, &w.item_name) else {
+                        continue;
+                    };
+                    let (listed, _) = frikadellen_baf::auction_ownership::listing_stats(
+                        &w.item_name,
+                        0,
+                        now_s.saturating_sub(held),
+                    );
+                    if listed > 0 || swap::was_swapped_out(&w.item_name) || profit < min_profit as i64
+                    {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|b| profit > b.2) {
+                        best = Some((w, slot, profit));
+                    }
+                }
+                let Some((flip, slot, profit)) = best else {
+                    continue;
+                };
+                let listings = swap::active_listings(&snapshot);
+                let facts = |l: &swap::ActiveListing| {
+                    let tracked = tracked_buy_facts(&tracker, &l.item_name);
+                    let since = tracked
+                        .map(|(_, held, _)| now_s.saturating_sub(held))
+                        .unwrap_or_else(|| now_s.saturating_sub(7 * 86_400));
+                    let (count, at) = frikadellen_baf::auction_ownership::listing_stats(
+                        &l.item_name,
+                        l.starting_bid as i64,
+                        since,
+                    );
+                    swap::ListingFacts {
+                        buy_price: tracked.map(|t| t.0),
+                        held_secs: tracked.map(|t| t.1),
+                        // Without the buy time, a count over 7 days would
+                        // mix several units of the same item.
+                        listings_since_buy: if tracked.is_some() { count } else { 0 },
+                        listed_secs: at.map(|a| now_s.saturating_sub(a)),
+                    }
+                };
+                let Some(victim) = swap::pick_victim(&listings, facts, &flip.item_name, now_ms) else {
+                    continue;
+                };
+                if !swap::worth_swapping(profit, min_profit, victim.listing.starting_bid) {
+                    continue;
+                }
+                info!(
+                    "[SlotSwap] AH full: cancelling \"{}\" @ {} ({}) to list fresh flip \"{}\" @ {} (est. profit {})",
+                    victim.listing.item_name,
+                    victim.listing.starting_bid,
+                    victim.reason,
+                    flip.item_name,
+                    flip.starting_bid,
+                    profit
+                );
+                let baf_msg = format!(
+                    "§f[§4BAF§f]: §e🔁 AH full — swapping out §r{}§r §7({}) for fresh flip §r{}§r §7(+{})",
+                    victim.listing.item_name,
+                    victim.reason,
+                    flip.item_name,
+                    format_coins(profit)
+                );
+                print_mc_chat(&baf_msg);
+                let _ = chat.send(baf_msg);
+                swap::note_swap(&victim.listing.item_name, victim.listing.starting_bid);
+                swap::forget_waiting(&flip.item_name);
+                queue.enqueue(
+                    CommandType::CancelAuction {
+                        item_name: victim.listing.item_name.clone(),
+                        starting_bid: victim.listing.starting_bid as i64,
+                    },
+                    CommandPriority::High,
+                    false,
+                );
+                queue.enqueue(
+                    CommandType::SellToAuction {
+                        item_name: flip.item_name,
+                        starting_bid: flip.starting_bid,
+                        duration_hours: flip.duration_hours,
+                        item_slot: Some(slot),
+                        item_id: flip.item_id,
+                        priced_count: 1,
+                    },
+                    CommandPriority::High,
+                    false,
+                );
             }
         });
     }
@@ -6327,12 +6578,17 @@ async fn main() -> Result<()> {
                     bot_client_idle.clear_bazaar_at_limit();
                 }
 
-                // Force-claim sold auctions
-                command_queue_idle.enqueue(
-                    CommandType::ClaimSoldItem,
-                    CommandPriority::Normal,
-                    false,
-                );
+                // Force-claim sold auctions, unless a claim ran in the last
+                // 30 min (sales and expiries trigger their own claims now).
+                if frikadellen_baf::ah_claims::minutes_since_last_claim()
+                    .is_none_or(|m| m >= 30)
+                {
+                    command_queue_idle.enqueue(
+                        CommandType::ClaimSoldItem,
+                        CommandPriority::Normal,
+                        false,
+                    );
+                }
                 // Force-claim purchased items (won bids)
                 if !bot_client_idle.is_inventory_near_full() {
                     command_queue_idle.enqueue(

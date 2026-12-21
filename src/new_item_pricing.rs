@@ -7,6 +7,14 @@
 //! above what anyone pays now and the listing never sells. Data comes from
 //! Coflnet's public, keyless API: the first day in an item's price history
 //! gives its age, the active BIN list gives the lowest price.
+//!
+//! The same lookup also guards every other listing against going up under
+//! the market ([`raise_to_market`]): Coflnet prices from median sales, which
+//! lag a rising market, and 12% of listings (2026-12-15..21) were bought
+//! within 5 minutes, usually by another sniper. When the cheapest comparable
+//! BIN (same tag, rarity, stars and pet level) is above Coflnet's price, the
+//! listing goes up 1% under it instead, at most 10% above Coflnet's price.
+//! It only ever raises Coflnet's price.
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -20,6 +28,29 @@ const TIMEOUT: Duration = Duration::from_secs(6);
 static FIRST_SEEN: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(Default::default);
 /// Our own player UUID without dashes, to skip our own listings.
 static OWN_UUID: Lazy<Mutex<Option<String>>> = Lazy::new(Default::default);
+/// Earliest time the next Coflnet request may go out (at most one a second,
+/// even when Coflnet sends a burst of createAuction).
+static NEXT_REQUEST: Lazy<Mutex<std::time::Instant>> =
+    Lazy::new(|| Mutex::new(std::time::Instant::now()));
+
+/// How far under the cheapest comparable BIN a listing goes (%).
+pub const COMPARABLE_UNDERCUT_PERCENT: f64 = 1.0;
+/// The comparable-BIN rule never lists more than this far above Coflnet (%).
+pub const COMPARABLE_MAX_RAISE_PERCENT: u64 = 10;
+
+/// Wait for this module's turn to call Coflnet (≤ 1 request a second).
+async fn pace() {
+    let wait = {
+        let mut next = NEXT_REQUEST.lock();
+        let now = std::time::Instant::now();
+        let at = (*next).max(now);
+        *next = at + Duration::from_millis(1_100);
+        at - now
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
 
 fn client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
@@ -131,14 +162,223 @@ pub async fn new_item_lbin(tag: &str, ingame_name: &str, max_age_days: u64) -> O
         return None;
     }
     let client = client()?;
+    if !FIRST_SEEN.lock().contains_key(tag) {
+        pace().await;
+    }
     let age = age_days(&client, tag).await?;
     if age > max_age_days as i64 {
         return None;
     }
     let own = own_uuid(&client, ingame_name).await;
     let url = format!("{}/auctions/tag/{}/active/bin", API, tag);
+    pace().await;
     let json: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
     Some((lowest_foreign_bin(&json, own.as_deref())?, age))
+}
+
+// ── Comparable-BIN check for every listing ──────────────────
+
+/// What makes two listings of one tag the same item for pricing: dungeon
+/// stars, master stars, pet level and a pet skin (✦).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Variant {
+    stars: usize,
+    master_stars: u32,
+    pet_level: Option<u32>,
+    skinned: bool,
+}
+
+impl Variant {
+    fn of(name: &str) -> Self {
+        let name = crate::utils::remove_minecraft_colors(name);
+        let master_stars = name
+            .chars()
+            .filter_map(|c| match c {
+                '➊' => Some(1),
+                '➋' => Some(2),
+                '➌' => Some(3),
+                '➍' => Some(4),
+                '➎' => Some(5),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let pet_level = name
+            .split_once("[Lvl ")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(lvl, _)| lvl.trim().parse().ok());
+        Variant {
+            stars: name.matches('✪').count(),
+            master_stars,
+            pet_level,
+            skinned: name.contains('✦'),
+        }
+    }
+}
+
+/// Tags whose items differ in ways the tag doesn't show (which enchant,
+/// which potion, rune level, the price paid into a Midas weapon): their
+/// lowest BIN says nothing about this one item.
+fn tag_is_comparable(tag: &str) -> bool {
+    const MIXED: &[&str] = &[
+        "ENCHANTED_BOOK",
+        "POTION",
+        "SPLASH_POTION",
+        "ATTRIBUTE_SHARD",
+        "NEW_YEAR_CAKE",
+        "NEW_YEAR_CAKE_BAG",
+        "MIDAS_SWORD",
+        "MIDAS_STAFF",
+        "STARRED_MIDAS_SWORD",
+        "STARRED_MIDAS_STAFF",
+        "PET",
+    ];
+    !tag.is_empty()
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !MIXED.contains(&tag)
+        && !tag.contains("RUNE")
+}
+
+/// Rarity of an item from its rarity lore line ("§6§lLEGENDARY SWORD",
+/// "§d§l§ka§r §d§lMYTHIC CHESTPLATE §d§l§ka"), as Coflnet's `Rarity` filter
+/// spells it. Only the last two non-empty lines are read.
+pub fn rarity_from_lore(lore: &[String]) -> Option<&'static str> {
+    const RARITIES: &[(&str, &str)] = &[
+        ("VERY SPECIAL", "VERY_SPECIAL"),
+        ("SPECIAL", "SPECIAL"),
+        ("DIVINE", "DIVINE"),
+        ("MYTHIC", "MYTHIC"),
+        ("LEGENDARY", "LEGENDARY"),
+        ("EPIC", "EPIC"),
+        ("UNCOMMON", "UNCOMMON"),
+        ("RARE", "RARE"),
+        ("COMMON", "COMMON"),
+    ];
+    lore.iter()
+        .rev()
+        .map(|l| crate::utils::remove_minecraft_colors(l))
+        .filter(|l| !l.trim().is_empty())
+        .take(2)
+        .find_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            RARITIES.iter().find_map(|(word, api)| {
+                let parts: Vec<&str> = word.split(' ').collect();
+                words
+                    .windows(parts.len())
+                    .any(|w| w == parts.as_slice())
+                    .then_some(*api)
+            })
+        })
+}
+
+/// Tag and rarity of the single item at `slot` (mineflayer numbering) of
+/// the cached inventory JSON, when the comparable-BIN check can price it.
+/// Stacks, generic tags and items without a rarity line are left out.
+pub fn comparable_inputs(inventory_json: &str, slot: u64) -> Option<(String, String)> {
+    let inv: serde_json::Value = serde_json::from_str(inventory_json).ok()?;
+    let item = inv.get("slots")?.as_array()?.get(slot as usize)?;
+    if item.get("count").and_then(|c| c.as_u64()).unwrap_or(1) != 1 {
+        return None;
+    }
+    let tag = item.get("tag")?.as_str()?;
+    if !tag_is_comparable(tag) {
+        return None;
+    }
+    let lore: Vec<String> = item
+        .get("lore")?
+        .as_array()?
+        .iter()
+        .filter_map(|l| l.as_str().map(str::to_string))
+        .collect();
+    let rarity = rarity_from_lore(&lore)?;
+    Some((tag.to_string(), rarity.to_string()))
+}
+
+/// Cheapest single-item BIN not listed by `own_uuid` with the same rarity
+/// and [`Variant`] as `want`.
+fn lowest_comparable_bin(
+    auctions: &serde_json::Value,
+    own_uuid: Option<&str>,
+    rarity: &str,
+    want: &Variant,
+) -> Option<u64> {
+    let same: Vec<serde_json::Value> = auctions
+        .as_array()?
+        .iter()
+        .filter(|a| {
+            a.get("tier")
+                .and_then(|t| t.as_str())
+                .is_none_or(|t| t.eq_ignore_ascii_case(rarity))
+        })
+        .filter(|a| {
+            a.get("itemName")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| Variant::of(n) == *want)
+        })
+        .cloned()
+        .collect();
+    lowest_foreign_bin(&serde_json::Value::Array(same), own_uuid)
+}
+
+/// Coflnet's price, raised to 1% under `comparable_lbin` when that is
+/// higher, but never more than 10% above Coflnet's price. Never lower.
+pub fn market_price(coflnet_price: u64, comparable_lbin: u64) -> u64 {
+    let under = undercut_price(comparable_lbin, COMPARABLE_UNDERCUT_PERCENT, 0);
+    let cap = coflnet_price.saturating_add(coflnet_price * COMPARABLE_MAX_RAISE_PERCENT / 100);
+    under.min(cap).max(coflnet_price)
+}
+
+/// Lowest BIN of the same tag, rarity, stars, pet level and skin from other
+/// sellers. `None` on master-starred items (Coflnet counts their stars its
+/// own way) and on any failure.
+pub async fn comparable_lbin(
+    tag: &str,
+    item_name: &str,
+    rarity: &str,
+    ingame_name: &str,
+) -> Option<u64> {
+    if !tag_is_comparable(tag) || !rarity.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+        return None;
+    }
+    let want = Variant::of(item_name);
+    if want.master_stars > 0 {
+        return None;
+    }
+    let client = client()?;
+    let own = own_uuid(&client, ingame_name).await;
+    let mut url = format!("{}/auctions/tag/{}/active/bin?Rarity={}", API, tag, rarity);
+    if want.stars > 0 {
+        url.push_str(&format!("&Stars={}", want.stars));
+    }
+    if let Some(level) = want.pet_level {
+        url.push_str(&format!("&PetLevel={}", level));
+    }
+    pace().await;
+    let json: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
+    lowest_comparable_bin(&json, own.as_deref(), rarity, &want)
+}
+
+/// The price to list `item_name` at: Coflnet's `price`, raised by
+/// [`market_price`] when the cheapest comparable BIN is higher. A failed
+/// lookup keeps Coflnet's price.
+pub async fn raise_to_market(
+    price: u64,
+    tag: &str,
+    rarity: &str,
+    item_name: &str,
+    ingame_name: &str,
+) -> u64 {
+    let Some(lbin) = comparable_lbin(tag, item_name, rarity, ingame_name).await else {
+        return price;
+    };
+    let raised = market_price(price, lbin);
+    if raised > price {
+        tracing::info!(
+            "[createAuction] {} listed at {} instead of Coflnet's {}: cheapest comparable BIN ({} {}) is {}",
+            item_name, raised, price, rarity, tag, lbin
+        );
+    }
+    raised
 }
 
 #[cfg(test)]
@@ -175,6 +415,77 @@ mod tests {
         let be = break_even_price(23_999_980);
         // 2% listing fee + 1% claim tax on a ~24.7M price
         assert!(be > 24_700_000 && be < 24_800_000, "{be}");
+    }
+
+    #[test]
+    fn comparable_price_only_raises_and_is_capped() {
+        // Market above Coflnet: 1% under the cheapest comparable BIN.
+        assert_eq!(market_price(30_000_000, 31_000_000), 30_690_000);
+        // Far above: capped at +10%.
+        assert_eq!(market_price(30_000_000, 60_000_000), 33_000_000);
+        // Market below Coflnet: Coflnet's price stays.
+        assert_eq!(market_price(30_000_000, 20_000_000), 30_000_000);
+        // Within 1%: never under Coflnet.
+        assert_eq!(market_price(30_000_000, 30_100_000), 30_000_000);
+    }
+
+    #[test]
+    fn rarity_comes_from_the_rarity_line() {
+        let lore = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            rarity_from_lore(&lore(&["§7Damage: §c+100", "", "§6§lLEGENDARY DUNGEON SWORD"])),
+            Some("LEGENDARY")
+        );
+        assert_eq!(
+            rarity_from_lore(&lore(&["§d§l§ka§r §d§lMYTHIC CHESTPLATE §d§l§ka"])),
+            Some("MYTHIC")
+        );
+        assert_eq!(rarity_from_lore(&lore(&["§9§lUNCOMMON"])), Some("UNCOMMON"));
+        assert_eq!(rarity_from_lore(&lore(&["§c§lVERY SPECIAL"])), Some("VERY_SPECIAL"));
+        assert_eq!(rarity_from_lore(&lore(&["§7Rare items drop here", "§8Nothing"])), None);
+    }
+
+    #[test]
+    fn comparable_listings_match_stars_level_and_skin() {
+        let a = serde_json::json!([
+            {"startingBid": 20_000_000, "count": 1, "bin": true, "auctioneerId": "own", "tier": "MYTHIC", "itemName": "Heroic Hyperion ✪✪✪✪✪"},
+            {"startingBid": 21_000_000, "count": 1, "bin": true, "auctioneerId": "b", "tier": "MYTHIC", "itemName": "Heroic Hyperion ✪✪✪✪"},
+            {"startingBid": 22_000_000, "count": 1, "bin": true, "auctioneerId": "c", "tier": "LEGENDARY", "itemName": "Hyperion ✪✪✪✪✪"},
+            {"startingBid": 23_000_000, "count": 1, "bin": true, "auctioneerId": "d", "tier": "MYTHIC", "itemName": "Hyperion ✪✪✪✪✪➊"},
+            {"startingBid": 24_000_000, "count": 1, "bin": true, "auctioneerId": "e", "tier": "MYTHIC", "itemName": "Suspicious Hyperion ✪✪✪✪✪"}
+        ]);
+        let want = Variant::of("Withered Hyperion ✪✪✪✪✪");
+        assert_eq!(lowest_comparable_bin(&a, Some("own"), "MYTHIC", &want), Some(24_000_000));
+        let pets = serde_json::json!([
+            {"startingBid": 5_000_000, "count": 1, "bin": true, "auctioneerId": "b", "tier": "LEGENDARY", "itemName": "[Lvl 100] Baby Yeti ✦"},
+            {"startingBid": 6_000_000, "count": 1, "bin": true, "auctioneerId": "c", "tier": "LEGENDARY", "itemName": "[Lvl 99] Baby Yeti"},
+            {"startingBid": 7_000_000, "count": 1, "bin": true, "auctioneerId": "d", "tier": "LEGENDARY", "itemName": "[Lvl 100] Baby Yeti"}
+        ]);
+        let want = Variant::of("[Lvl 100] Baby Yeti");
+        assert_eq!(want.pet_level, Some(100));
+        assert_eq!(lowest_comparable_bin(&pets, None, "LEGENDARY", &want), Some(7_000_000));
+    }
+
+    #[test]
+    fn comparable_inputs_skip_stacks_and_mixed_tags() {
+        let inv = serde_json::json!({"slots": [
+            null,
+            {"count": 1, "tag": "HYPERION", "lore": ["§7x", "§d§lMYTHIC DUNGEON SWORD"]},
+            {"count": 3, "tag": "HYPERION", "lore": ["§d§lMYTHIC DUNGEON SWORD"]},
+            {"count": 1, "tag": "ENCHANTED_BOOK", "lore": ["§9§lUNCOMMON"]},
+            {"count": 1, "tag": "RUNE", "lore": ["§5§lEPIC"]},
+            {"count": 1, "tag": "PET_BABY_YETI", "lore": ["§6§lLEGENDARY"]}
+        ]})
+        .to_string();
+        assert_eq!(
+            comparable_inputs(&inv, 1),
+            Some(("HYPERION".to_string(), "MYTHIC".to_string()))
+        );
+        assert_eq!(comparable_inputs(&inv, 0), None);
+        assert_eq!(comparable_inputs(&inv, 2), None);
+        assert_eq!(comparable_inputs(&inv, 3), None);
+        assert_eq!(comparable_inputs(&inv, 4), None);
+        assert!(comparable_inputs(&inv, 5).is_some());
     }
 
     #[test]
