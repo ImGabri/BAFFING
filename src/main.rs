@@ -854,6 +854,12 @@ async fn main() -> Result<()> {
         .store(config.bazaar_instasell_leftovers, Ordering::Relaxed);
     frikadellen_baf::bazaar_cleanup::TAX_PERCENT_BITS
         .store(config.bazaar_tax_rate.to_bits(), Ordering::Relaxed);
+    // Buy-order max age, sell relist age and tax for the repricing rules.
+    frikadellen_baf::bazaar_pricing::configure(
+        config.bazaar_buy_order_max_minutes,
+        config.bazaar_sell_relist_minutes,
+        config.bazaar_tax_rate,
+    );
     {
         // Live bazaar prices/volumes for the buy gates and sell floors
         // (refreshes once a minute, never during the AH flip window).

@@ -444,8 +444,10 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `bazaar_order_check_interval_seconds` | integer | `60` | How often to check bazaar order status (seconds) |
-| `bazaar_order_cancel_minutes_per_million` | integer | `1` | Minutes to wait per million coins before cancelling stale orders (at least 5 minutes). Sell offers use this age only once Coflnet recommends a lower price; otherwise they wait two hours |
-| `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage (1.0 if you have the tax perk) |
+| `bazaar_order_cancel_minutes_per_million` | integer | `1` | Legacy: `0` turns every age-based cancel and relist off. Any other value turns them on; the timing comes from the two fields below |
+| `bazaar_buy_order_max_minutes` | integer | `30` | Cancel an unfilled buy order after this many minutes (at least 5). Being outbid is no reason to cancel; a partly filled order is collected and the rest stays open until this age. `0` = never |
+| `bazaar_sell_relist_minutes` | integer | `30` | Put a sell offer back lower only once it is this old and the market moved: someone offers lower (relist 0.1 under them) or Coflnet recommends at least 0.5% less. Never under break-even after tax while the lot is under 2 h old (then at most 5% under cost), never above the best offer, at most 3 relists per lot, then only the 2 h stale rule. Never instasold. Offer records survive restarts (`bazaar_sell_offers.json`). `0` = only the 2 h stale rule |
+| `bazaar_tax_rate` | float | `1.25` | Bazaar sell tax percentage: 1.25, minus 0.125 per Bazaar Flipper level (1.125 with one level). Used for the break-even sell floor |
 | `startup_bazaar_cleanup` | bool | `true` | Run the login cleanup (collect, cancel undercut/outbid orders, re-offer, instasell the rest) before AH flips start. Only with bazaar flips on |
 | `startup_cleanup_huge_flip_profit` | integer | `0` | During the login cleanup, only AH flips with at least this expected profit are bought. `0` holds none back: the cleanup's clicks give way to buys anyway, and holding flips cost 7–18M a week in the Dec 14–21 backtest |
 | `bazaar_instasell_leftovers` | bool | `false` | Instasell bazaar leftovers with "Sell Inventory Now" (login cleanup, more than 2 bazaar stacks). It sells every bazaar-sellable item, shards and books included |

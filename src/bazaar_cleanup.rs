@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::bazaar_tracker::BazaarOrderTracker;
 use crate::state::CommandQueue;
@@ -120,20 +120,10 @@ fn tax_fraction() -> f64 {
 /// (the AH rule's max loss). None when the cost isn't known.
 /// (strategy-research.md §5: buy price as the floor for the first 2 h.)
 pub fn sell_floor(item_name: &str) -> Option<f64> {
-    let cost = crate::bazaar_ledger::avg_cost(item_name)?;
-    let age = crate::bazaar_ledger::oldest_lot_unix(item_name)
-        .map(|t| unix_now().saturating_sub(t))
-        .unwrap_or(0);
-    let factor = if age < 2 * 3600 { 1.0 } else { 0.95 };
-    Some(cost * factor / (1.0 - tax_fraction()))
+    // One floor for every sell path (src/bazaar_pricing.rs).
+    crate::bazaar_pricing::sell_floor(item_name, tax_fraction() * 100.0)
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// [`allows_ah_flip`] with the configured threshold.
 pub fn allows_ah_flip_now(target: u64, starting_bid: u64) -> bool {
@@ -842,6 +832,12 @@ async fn run_inner(
             if !is_buy {
                 own_top_sell_tags.push(tag);
             }
+            continue;
+        }
+        // An undercut sell offer already at its floor would only be relisted
+        // at the same price, losing its place in the queue.
+        if !is_buy && sell_floor(name).is_some_and(|f| f >= *price - EPS) {
+            debug!("[BzCleanup] {} is undercut but already at its floor — keeping it", name);
             continue;
         }
         let best = if *is_buy { q.best_bid } else { q.best_ask };
