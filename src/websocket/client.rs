@@ -438,6 +438,19 @@ impl CoflWebSocket {
         }
     }
 
+    /// Remember Coflnet's challenge dialog ("The auction for X was overvalued on
+    /// purpose …") so the bot neither buys that flip nor lists it at the fake
+    /// target. Only Coflnet's own messages count (see `crate::challenge`).
+    fn note_challenge_dialog(parts: &[&str]) {
+        if let Some((item, estimate)) = crate::challenge::note_cofl_chat(parts) {
+            warn!(
+                "[Challenge] Coflnet says the flip for \"{}\" was overvalued on purpose (sell at/under {}): it won't be bought, and a bought one is listed at no more than that",
+                item,
+                estimate.map_or_else(|| "?".to_string(), |e| e.to_string())
+            );
+        }
+    }
+
     fn handle_message(text: &str, tx: &mpsc::UnboundedSender<CoflEvent>) -> Result<()> {
         // Taken first, so flip reaction timing includes our own parsing.
         let received_at = std::time::Instant::now();
@@ -565,6 +578,9 @@ impl CoflWebSocket {
             "chatMessage" | "writeToChat" => {
                 // Try to parse as array of chat messages (most common for chatMessage)
                 if let Ok(messages) = parse_message_data::<Vec<ChatMessage>>(&msg.data) {
+                    // Coflnet's "overvalued on purpose" dialog (challenge flip).
+                    let parts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+                    Self::note_challenge_dialog(&parts);
                     // Check if this looks like a licenses list response and emit a
                     // LicenseList event so the main loop can auto-detect the license
                     // index for the current IGN.
@@ -591,6 +607,7 @@ impl CoflWebSocket {
                         let _ = tx.send(CoflEvent::ChatMessage(msg_with_ref.text));
                     }
                 } else if let Ok(chat) = parse_message_data::<ChatMessage>(&msg.data) {
+                    Self::note_challenge_dialog(&[chat.text.as_str()]);
                     // Single chat message (common for writeToChat)
                     // Also check for license entries in single-message responses
                     let single = [chat.clone()];

@@ -1726,7 +1726,27 @@ impl BotClient {
     pub fn send_command(&self, command: QueuedCommand) -> Result<()> {
         self.command_tx
             .send(command)
-            .map_err(|e| anyhow!("Failed to send command to bot: {}", e))
+            .map_err(|e| anyhow!("Failed to send command to bot: {}", e))?;
+        COMMANDS_DISPATCHED.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// How many commands [`Self::send_command`] has handed to the bot task.
+    /// Read right after a send, it is that command's sequence number.
+    pub fn dispatched_commands(&self) -> u64 {
+        COMMANDS_DISPATCHED.load(Ordering::SeqCst)
+    }
+
+    /// How long ago the bot task finished `execute_command` for the command
+    /// with sequence number `seq`, or `None` while it has not. A GUI flow
+    /// carries on after that in the window handlers; a chat line or a skipped
+    /// order is done.
+    pub fn executed_since(&self, seq: u64) -> Option<std::time::Duration> {
+        (COMMANDS_EXECUTED.load(Ordering::SeqCst) >= seq).then(|| {
+            std::time::Duration::from_millis(
+                mono_ms().saturating_sub(LAST_EXECUTED_AT_MS.load(Ordering::SeqCst)),
+            )
+        })
     }
 
     /// Get the current action counter value
@@ -2615,6 +2635,11 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
         tokio::spawn(async move {
             command_processor(command_bot, command_state).await;
         });
+        let closer_bot = bot.clone();
+        let closer_state = state.clone();
+        tokio::spawn(async move {
+            leftover_window_closer(closer_bot, closer_state).await;
+        });
     }
 
     // While an intentional disconnect (humanization rest break) is in effect,
@@ -3501,6 +3526,10 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // Record the instant the OpenScreen packet reaches our
                     // event handler via the Event::Packet channel pipeline.
                     let event_handler_at = std::time::Instant::now();
+                    // Before any state is read for this window: a claim guard
+                    // that gives up sees either this count or, holding the
+                    // state lock, has already made the handlers see Idle.
+                    WINDOWS_OPENED.fetch_add(1, Ordering::SeqCst);
 
                     // If a purchase is in-flight, compare the ECS observer timestamp
                     // (set by PacketAcceleratorPlugin during apply_deferred) with the
@@ -4132,9 +4161,256 @@ async fn command_processor(bot: Client, state: BotClientState) {
                 if handle_disconnect_if_requested(&bot, &state) {
                     return;
                 }
+                COMMAND_EXECUTING.store(true, Ordering::SeqCst);
+                // A leftover-window close being written finishes first.
+                while LEFTOVER_CLOSE_IN_FLIGHT.load(Ordering::SeqCst) {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                }
                 execute_command(&bot, &cmd, &state).await;
+                COMMAND_EXECUTING.store(false, Ordering::SeqCst);
+                // Time first, so a reader that sees the count sees its time.
+                LAST_EXECUTED_AT_MS.store(mono_ms(), Ordering::SeqCst);
+                COMMANDS_EXECUTED.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+}
+
+/// Commands handed to the bot task ([`BotClient::send_command`]) and how many
+/// of them `execute_command` has finished, with when the last one finished
+/// (`mono_ms`). The queue uses them to see that a command which never goes
+/// busy (a chat line, a skipped order) is really done.
+static COMMANDS_DISPATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMMANDS_EXECUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_EXECUTED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When the last ContainerClose went out (`mono_ms`, 0 = never).
+static LAST_CLOSE_SENT_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A command's first packet goes at least one server tick after our last
+/// ContainerClose, as with SafeClose's own wait: the close and the command
+/// then reach Hypixel in order and in different ticks. Matters when the
+/// window was closed just before the command started (a lost buy closes its
+/// view and goes Idle; the leftover-window closer).
+const CLOSE_TO_COMMAND_GAP_MS: u64 = 50;
+
+/// How long to hold a command's first packet after a close sent at
+/// `closed_at` (`mono_ms`, 0 = never), at `now`.
+fn close_gap_wait_ms(now: u64, closed_at: u64) -> u64 {
+    if closed_at == 0 {
+        return 0;
+    }
+    CLOSE_TO_COMMAND_GAP_MS.saturating_sub(now.saturating_sub(closed_at))
+}
+
+/// Windows the Event::Packet handler has seen open, ever. A claim whose count
+/// did not move since its `/ah` got no window at all.
+static WINDOWS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A claim that got no window this long after its `/ah` gives up, so a hung
+/// claim (server restart, lag) no longer holds buys for the 60 s queue
+/// timeout. The periodic claim sweep and the next purchase retry it.
+const CLAIM_NO_WINDOW_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a claim got no sign of life: still in its claim state, no newer
+/// command started, and no window opened since its `/ah`.
+fn claim_window_overdue(
+    now_state: BotState,
+    claim_state: BotState,
+    generation: (u64, u64),
+    windows_opened: (u64, u64),
+) -> bool {
+    now_state == claim_state && generation.0 == generation.1 && windows_opened.0 == windows_opened.1
+}
+
+/// Give up a claim whose `/ah` opened no window within
+/// [`CLAIM_NO_WINDOW_GIVE_UP`]. Only for `/ah`: a late "Auction House" can
+/// never be taken for a flip's auction view (the buy paths need "Auction
+/// View" in the title, and nothing clicks it while Idle), so going Idle early
+/// is safe. A late window is closed by the leftover-window closer, never
+/// clicked. A claim by `/viewauction <uuid>` opens a BIN Auction View, which a
+/// buy started meanwhile could take for its own, so it keeps the queue timeout.
+///
+/// `opened` is [`WINDOWS_OPENED`] read before the `/ah` was sent.
+fn spawn_claim_window_guard(
+    state: &BotClientState,
+    claim_state: BotState,
+    label: &'static str,
+    opened: u64,
+) {
+    let generation = state.command_generation.load(Ordering::SeqCst);
+    let bot_state = state.bot_state.clone();
+    let command_generation = state.command_generation.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(CLAIM_NO_WINDOW_GIVE_UP).await;
+        let mut current = bot_state.write();
+        if claim_window_overdue(
+            *current,
+            claim_state,
+            (command_generation.load(Ordering::SeqCst), generation),
+            (WINDOWS_OPENED.load(Ordering::SeqCst), opened),
+        ) {
+            *current = BotState::Idle;
+            drop(current);
+            warn!(
+                "[{}] No window {} s after /ah — giving up so buys aren't held; the claim sweep retries it",
+                label,
+                CLAIM_NO_WINDOW_GIVE_UP.as_secs()
+            );
+        }
+    });
+}
+
+/// How long a flow's window may stay open while the bot is Idle before it is
+/// closed: about a player's reaction to a finished menu. Never under
+/// [`LEFTOVER_WINDOW_MIN_MS`]: "Manage Auctions" is read for the web panel
+/// 300 ms after it opens, and a close turns the menu back into the inventory.
+const LEFTOVER_WINDOW_CLOSE_MEDIAN_MS: u64 = 500;
+const LEFTOVER_WINDOW_MIN_MS: u64 = 450;
+/// How often the leftover-window closer looks.
+const LEFTOVER_WINDOW_POLL_MS: u64 = 50;
+
+/// Set while `command_processor` runs a command. The leftover-window closer
+/// only acts between commands: flows awaited inside `execute_command` (island
+/// visit, profile swap, …) click their windows while Idle.
+static COMMAND_EXECUTING: AtomicBool = AtomicBool::new(false);
+/// Set while the leftover-window closer decides and writes a close. A command
+/// does not start meanwhile, so its first packet never overtakes that close
+/// (a close for an old window id after a new window opened is a packet no
+/// client sends).
+static LEFTOVER_CLOSE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The window being watched by [`LeftoverWindows`].
+#[derive(Debug, Clone, Copy)]
+struct WatchedWindow {
+    id: u8,
+    generation: u64,
+    /// Opened by (or used during) a bot flow, not asked for by hand.
+    leftover: bool,
+    /// `mono_ms` since which it has been open while Idle.
+    idle_since: Option<u64>,
+    wait_ms: u64,
+}
+
+/// Finds windows a flow left open when it went Idle: a listing's own "BIN
+/// Auction View" that opened after the listing was done, the Bazaar Orders
+/// window after Manage Orders, Manage Auctions after a claim, the auction view
+/// Hypixel re-opens after a buy. The next command closed each of them in
+/// SafeClose and waited 150 ms first; for a buy that was 150 ms later on the
+/// auction (37 of 811 buys, 2026-12-15..21). Closing them while Idle moves
+/// that close off the buy path. Same packet (one ContainerClose for a window
+/// that is open), no click.
+///
+/// A window counts as a leftover when it opened or was used while a flow ran
+/// (any busy state), or opened while Idle before any newer command started
+/// (the late reply to that flow). A window opened by a command that stays
+/// Idle (a `/ah` typed in the panel, the island visit) is left alone.
+#[derive(Debug, Default)]
+struct LeftoverWindows {
+    watched: Option<WatchedWindow>,
+    /// Command generation last seen in a busy state.
+    busy_generation: Option<u64>,
+}
+
+impl LeftoverWindows {
+    /// One look. Returns the window to close now. `last_click_ms` is when the
+    /// bot last clicked (`mono_ms`): a window clicked recently is in use.
+    fn poll(
+        &mut self,
+        now_ms: u64,
+        bot_state: BotState,
+        window: Option<u8>,
+        generation: u64,
+        last_click_ms: u64,
+        draw_wait_ms: impl FnOnce() -> u64,
+    ) -> Option<u8> {
+        let busy = !matches!(bot_state, BotState::Idle | BotState::GracePeriod);
+        if busy {
+            self.busy_generation = Some(generation);
+        }
+        let Some(id) = window else {
+            self.watched = None;
+            return None;
+        };
+        let fresh = self
+            .watched
+            .is_none_or(|w| w.id != id || w.generation != generation);
+        if fresh {
+            self.watched = Some(WatchedWindow {
+                id,
+                generation,
+                leftover: busy || self.busy_generation == Some(generation),
+                idle_since: None,
+                wait_ms: 0,
+            });
+        }
+        let watched = self.watched.as_mut()?;
+        if busy {
+            watched.leftover = true;
+            watched.idle_since = None;
+            return None;
+        }
+        if bot_state != BotState::Idle || !watched.leftover {
+            watched.idle_since = None;
+            return None;
+        }
+        let since = match watched.idle_since {
+            Some(since) => since,
+            None => {
+                watched.wait_ms = draw_wait_ms();
+                watched.idle_since = Some(now_ms);
+                now_ms
+            }
+        };
+        if now_ms.saturating_sub(since) < watched.wait_ms
+            || now_ms.saturating_sub(last_click_ms) < watched.wait_ms
+        {
+            return None;
+        }
+        // Once: if the close does not take, the next command's SafeClose does.
+        watched.leftover = false;
+        Some(id)
+    }
+}
+
+/// Close windows that flows left open, while the bot is Idle (see
+/// [`LeftoverWindows`]). Runs for the life of the bot task.
+async fn leftover_window_closer(bot: Client, state: BotClientState) {
+    let mut windows = LeftoverWindows::default();
+    loop {
+        tokio::time::sleep(tokio::time::Duration::from_millis(LEFTOVER_WINDOW_POLL_MS)).await;
+        if state.disconnect_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let bot_state = *state.bot_state.read();
+        let window = state.handlers.current_window_id();
+        let generation = state.command_generation.load(Ordering::SeqCst);
+        let last_click = LAST_CLICK_AT_MS.load(Ordering::SeqCst);
+        let Some(id) = windows.poll(mono_ms(), bot_state, window, generation, last_click, || {
+            human_timing::pause_ms(&mut rand::rng(), LEFTOVER_WINDOW_CLOSE_MEDIAN_MS)
+                .max(LEFTOVER_WINDOW_MIN_MS)
+        }) else {
+            continue;
+        };
+        // Announce the close, then re-check: a command starting now either
+        // sees the flag and waits for the close, or is seen here and wins.
+        LEFTOVER_CLOSE_IN_FLIGHT.store(true, Ordering::SeqCst);
+        // azalea must hold the same container open: after a server switch
+        // the tracked id can be stale, and a close for it is a packet no
+        // client sends (left to SafeClose, as before).
+        let still_ours = !COMMAND_EXECUTING.load(Ordering::SeqCst)
+            && *state.bot_state.read() == BotState::Idle
+            && state.command_generation.load(Ordering::SeqCst) == generation
+            && state.handlers.current_window_id() == Some(id)
+            && open_menu_id(&bot) == Some(i32::from(id));
+        if still_ours {
+            info!(
+                "[GUI] Closing window {} ({}) left open by the last flow, so the next command doesn't have to",
+                id,
+                state.handlers.current_window_title().unwrap_or_default()
+            );
+            send_raw_close(&bot, id, &state.handlers);
+        }
+        LEFTOVER_CLOSE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
 
@@ -4149,6 +4425,15 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
     state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
 
     info!("Executing command: {:?}", command.command_type);
+
+    // A window closed just before this command (leftover-window closer, a lost
+    // buy closing its view): keep one tick between that close and our first
+    // packet, as SafeClose's own wait does.
+    let gap = close_gap_wait_ms(mono_ms(), LAST_CLOSE_SENT_AT_MS.load(Ordering::SeqCst));
+    if gap > 0 {
+        debug!("[SafeClose] Last close {} ms ago — waiting {} ms", CLOSE_TO_COMMAND_GAP_MS - gap, gap);
+        tokio::time::sleep(tokio::time::Duration::from_millis(gap)).await;
+    }
 
     // Safety net: close any stale GUI window that is still open before executing
     // a new command.  Sending chat commands (e.g. /pickupstash, /ah, /bz) while a
@@ -4195,6 +4480,22 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                     return;
                 }
             };
+            // Coflnet challenge flip (overvalued on purpose, then corrected or
+            // named in its dialog): never buy it. Normally the correction comes
+            // 10 s after the flip, so this catches flips that waited in the queue.
+            if let Some(flag) = crate::challenge::flag(
+                Some(uuid),
+                &flip.item_name,
+                flip.received_at.unwrap_or_else(std::time::Instant::now),
+            ) {
+                warn!(
+                    "[Challenge] Not buying '{}' ({}): {}",
+                    flip.item_name,
+                    uuid,
+                    flag.describe()
+                );
+                return;
+            }
             let chat_command = format!("/viewauction {}", uuid);
 
             // Bed flip (auction still in its grace period): the buy is timed to
@@ -4607,7 +4908,11 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 send_chat_command(bot, &format!("/viewauction {}", uuid));
             } else {
                 info!("Claiming sold items via /ah");
+                let opened = WINDOWS_OPENED.load(Ordering::SeqCst);
                 send_chat_command(bot, "/ah");
+                *state.bot_state.write() = BotState::ClaimingSold;
+                spawn_claim_window_guard(state, BotState::ClaimingSold, "ClaimSold", opened);
+                return;
             }
             *state.bot_state.write() = BotState::ClaimingSold;
         }
@@ -4616,8 +4921,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.claim_sold_uuid.write() = None;
             state.claim_sold_uuid_queue.write().clear();
             info!("Claiming purchased item via /ah");
+            let opened = WINDOWS_OPENED.load(Ordering::SeqCst);
             send_chat_command(bot, "/ah");
             *state.bot_state.write() = BotState::ClaimingPurchased;
+            spawn_claim_window_guard(state, BotState::ClaimingPurchased, "ClaimPurchased", opened);
         }
         CommandType::CheckCookie => {
             let auto_cookie_hours = *state.auto_cookie_hours.read();
@@ -9888,7 +10195,10 @@ fn write_container_close(bot: &Client, window_id: u8) -> bool {
         match raw_conn.write(ServerboundContainerClose {
             container_id: window_id as i32,
         }) {
-            Ok(()) => sent.set(true),
+            Ok(()) => {
+                sent.set(true);
+                LAST_CLOSE_SENT_AT_MS.store(mono_ms(), Ordering::SeqCst);
+            }
             Err(e) => error!(
                 "raw container close write failed (window {}): {e}",
                 window_id
@@ -12433,5 +12743,78 @@ mod tests {
         assert_eq!(format_price_for_sign(1234567.84), "1,234,567.8");
         // 1234567.06 * 10 = 12345670.6 → rounds to 12345671 → frac_digit = 1
         assert_eq!(format_price_for_sign(1234567.06), "1,234,567.1");
+    }
+
+    #[test]
+    fn a_flows_leftover_window_is_closed_once_idle_for_the_drawn_wait() {
+        use super::{BotState, LeftoverWindows};
+        let mut w = LeftoverWindows::default();
+        // ManageOrders (generation 7) runs with window 40 open, then goes Idle.
+        assert_eq!(w.poll(1_000, BotState::ManagingOrders, Some(40), 7, 0, || 0), None);
+        assert_eq!(w.poll(1_050, BotState::Idle, Some(40), 7, 0, || 500), None);
+        assert_eq!(w.poll(1_500, BotState::Idle, Some(40), 7, 0, || unreachable!()), None);
+        assert_eq!(w.poll(1_550, BotState::Idle, Some(40), 7, 0, || unreachable!()), Some(40));
+        // Only once.
+        assert_eq!(w.poll(1_600, BotState::Idle, Some(40), 7, 0, || 0), None);
+    }
+
+    #[test]
+    fn a_late_window_of_the_last_flow_is_a_leftover_but_a_new_commands_is_not() {
+        use super::{BotState, LeftoverWindows};
+        let mut w = LeftoverWindows::default();
+        // A listing (generation 3) ends; its own BIN Auction View opens 2.6 s
+        // later while Idle, before any other command: closed.
+        assert_eq!(w.poll(0, BotState::Selling, None, 3, 0, || 0), None);
+        assert_eq!(w.poll(100, BotState::Idle, None, 3, 0, || 0), None);
+        assert_eq!(w.poll(2_700, BotState::Idle, Some(12), 3, 0, || 450), None);
+        assert_eq!(w.poll(3_150, BotState::Idle, Some(12), 3, 0, || 0), Some(12));
+        // A /ah sent from the panel (generation 4, stays Idle): left alone.
+        assert_eq!(w.poll(5_000, BotState::Idle, Some(13), 4, 0, || 450), None);
+        assert_eq!(w.poll(9_000, BotState::Idle, Some(13), 4, 0, || 450), None);
+        // A manual /viewauction promoted to a buy: closed after the buy ends.
+        assert_eq!(w.poll(9_050, BotState::Purchasing, Some(14), 5, 0, || 0), None);
+        assert_eq!(w.poll(9_500, BotState::Idle, Some(14), 5, 0, || 450), None);
+        assert_eq!(w.poll(9_950, BotState::Idle, Some(14), 5, 0, || 0), Some(14));
+    }
+
+    #[test]
+    fn a_window_is_not_closed_in_grace_period_or_right_after_a_click() {
+        use super::{BotState, LeftoverWindows};
+        let mut w = LeftoverWindows::default();
+        assert_eq!(w.poll(0, BotState::ClaimingSold, Some(20), 9, 0, || 0), None);
+        assert_eq!(w.poll(100, BotState::GracePeriod, Some(20), 9, 0, || 450), None);
+        assert_eq!(w.poll(5_000, BotState::GracePeriod, Some(20), 9, 0, || 450), None);
+        // Idle from 5 050; a click at 5 300 holds it until 5 750.
+        assert_eq!(w.poll(5_050, BotState::Idle, Some(20), 9, 5_300, || 450), None);
+        assert_eq!(w.poll(5_600, BotState::Idle, Some(20), 9, 5_300, || 0), None);
+        assert_eq!(w.poll(5_750, BotState::Idle, Some(20), 9, 5_300, || 0), Some(20));
+        // Busy again (new flow) before the wait ran out: nothing.
+        let mut w = LeftoverWindows::default();
+        assert_eq!(w.poll(0, BotState::Bazaar, Some(21), 10, 0, || 0), None);
+        assert_eq!(w.poll(50, BotState::Idle, Some(21), 10, 0, || 450), None);
+        assert_eq!(w.poll(100, BotState::Purchasing, Some(21), 11, 0, || 0), None);
+        assert_eq!(w.poll(2_000, BotState::Purchasing, Some(21), 11, 0, || 0), None);
+    }
+
+    #[test]
+    fn a_command_waits_one_tick_after_a_close() {
+        use super::close_gap_wait_ms;
+        assert_eq!(close_gap_wait_ms(10_000, 0), 0);
+        assert_eq!(close_gap_wait_ms(10_000, 9_997), 47);
+        assert_eq!(close_gap_wait_ms(10_000, 9_950), 0);
+        assert_eq!(close_gap_wait_ms(10_000, 5_000), 0);
+    }
+
+    #[test]
+    fn a_claim_gives_up_only_when_no_window_opened_and_nothing_newer_ran() {
+        use super::{claim_window_overdue, BotState};
+        let s = BotState::ClaimingPurchased;
+        assert!(claim_window_overdue(s, s, (5, 5), (40, 40)));
+        // A window opened (the claim is moving, or a late one is coming in).
+        assert!(!claim_window_overdue(s, s, (5, 5), (41, 40)));
+        // The claim finished, or something else runs now.
+        assert!(!claim_window_overdue(BotState::Idle, s, (5, 5), (40, 40)));
+        assert!(!claim_window_overdue(BotState::Purchasing, s, (6, 5), (40, 40)));
+        assert!(!claim_window_overdue(s, s, (6, 5), (40, 40)));
     }
 }
