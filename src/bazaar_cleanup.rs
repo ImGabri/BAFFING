@@ -78,6 +78,18 @@ pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
     );
     (stacks >= cap).then_some(stacks)
 }
+/// The last order pass before a rest break is running: flip intake is off and
+/// the process restarts right after it, so this is never cleared.
+pub static PRE_BREAK: AtomicBool = AtomicBool::new(false);
+/// Cancels Hypixel confirmed in chat ("[Bazaar] Cancelled! ...") so far.
+pub static CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether order management goes on during the AH flip window: the login
+/// cleanup and the pre-break pass do.
+pub fn ignores_ah_window() -> bool {
+    is_active() || PRE_BREAK.load(Ordering::Relaxed)
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STARTED_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -286,7 +298,8 @@ async fn fetch_bazaar_names(client: &reqwest::Client) -> HashMap<String, String>
 
 /// Coflnet's search, for names the item list lacks (enchanted books such as
 /// "Vampiric Vitality V" -> ENCHANTMENT_MANA_VAMPIRE_5). Takes the first hit
-/// that is a bazaar product.
+/// that is a bazaar product of exactly that name: the search is fuzzy
+/// ("Ferocious Vitality V" returned only the level 8 book).
 async fn search_tag(
     client: &reqwest::Client,
     name: &str,
@@ -296,9 +309,23 @@ async fn search_tag(
     url.path_segments_mut().ok()?.push(name.trim());
     let hits: Vec<serde_json::Value> = client.get(url).send().await.ok()?.json().await.ok()?;
     hits.iter()
+        .filter(|h| {
+            h.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| is_search_hit_for(name, n))
+        })
         .filter_map(|h| h.get("id").and_then(|i| i.as_str()))
         .find(|id| quotes.contains_key(*id))
         .map(str::to_string)
+}
+
+/// Whether a search hit names the item: "legion 1 enchant - bazaar" for
+/// "Legion I", else the same name.
+fn is_search_hit_for(name: &str, hit: &str) -> bool {
+    let hit = norm(hit);
+    let hit = hit.strip_suffix(" bazaar").unwrap_or(&hit);
+    let key = norm(name);
+    hit == key || crate::bazaar_market::book_list_name(&key).is_some_and(|(n, _)| n == hit)
 }
 
 // ── Decisions (pure, unit-tested) ───────────────────────────────────────────
@@ -512,25 +539,21 @@ pub fn bot_stack_count(
 
 /// One last look at the orders window before a rest break: collects what has
 /// filled and refreshes the order list the web panel shows during the break.
-/// Waits at most 25 s; skipped when bazaar flips are off (the bot then never
-/// touches the orders window on its own).
+/// Before a break of 15 min or more it also cancels the BUY orders and looks
+/// again whether they are gone. At most about 25 + 60 s; skipped when bazaar
+/// flips are off (the bot then never touches the orders window on its own).
 pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || !IN_GAME.load(Ordering::Relaxed) {
         return;
     }
     info!("[BzCleanup] Refreshing bazaar orders before the break");
-    let done = run_cmd(
-        queue,
-        CommandType::ManageOrders {
-            cancel_open: false,
-            target_item: None,
-        },
-        Duration::from_secs(25),
-    )
-    .await;
-    if !done {
-        warn!("[BzCleanup] Pre-break order refresh did not finish in 25 s");
-        return;
+    // Without this the queue drops every ManageOrders of a break that starts
+    // in the AH flip window (2026-12-21 18:09 and 12-22 02:26: buys reported
+    // as cancelled stayed open for the whole break).
+    PRE_BREAK.store(true, Ordering::Relaxed);
+    let mut seen = visit_orders(queue, Duration::from_secs(25)).await;
+    if seen.is_none() {
+        warn!("[BzCleanup] Pre-break order refresh got no orders window");
     }
     // Cancel the unfilled BUY orders: a buy that fills while the bot is
     // away means the price fell to it, and every Dec 17-21 loss was held
@@ -539,34 +562,56 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if break_secs < 15 * 60 {
         return; // short pause: keep the buy orders
     }
-    let (_, orders, _) = snapshot();
-    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let left = || deadline.saturating_duration_since(Instant::now());
     let mut cancelled = 0;
-    for (name, is_buy, amount, price) in orders.into_iter().filter(|o| o.1) {
-        if started.elapsed() > Duration::from_secs(60) {
+    // BUY orders the last read showed, less those cancelled since.
+    let mut open = 0;
+    for _ in 0..3 {
+        let buys = open_buys(&seen);
+        open = buys.len();
+        if seen.is_some() && buys.is_empty() {
             break;
         }
-        info!("[BzCleanup] Cancelling BUY {} x{} @ {:.1} before the break", name, amount, price);
-        if run_cmd(
-            queue,
-            CommandType::ManageOrders {
-                cancel_open: true,
-                target_item: Some(crate::types::BazaarOrderTarget {
-                    item_name: name.clone(),
-                    is_buy,
-                    price_per_unit: Some(price),
-                }),
-            },
-            Duration::from_secs(20),
-        )
-        .await
-        {
-            cancelled += 1;
+        for (name, is_buy, amount, price) in buys {
+            // A cancel takes up to ~8 s; don't start one that can't finish.
+            if left() < Duration::from_secs(8) {
+                break;
+            }
+            info!("[BzCleanup] Cancelling BUY {} x{} @ {:.1} before the break", name, amount, price);
+            let timeout = left().min(Duration::from_secs(20));
+            if cancel_order(queue, &name, is_buy, price, timeout).await {
+                cancelled += 1;
+                open -= 1;
+            } else {
+                warn!("[BzCleanup] BUY {} x{} not confirmed as cancelled", name, amount);
+            }
+        }
+        if left() < Duration::from_secs(5) {
+            break;
+        }
+        // What the window really shows now; anything left gets another try.
+        let again = visit_orders(queue, left().min(Duration::from_secs(20))).await;
+        if again.is_some() {
+            open = open_buys(&again).len();
+            seen = again;
         }
     }
     if cancelled > 0 {
         info!("[BzCleanup] {} buy order(s) cancelled before the break", cancelled);
     }
+    if open > 0 {
+        warn!("[BzCleanup] {} buy order(s) still open going into the break", open);
+    }
+}
+
+/// The BUY orders of an orders-window read.
+fn open_buys(seen: &Option<(Vec<IngameOrder>, usize)>) -> Vec<IngameOrder> {
+    seen.iter()
+        .flat_map(|(orders, _)| orders.iter())
+        .filter(|o| o.1)
+        .cloned()
+        .collect()
 }
 
 // ── Inventory watch ─────────────────────────────────────────────────────────
@@ -798,8 +843,38 @@ async fn run_cmd(queue: &CommandQueue, cmd: CommandType, timeout: Duration) -> b
     true
 }
 
+/// Cancel one order and wait for it. True only when Hypixel confirmed a cancel
+/// in chat meanwhile: the command also "finishes" when it was dropped, cut
+/// short by a buy, or when the click was ignored.
+async fn cancel_order(
+    queue: &CommandQueue,
+    item_name: &str,
+    is_buy: bool,
+    price: f64,
+    timeout: Duration,
+) -> bool {
+    let before = CANCELS_CONFIRMED.load(Ordering::SeqCst);
+    run_cmd(
+        queue,
+        CommandType::ManageOrders {
+            cancel_open: true,
+            target_item: Some(BazaarOrderTarget {
+                item_name: item_name.to_string(),
+                is_buy,
+                price_per_unit: Some(price),
+            }),
+        },
+        timeout,
+    )
+    .await;
+    CANCELS_CONFIRMED.load(Ordering::SeqCst) != before
+}
+
 /// Open the orders window (collect-only pass) and wait for its snapshot.
-async fn visit_orders(queue: &CommandQueue) -> Option<(Vec<IngameOrder>, usize)> {
+async fn visit_orders(
+    queue: &CommandQueue,
+    timeout: Duration,
+) -> Option<(Vec<IngameOrder>, usize)> {
     let before = snapshot().0;
     run_cmd(
         queue,
@@ -807,7 +882,7 @@ async fn visit_orders(queue: &CommandQueue) -> Option<(Vec<IngameOrder>, usize)>
             cancel_open: false,
             target_item: None,
         },
-        Duration::from_secs(45),
+        timeout,
     )
     .await;
     let (seq, orders, claimable) = snapshot();
@@ -874,7 +949,7 @@ async fn run_inner(
         if !is_active() {
             return Err("time limit reached while collecting".into());
         }
-        let Some((o, claimable)) = visit_orders(queue).await else {
+        let Some((o, claimable)) = visit_orders(queue, Duration::from_secs(45)).await else {
             stuck += 1;
             if stuck >= 2 {
                 break;
@@ -913,9 +988,11 @@ async fn run_inner(
         if tag_of.contains_key(&key) {
             continue;
         }
-        let tag = match names.get(&key) {
-            Some(t) if quotes.contains_key(t) => Some(t.clone()),
-            _ => search_tag(&client, name, &quotes).await,
+        let known = crate::bazaar_market::resolve_tag(&key, &names, |t| quotes.contains_key(t))
+            .filter(|t| quotes.contains_key(t));
+        let tag = match known {
+            Some(t) => Some(t),
+            None => search_tag(&client, name, &quotes).await,
         };
         if tag.is_none() {
             warn!("[BzCleanup] No bazaar ID for order item \"{}\" — leaving it", name);
@@ -955,22 +1032,20 @@ async fn run_inner(
             price,
             best
         );
-        tracker.mark_cancelling(name, *is_buy);
-        let ok = run_cmd(
-            queue,
-            CommandType::ManageOrders {
-                cancel_open: true,
-                target_item: Some(BazaarOrderTarget {
-                    item_name: name.clone(),
-                    is_buy: *is_buy,
-                    price_per_unit: Some(*price),
-                }),
-            },
-            Duration::from_secs(45),
-        )
-        .await;
+        // Twice at most: the first try can be cut short by an AH buy, or only
+        // claim what a partly filled order had waiting.
+        let mut ok = false;
+        for _ in 0..2 {
+            if ok || !is_active() {
+                break;
+            }
+            tracker.mark_cancelling(name, *is_buy);
+            ok = cancel_order(queue, name, *is_buy, *price, Duration::from_secs(45)).await;
+        }
         if ok {
             cancelled += 1;
+        } else {
+            warn!("[BzCleanup] {} was not cancelled (no confirmation from Hypixel)", name);
         }
     }
 
@@ -1071,6 +1146,31 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_hits_must_name_the_same_book() {
+        assert!(is_search_hit_for("Legion I", "legion 1 enchant - bazaar"));
+        assert!(!is_search_hit_for("Legion I", "legion 2 enchant - bazaar"));
+        // Coflnet's only hits for "Ferocious Vitality V" on 2026-12-22.
+        assert!(!is_search_hit_for("Ferocious Vitality V", "vivacious vitality 8 enchant - bazaar"));
+        assert!(is_search_hit_for("§aEnchanted Titanium", "Enchanted Titanium"));
+        assert!(!is_search_hit_for("Enchanted Titanium", "Titanium"));
+    }
+
+    #[test]
+    fn open_buys_are_the_buy_orders_of_a_read() {
+        let read = Some((
+            vec![
+                ("Kismet Feather".to_string(), true, 10, 1.0),
+                ("Fine Jasper Gemstone".to_string(), false, 2, 3.0),
+            ],
+            0,
+        ));
+        let buys = open_buys(&read);
+        assert_eq!(buys.len(), 1);
+        assert_eq!(buys[0].0, "Kismet Feather");
+        assert!(open_buys(&None).is_empty());
+    }
 
     #[test]
     fn stack_cap_counts_only_bot_bought_units() {

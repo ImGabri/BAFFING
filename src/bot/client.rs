@@ -759,11 +759,52 @@ const WINDOW_CACHE_REBUILD_DEBOUNCE_MS: u64 = 100;
 /// updates into a single rebuild to keep the ECS World lock acquisition frequency low
 /// and reduce CPU spent on repeated JSON serialisation.
 const INVENTORY_CACHE_REBUILD_DEBOUNCE_MS: u64 = 100;
-/// Timeout (seconds) for `wait_for_collect_confirmation` and
-/// `wait_for_cancel_confirmation` to consider an action unprocessed.
+/// Timeout (seconds) for `wait_for_collect_confirmation` to consider a
+/// collect unprocessed.
 /// Raised from 5 → 8 to accommodate Hypixel server lag that caused
 /// frequent false "not confirmed" warnings and skipped events.
 const ORDER_ACTION_CONFIRMATION_TIMEOUT_SECS: u64 = 8;
+/// The same for a cancel: the slowest of 443 confirmed ones took 2.7 s.
+const ORDER_CANCEL_CONFIRMATION_TIMEOUT_SECS: u64 = 4;
+/// Hypixel ignores a cancel click that comes less than about 3 s after the
+/// last accepted cancel: no chat line, no window change (39 of 40 clicks
+/// under 3 s, 0 of 1197 above, 2026-12-17..22). [`wait_cancel_cooldown`]
+/// adds a pause of about 0.3 s, so cancels are about 3.5 s apart.
+const ORDER_CANCEL_COOLDOWN_MS: u64 = 3_200;
+/// While order slots are scarce, a partly filled BUY order is claimed only
+/// once it is full or has waited this long. Every partial claim is listed on
+/// its own, and such extra offers held 2.6 of the 21 slots on average
+/// whenever buying was blocked (2026-12-21/22).
+const PARTIAL_BUY_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+/// Slots are scarce with fewer than this many order slots free (buying stops
+/// at 2, see `bazaar_tracker::SELL_RESERVED_SLOTS`).
+const PARTIAL_BUY_SCARCE_SLOTS: usize = 5;
+/// Partly filled BUY orders waiting to be claimed, "name@price" -> since when.
+static PARTIAL_BUYS: Lazy<parking_lot::Mutex<HashMap<String, std::time::Instant>>> =
+    Lazy::new(Default::default);
+
+fn partial_buy_key(order_name: &str, unit_price: f64) -> String {
+    format!("{}@{:.1}", normalize_bazaar_order_text(order_name), unit_price)
+}
+
+/// Which of the partly filled BUY orders in the window, as (slot, key), are
+/// left alone for now. Also keeps `waiting` in line with the window.
+fn partial_buys_to_hold(
+    seen: &[(usize, String)],
+    waiting: &mut HashMap<String, std::time::Instant>,
+    slots_scarce: bool,
+    now: std::time::Instant,
+) -> Vec<usize> {
+    waiting.retain(|key, _| seen.iter().any(|(_, k)| k == key));
+    let mut held = Vec::new();
+    for (slot, key) in seen {
+        let since = *waiting.entry(key.clone()).or_insert(now);
+        if slots_scarce && now.saturating_duration_since(since) < PARTIAL_BUY_HOLD {
+            held.push(*slot);
+        }
+    }
+    held
+}
 /// Maximum number of cancel attempts per order before giving up.
 /// After this many failed cancel clicks in Order options, the order is skipped
 /// so the bot doesn't get stuck retrying indefinitely.
@@ -3552,6 +3593,11 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 }
             }
 
+            if clean_message.starts_with("[Bazaar] Cancelled!") {
+                ORDER_CANCELLED_AT_MS.store(mono_ms().max(1), Ordering::SeqCst);
+                crate::bazaar_cleanup::CANCELS_CONFIRMED.fetch_add(1, Ordering::SeqCst);
+            }
+
             // Detect bazaar order limit ("You reached your maximum of XY Bazaar orders!")
             // and clear it when an order fills ("Claimed ... coins from ...").
             if clean_message.contains("You reached your maximum of")
@@ -4477,6 +4523,78 @@ static ORDER_CLICK_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// Longest a buy waits for a Manage Orders click to settle: Hypixel answers a
 /// menu click in ~50-110 ms (median), so this is several times that.
 pub const ORDER_CLICK_SETTLE_MAX_MS: u64 = 500;
+
+/// When Hypixel last confirmed a bazaar cancel in chat (`mono_ms`, 0 = never).
+static ORDER_CANCELLED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Orders the last read of the orders window could still have claimed after
+/// the one it clicked (0 for a targeted run).
+static ORDERS_LEFT_TO_CLAIM: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How long a cancel click still has to wait at `now` after the cancel
+/// confirmed at `cancelled_at` (`mono_ms`, 0 = never).
+fn cancel_cooldown_left_ms(now: u64, cancelled_at: u64, cooldown: u64) -> u64 {
+    if cancelled_at == 0 {
+        return 0;
+    }
+    cooldown.saturating_sub(now.saturating_sub(cancelled_at))
+}
+
+/// Wait until Hypixel accepts another cancel. No click is pending meanwhile,
+/// so a waiting AH buy takes over as at any settled point. False when this
+/// flow no longer owns the bot: the caller must return without touching it.
+/// True as well when the window is gone; the caller checks that itself.
+async fn wait_cancel_cooldown(state: &BotClientState, window_id: u8) -> bool {
+    let cooldown = ORDER_CANCEL_COOLDOWN_MS + human_timing::pause_ms(&mut rand::rng(), 300);
+    // Set once per ManageOrders command, so it tells the runs apart.
+    let run = *state.manage_orders_deadline.read();
+    loop {
+        if *state.bot_state.read() != BotState::ManagingOrders
+            || *state.manage_orders_deadline.read() != run
+        {
+            return false;
+        }
+        if *state.last_window_id.read() != window_id {
+            return true;
+        }
+        let left = cancel_cooldown_left_ms(
+            mono_ms(),
+            ORDER_CANCELLED_AT_MS.load(Ordering::SeqCst),
+            cooldown,
+        );
+        if left == 0 {
+            return true;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(left.min(100))).await;
+    }
+}
+
+/// After a claim: queue another collect-only pass when the window showed more
+/// orders to claim, instead of waiting for the next routine visit. Never
+/// carries `cancel_open`: without a target that cancels whatever comes first
+/// (2026-12-21 09:54, Fine Sapphire x50). The login cleanup and the pre-break
+/// pass make their own visits.
+fn requeue_claims(state: &BotClientState) {
+    let left = ORDERS_LEFT_TO_CLAIM.load(Ordering::SeqCst);
+    if left == 0 || crate::bazaar_cleanup::ignores_ah_window() {
+        return;
+    }
+    let queue = state.command_queue.read().clone();
+    let Some(queue) = queue else { return };
+    // The running command is this one: only a queued one makes this needless.
+    if queue.has_queued_manage_orders() {
+        return;
+    }
+    info!("[ManageOrders] {} more order(s) to claim — re-queuing ManageOrders", left);
+    queue.enqueue(
+        crate::types::CommandType::ManageOrders {
+            cancel_open: false,
+            target_item: None,
+        },
+        crate::types::CommandPriority::Normal,
+        false,
+    );
+}
 
 /// Whether a Manage Orders click has settled: none pending, a window opened
 /// since it went out, or it is [`ORDER_CLICK_SETTLE_MAX_MS`] old.
@@ -7309,6 +7427,9 @@ async fn handle_window_interaction(
                 let mut sell_orders: Vec<OrderEntry> = Vec::new();
                 let mut buy_orders: Vec<OrderEntry> = Vec::new();
                 let mut claimable_seen = 0usize;
+                // Partly filled orders with something to claim, by slot.
+                let mut part_sells: Vec<usize> = Vec::new();
+                let mut part_buys: Vec<(usize, String)> = Vec::new();
                 // Every sell offer the window shows (processed ones included),
                 // as (item, unit price), and how many orders it showed at all.
                 let mut live_sells: Vec<(String, f64)> = Vec::new();
@@ -7322,16 +7443,25 @@ async fn handle_window_interaction(
                         if !should_treat_as_bazaar_order_slot(&name, identity.as_ref()) {
                             continue;
                         }
-                        // Counted before the processed filter: an order whose
-                        // claim click did nothing is still waiting.
-                        if is_order_claimable_from_lore(&lore) {
-                            claimable_seen += 1;
-                        }
                         orders_seen += 1;
                         let shown_is_buy = identity
                             .as_ref()
                             .map(|(b, _)| *b)
                             .unwrap_or_else(|| is_buy_bazaar_order_name(&name));
+                        // Counted before the processed filter: an order whose
+                        // claim click did nothing is still waiting.
+                        if is_order_claimable_from_lore(&lore) {
+                            let partly = parse_filled_amount_from_lore(&lore)
+                                .is_some_and(|(filled, total)| filled < total);
+                            if !partly || crate::bazaar_cleanup::ignores_ah_window() {
+                                claimable_seen += 1;
+                            } else if shown_is_buy {
+                                let price = parse_unit_price_from_lore(&lore).unwrap_or(0.0);
+                                part_buys.push((i, partial_buy_key(&name, price)));
+                            } else {
+                                part_sells.push(i);
+                            }
+                        }
                         if !shown_is_buy {
                             let item_key = match &identity {
                                 Some((_, item)) => item.clone(),
@@ -7388,6 +7518,25 @@ async fn handle_window_interaction(
 
                 let total_orders = sell_orders.len() + buy_orders.len();
 
+                // Partly filled orders are no reason for a visit of their own:
+                // the coins of a half-sold offer can wait (39% of sell claims
+                // on 2026-12-21/22), and a half-filled buy is better claimed
+                // and listed once.
+                let order_limit =
+                    crate::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
+                let held_buys = partial_buys_to_hold(
+                    &part_buys,
+                    &mut PARTIAL_BUYS.lock(),
+                    orders_seen + PARTIAL_BUY_SCARCE_SLOTS > order_limit,
+                    std::time::Instant::now(),
+                );
+                claimable_seen += part_buys.len() - held_buys.len();
+                for order in sell_orders.iter_mut().chain(buy_orders.iter_mut()) {
+                    if part_sells.contains(&order.0) || held_buys.contains(&order.0) {
+                        order.4 = false;
+                    }
+                }
+
                 // Emit a reconciliation snapshot so the tracker can remove
                 // stale entries that no longer exist in-game.
                 {
@@ -7429,6 +7578,17 @@ async fn handle_window_interaction(
                         inv_full = false;
                     }
                 }
+                // Claims left for a follow-up pass once one is clicked now.
+                let to_claim = if target_item.is_some() {
+                    0
+                } else {
+                    let buys = if inv_full {
+                        0
+                    } else {
+                        buy_orders.iter().filter(|o| o.4).count()
+                    };
+                    sell_orders.iter().filter(|o| o.4).count() + buys
+                };
                 let chosen_order: Option<OrderEntry> = if let Some(ref target) = target_item {
                     // Targeted cancel: find the specific order matching the web GUI
                     // request or COFL's `cancelOrder` message.
@@ -7509,6 +7669,14 @@ async fn handle_window_interaction(
                                 })
                                 .cloned()
                         })
+                        // Nothing else to do in this visit: take the coins of
+                        // a partly sold offer while the window is open.
+                        .or_else(|| {
+                            sell_orders
+                                .iter()
+                                .find(|o| part_sells.contains(&o.0))
+                                .cloned()
+                        })
                 } else {
                     // cancel mode: sell first, then buy (original behaviour)
                     sell_orders
@@ -7531,11 +7699,13 @@ async fn handle_window_interaction(
                         order_name,
                         order_identity,
                         _processed_key,
-                        _claimable,
+                        claimable,
                         order_filled_amount,
-                        _,
-                        _,
+                        order_amount,
+                        order_unit_price,
                     )) => {
+                        ORDERS_LEFT_TO_CLAIM
+                            .store(to_claim - usize::from(claimable && to_claim > 0), Ordering::SeqCst);
                         let order_is_buy = order_identity
                             .as_ref()
                             .map(|(b, _)| *b)
@@ -7599,6 +7769,7 @@ async fn handle_window_interaction(
                         let click_deadline =
                             tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
                         let mut order_options_opened = false;
+                        let mut window_changed = false;
                         loop {
                             tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
                             // An AH buy took over once the click had settled: the
@@ -7622,6 +7793,7 @@ async fn handle_window_interaction(
                                     // No title available — assume Order options for safety.
                                     order_options_opened = true;
                                 }
+                                window_changed = true;
                                 break;
                             }
                             if state.inventory_full.load(Ordering::Relaxed) && order_is_buy {
@@ -7644,7 +7816,15 @@ async fn handle_window_interaction(
                                 "[ManageOrders] Order \"{}\" collected (no Order options opened)",
                                 order_name
                             );
-                            if !order_is_buy {
+                            if order_is_buy {
+                                // What fills from here on waits anew.
+                                PARTIAL_BUYS
+                                    .lock()
+                                    .remove(&partial_buy_key(&order_name, order_unit_price));
+                            }
+                            let partly_filled =
+                                order_filled_amount.is_some_and(|filled| filled < order_amount);
+                            if !order_is_buy && !partly_filled {
                                 // Fully filled and claimed: the next offer is a new lot.
                                 match &order_identity {
                                     Some((_, item)) => forget_sell_offer(item),
@@ -7685,28 +7865,18 @@ async fn handle_window_interaction(
                             end_manage_orders(state);
                         }
 
-                        // If there are more orders to process, immediately
+                        // If there are more orders to claim, immediately
                         // re-queue ManageOrders so we don't wait for the
-                        // periodic timer (up to 60s) between each order.
+                        // next routine visit between each order. Not after a
+                        // click without a reaction: the next pass would pick
+                        // the same order again.
                         // Only re-queue when the order was collected directly
                         // (order_options_opened == false).  When Order options
                         // opened, the Order options handler takes over and will
                         // go Idle after it finishes — we must not re-queue here
                         // because that handler is still active.
-                        if total_orders > 1 && !order_options_opened {
-                            if let Some(queue) = state.command_queue.read().as_ref() {
-                                if !queue.has_manage_orders() && target_item.is_none() {
-                                    info!("[ManageOrders] {} more order(s) remain — re-queuing ManageOrders", total_orders - 1);
-                                    queue.enqueue(
-                                        crate::types::CommandType::ManageOrders {
-                                            cancel_open,
-                                            target_item: None,
-                                        },
-                                        crate::types::CommandPriority::Normal,
-                                        false,
-                                    );
-                                }
-                            }
+                        if window_changed && !order_options_opened {
+                            requeue_claims(state);
                         }
                     }
                 }
@@ -7750,7 +7920,9 @@ async fn handle_window_interaction(
                 } else {
                     // Protect recently-placed orders (< 5 min) from cancellation,
                     // even in cancel_open (startup) mode.
-                    let too_young_to_cancel = is_order_below_min_cancel_age(&order_identity);
+                    // Not before a rest break: a buy must not stay open offline.
+                    let too_young_to_cancel = is_order_below_min_cancel_age(&order_identity)
+                        && !crate::bazaar_cleanup::PRE_BREAK.load(Ordering::Relaxed);
                     if too_young_to_cancel {
                         info!(
                         "[ManageOrders] Order \"{}\" is less than {} seconds old — too young to cancel",
@@ -7841,6 +8013,7 @@ async fn handle_window_interaction(
                             }
                         }
 
+                        let mut partial_collected = false;
                         if let Some(cs) = collect_slot_probe {
                             // Partially filled order — collect before closing.
                             info!("[ManageOrders] Partially filled order \"{}\" — clicking Collect at slot {} (collect-only)", order_name, cs);
@@ -7858,6 +8031,7 @@ async fn handle_window_interaction(
                                 )
                                 .await
                                 {
+                                    partial_collected = true;
                                     if let Some((ctx_is_buy, _, _, _)) = order_ctx.as_ref() {
                                         let _ =
                                             state.event_tx.send(BotEvent::BazaarOrderCollected {
@@ -7900,22 +8074,10 @@ async fn handle_window_interaction(
                         *state.manage_orders_deadline.write() = None;
                         end_manage_orders(state);
 
-                        // Re-queue so remaining orders are processed without
+                        // Re-queue so remaining claims are processed without
                         // waiting for the full periodic-check interval.
-                        if collect_slot_probe.is_some() {
-                            if let Some(queue) = state.command_queue.read().as_ref() {
-                                if !queue.has_manage_orders() {
-                                    info!("[ManageOrders] Re-queuing ManageOrders after partial collect in Order options");
-                                    queue.enqueue(
-                                        crate::types::CommandType::ManageOrders {
-                                            cancel_open,
-                                            target_item: None,
-                                        },
-                                        crate::types::CommandPriority::Normal,
-                                        false,
-                                    );
-                                }
-                            }
+                        if partial_collected {
+                            requeue_claims(state);
                         }
                     } else {
                         // cancel_open mode OR cancel_due_to_age: look for Cancel/Collect buttons.
@@ -8008,6 +8170,9 @@ async fn handle_window_interaction(
                                         &bot.menu().expect("client inventory unavailable").slots(),
                                         "Cancel",
                                     ) {
+                                        if !wait_cancel_cooldown(state, window_id).await {
+                                            return;
+                                        }
                                         if *state.last_window_id.read() == window_id {
                                             info!("[ManageOrders] Clicking Cancel at slot {} after collecting in Order options", cancel_after);
                                             if !begin_order_click(state) {
@@ -8066,6 +8231,9 @@ async fn handle_window_interaction(
                             }
                         } else if let Some(cs) = cancel_slot {
                             if (cancel_open || cancel_due_to_age) && !cancel_exceeded {
+                                if !wait_cancel_cooldown(state, window_id).await {
+                                    return;
+                                }
                                 if *state.last_window_id.read() == window_id {
                                     info!("[ManageOrders] Clicking Cancel at slot {} in Order options", cs);
                                     if !begin_order_click(state) {
@@ -8136,20 +8304,8 @@ async fn handle_window_interaction(
                         state.bazaar_at_limit.store(false, Ordering::Relaxed);
                         end_manage_orders(state);
 
-                        // Re-queue so remaining orders are processed promptly.
-                        if let Some(queue) = state.command_queue.read().as_ref() {
-                            if !queue.has_manage_orders() {
-                                info!("[ManageOrders] Re-queuing ManageOrders after Order options (cancel/collect)");
-                                queue.enqueue(
-                                    crate::types::CommandType::ManageOrders {
-                                        cancel_open,
-                                        target_item: None,
-                                    },
-                                    crate::types::CommandPriority::Normal,
-                                    false,
-                                );
-                            }
-                        }
+                        // Re-queue so remaining claims are processed promptly.
+                        requeue_claims(state);
                     }
                 }
             } else {
@@ -10928,7 +11084,8 @@ fn send_raw_close(bot: &Client, window_id: u8, handlers: &BotEventHandlers) {
 ///
 /// The click has its reaction once this returns. `false` too when an AH buy
 /// took the bot over meanwhile: the window is the buy's then, so a changed
-/// window proves nothing about the order.
+/// window proves nothing about the order. Hypixel's "[Bazaar] Cancelled!"
+/// line proves the cancel in every case.
 async fn wait_for_cancel_confirmation(
     bot: &Client,
     last_window_id: &Arc<RwLock<u8>>,
@@ -10947,11 +11104,19 @@ async fn wait_for_cancel_confirmation_inner(
     window_id: u8,
 ) -> bool {
     let deadline = tokio::time::Instant::now()
-        + tokio::time::Duration::from_secs(ORDER_ACTION_CONFIRMATION_TIMEOUT_SECS);
+        + tokio::time::Duration::from_secs(ORDER_CANCEL_CONFIRMATION_TIMEOUT_SECS);
+    let clicked_at = ORDER_CLICK_AT_MS.load(Ordering::SeqCst).max(1);
+    let chat_confirmed = || ORDER_CANCELLED_AT_MS.load(Ordering::SeqCst) >= clicked_at;
     loop {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        if chat_confirmed() {
+            return true;
+        }
         if *bot_state.read() != BotState::ManagingOrders {
-            return false;
+            // The refreshed list or a buy ended the flow; the chat line may
+            // still be on its way (99% within 134 ms, at most 350).
+            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+            return chat_confirmed();
         }
         // Window changed — server processed the action
         if *last_window_id.read() != window_id {
@@ -11039,7 +11204,10 @@ fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id:
     // AH purchase flow.  The order will be re-queued after the AH pause.
     // Not during the login bazaar cleanup: it lets only huge AH flips through,
     // and those preempt it via the queue anyway.
-    if state.bazaar_flips_paused.load(Ordering::Relaxed) && !crate::bazaar_cleanup::is_active() {
+    // The pre-break pass likewise: flip intake is off by then.
+    if state.bazaar_flips_paused.load(Ordering::Relaxed)
+        && !crate::bazaar_cleanup::ignores_ah_window()
+    {
         info!("[ManageOrders] AH flips incoming — aborting ManageOrders to free queue");
         send_raw_close(bot, window_id, &state.handlers);
         *state.manage_orders_deadline.write() = None;
@@ -12803,6 +12971,31 @@ mod tests {
             writeln!(f, "{}|sell|\u{E003} {}|1000000", chrono::Utc::now().timestamp(), item).unwrap();
         }
         assert!(last_logged_order_timestamp(false, &item).is_some());
+    }
+
+    #[test]
+    fn cancels_are_spaced_by_the_cooldown() {
+        use super::cancel_cooldown_left_ms;
+        assert_eq!(cancel_cooldown_left_ms(10_000, 0, 3_500), 0, "no cancel yet");
+        assert_eq!(cancel_cooldown_left_ms(10_000, 8_000, 3_500), 1_500);
+        assert_eq!(cancel_cooldown_left_ms(11_500, 8_000, 3_500), 0);
+        assert_eq!(cancel_cooldown_left_ms(60_000, 8_000, 3_500), 0);
+    }
+
+    #[test]
+    fn partly_filled_buys_wait_only_while_slots_are_scarce() {
+        use super::{partial_buys_to_hold, PARTIAL_BUY_HOLD};
+        let t0 = std::time::Instant::now();
+        let mut waiting = std::collections::HashMap::new();
+        let seen = vec![(12usize, "buy divan fragment@1.0".to_string())];
+        assert_eq!(partial_buys_to_hold(&seen, &mut waiting, true, t0), vec![12]);
+        // Enough free slots: claimed at once.
+        assert!(partial_buys_to_hold(&seen, &mut waiting, false, t0).is_empty());
+        // Waited long enough, counted from the first sight.
+        assert!(partial_buys_to_hold(&seen, &mut waiting, true, t0 + PARTIAL_BUY_HOLD).is_empty());
+        // Gone from the window: forgotten, a later fill starts anew.
+        assert!(partial_buys_to_hold(&[], &mut waiting, true, t0).is_empty());
+        assert!(waiting.is_empty());
     }
 
     #[test]

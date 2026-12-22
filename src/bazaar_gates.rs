@@ -150,6 +150,10 @@ pub fn is_attribute_shard(name: &str, tag: Option<&str>) -> bool {
         && !PLAIN_SHARDS.contains(&lname.as_str())
 }
 
+/// Highest top bid, as a multiple of Coflnet's price, that is still joined.
+/// Recommendations are at most a minute old.
+const MAX_BID_OVER_RECOMMENDATION: f64 = 1.3;
+
 /// Decide a buy. `coflnet_price`/`coflnet_amount` are the recommendation;
 /// `market` the live quote (None = no data yet: only the static rules apply
 /// and Coflnet's price/amount are kept); `median_24h` the item's 24 h median
@@ -193,14 +197,38 @@ pub fn decide_buy(
         }
     }
 
+    // The value cap holds for a single unit too: six orders over it on
+    // 2026-12-21/22 (Chimera I, First Master Star, Perfect Jade) tied up the
+    // most coins for the least profit.
+    let over_cap = |price: f64| {
+        (price > cfg.max_order_value).then(|| {
+            BuyDecision::Skip(format!(
+                "one unit costs {:.1}M, over the {:.0}M order cap",
+                price / 1e6,
+                cfg.max_order_value / 1e6
+            ))
+        })
+    };
+    if let Some(skip) = over_cap(coflnet_price) {
+        return skip;
+    }
     let Some(q) = market else {
+        let by_value = (cfg.max_order_value / coflnet_price.max(0.1)).floor() as u64;
         return BuyDecision::Buy {
             price_per_unit: coflnet_price,
-            amount: coflnet_amount.min(max_units.max(1)),
+            amount: coflnet_amount.min(max_units.max(1)).min(by_value.max(1)),
         };
     };
     if q.best_bid <= 0.0 || q.best_ask <= 0.0 {
         return BuyDecision::Skip("no bids or no offers on the book".into());
+    }
+    // A top bid far over the recommendation is not this item's book (a wrong
+    // product id) or a manipulated one: never follow it up.
+    if q.best_bid > coflnet_price * MAX_BID_OVER_RECOMMENDATION {
+        return BuyDecision::Skip(format!(
+            "top bid {:.1} does not fit the recommendation at {:.1}",
+            q.best_bid, coflnet_price
+        ));
     }
     // Someone already bid above Coflnet's price: join the top instead of
     // queueing behind (the margin check below still applies).
@@ -209,6 +237,9 @@ pub fn decide_buy(
     } else {
         coflnet_price
     };
+    if let Some(skip) = over_cap(price) {
+        return skip;
+    }
     let net = (q.best_ask - 0.1) * (1.0 - cfg.tax_percent / 100.0) / price - 1.0;
     if net * 100.0 < cfg.min_margin_percent {
         return BuyDecision::Skip(format!("net margin {:.2}% < {:.1}%", net * 100.0, cfg.min_margin_percent));
@@ -328,6 +359,34 @@ mod tests {
         assert!(matches!(decide_buy("Apex Dragon Shard", Some("SHARD_APEX_DRAGON"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
         assert!(matches!(decide_buy("Glacite Shard", Some("GLACITE_SHARD"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
         assert!(matches!(decide_buy("Packmaster Shard", Some("SHARD_PACKMASTER"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+    }
+
+    #[test]
+    fn one_unit_over_the_order_cap_is_not_bought() {
+        let m = Some(q(15_700_000.0, 17_000_000.0, 168_000.0));
+        assert!(matches!(decide_buy("First Master Star", None, 15_730_000.0, 1, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("First Master Star", None, 15_730_000.0, 1, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        // Outbid to just over the cap: skipped too.
+        let m = Some(q(15_000_000.0, 17_000_000.0, 168_000.0));
+        assert!(matches!(decide_buy("X", None, 14_900_000.0, 1, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        // Just under it: one unit.
+        let m = Some(q(14_000_000.0, 15_500_000.0, 168_000.0));
+        assert_eq!(
+            decide_buy("X", None, 14_000_000.0, 1, m, None, Exposure::default(), 128, &cfg()),
+            BuyDecision::Buy { price_per_unit: 14_000_000.0, amount: 1 }
+        );
+        // No market data: Coflnet's amount, cut to the cap.
+        assert_eq!(
+            decide_buy("X", None, 4_000_000.0, 10, None, None, Exposure::default(), 128, &cfg()),
+            BuyDecision::Buy { price_per_unit: 4_000_000.0, amount: 3 }
+        );
+    }
+
+    #[test]
+    fn a_book_that_does_not_fit_the_recommendation_is_not_followed() {
+        // 2M recommended, but the quote is another product's at 10M.
+        let m = Some(q(10_000_000.0, 11_000_000.0, 168_000.0));
+        assert!(matches!(decide_buy("Legion I", None, 2_000_000.0, 1, m, None, Exposure::default(), 30, &cfg()), BuyDecision::Skip(_)));
     }
 
     #[test]

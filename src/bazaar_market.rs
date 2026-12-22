@@ -7,7 +7,7 @@
 //! is read-only for callers: `quote_by_name` / `quote_by_tag` / `median_mid_24h`.
 //! See research-speed.md and /root/backtest/bazaar/strategy-research.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -86,13 +86,40 @@ pub fn quote_by_tag(tag: &str) -> Option<MarketQuote> {
 /// Gemstone" with its icon, ...). None when the name isn't a bazaar product.
 pub fn tag_for_name(name: &str) -> Option<String> {
     let m = MARKET.read();
-    let key = norm(name);
-    if let Some(t) = m.name_to_tag.get(&key) {
+    resolve_tag(&norm(name), &m.name_to_tag, |t| m.by_tag.contains_key(t))
+}
+
+/// Product id for a [`norm`]alised display name: Coflnet's item list, then the
+/// name as an id, then Coflnet's name for an enchanted book.
+pub fn resolve_tag(
+    key: &str,
+    names: &HashMap<String, String>,
+    is_product: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(t) = names.get(key) {
         return Some(t.clone());
     }
     // Plain upper-snake fallback ("Enchanted Titanium" -> ENCHANTED_TITANIUM).
     let guess = key.to_uppercase().replace([' ', '-'], "_").replace('\'', "");
-    m.by_tag.contains_key(&guess).then_some(guess)
+    if is_product(&guess) {
+        return Some(guess);
+    }
+    // Books only through Coflnet's list, never an id built from the name:
+    // "Looting VII" is ENCHANTMENT_LOOTING_NEW_7 while ENCHANTMENT_LOOTING_7
+    // exists too, and "Duplex I" is ENCHANTMENT_ULTIMATE_REITERATE_1.
+    let (list_name, level) = book_list_name(key)?;
+    let tag = names.get(&list_name)?;
+    (tag.starts_with("ENCHANTMENT_") && tag.ends_with(&format!("_{level}")) && is_product(tag))
+        .then(|| tag.clone())
+}
+
+/// Coflnet's list name and the level of an enchanted book the bazaar shows
+/// with a roman numeral: "legion i" -> ("legion 1 enchant", 1).
+pub fn book_list_name(key: &str) -> Option<(String, usize)> {
+    const ROMAN: [&str; 10] = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
+    let (base, roman) = key.rsplit_once(' ')?;
+    let level = ROMAN.iter().position(|r| *r == roman)? + 1;
+    Some((format!("{base} {level} enchant"), level))
 }
 
 /// Quote for a bazaar display name.
@@ -192,7 +219,9 @@ async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>
         .json()
         .await
         .ok()?;
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::new();
+    // A name two items share says nothing about which one is meant.
+    let mut ambiguous: HashSet<String> = HashSet::new();
     for it in v.as_array()? {
         let bazaar = it
             .get("flags")
@@ -205,9 +234,16 @@ async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>
             it.get("name").and_then(|x| x.as_str()),
             it.get("tag").and_then(|x| x.as_str()),
         ) {
-            out.insert(norm(name), tag.to_string());
+            let key = norm(name);
+            if out
+                .insert(key.clone(), tag.to_string())
+                .is_some_and(|old| old != tag)
+            {
+                ambiguous.insert(key);
+            }
         }
     }
+    out.retain(|k, _| !ambiguous.contains(k));
     (!out.is_empty()).then_some(out)
 }
 
@@ -309,5 +345,41 @@ mod tests {
         assert_eq!(q.best_ask, 17600.0);
         assert_eq!(q.instasells_per_hour(), 1000.0);
         assert_eq!(q.turnover_per_hour(), 1000.0 * 17000.0);
+    }
+
+    #[test]
+    fn books_resolve_only_through_coflnets_list() {
+        // Names and ids from Coflnet's item list and Hypixel's product list.
+        let names: HashMap<String, String> = [
+            ("legion 1 enchant", "ENCHANTMENT_ULTIMATE_LEGION_1"),
+            ("duplex 1 enchant", "ENCHANTMENT_ULTIMATE_REITERATE_1"),
+            ("looting 7 enchant", "ENCHANTMENT_LOOTING_NEW_7"),
+            ("vampiric vitality 5 enchant", "ENCHANTMENT_MANA_VAMPIRE_5"),
+            ("wrong level 2 enchant", "ENCHANTMENT_WRONG_LEVEL_3"),
+            ("not traded 1 enchant", "ENCHANTMENT_NOT_TRADED_1"),
+            ("fine jasper gemstone", "FINE_JASPER_GEM"),
+        ]
+        .iter()
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .collect();
+        let product = |t: &str| {
+            ["ENCHANTMENT_LOOTING_7", "ENCHANTMENT_GROWTH_1", "ENCHANTED_TITANIUM"].contains(&t)
+                || (t != "ENCHANTMENT_NOT_TRADED_1" && names.values().any(|v| v == t))
+        };
+        let tag = |n: &str| resolve_tag(&norm(n), &names, product);
+        assert_eq!(tag("Legion I").as_deref(), Some("ENCHANTMENT_ULTIMATE_LEGION_1"));
+        assert_eq!(tag("§d§lDuplex I").as_deref(), Some("ENCHANTMENT_ULTIMATE_REITERATE_1"));
+        assert_eq!(tag("Looting VII").as_deref(), Some("ENCHANTMENT_LOOTING_NEW_7"));
+        assert_eq!(tag("Vampiric Vitality V").as_deref(), Some("ENCHANTMENT_MANA_VAMPIRE_5"));
+        // Another level, a book not in the list, a level that does not match
+        // and an id that is not traded: no tag rather than a wrong one.
+        assert_eq!(tag("Legion II"), None);
+        assert_eq!(tag("Growth I"), None);
+        assert_eq!(tag("Wrong Level II"), None);
+        assert_eq!(tag("Not Traded I"), None);
+        // Ordinary items as before.
+        assert_eq!(tag("Fine Jasper Gemstone").as_deref(), Some("FINE_JASPER_GEM"));
+        assert_eq!(tag("Enchanted Titanium").as_deref(), Some("ENCHANTED_TITANIUM"));
+        assert_eq!(tag("Unknown Thing"), None);
     }
 }
