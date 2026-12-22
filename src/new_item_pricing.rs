@@ -141,19 +141,19 @@ pub fn crashed(lbin: u64, buy_price: u64) -> bool {
     (lbin as u128) * 100 < (buy_price as u128) * (100 - CRASH_PERCENT) as u128
 }
 
-/// Whether an item lost its value since the buy: both the lowest comparable
-/// BIN and Coflnet's price are [`crashed`]. The BIN alone can be a copy
-/// without the enchants and upgrades this one was bought for; Coflnet's price
-/// knows those.
-pub fn crash_confirmed(price: u64, buy_price: u64, lbin: Option<u64>) -> bool {
-    lbin.is_some_and(|l| crashed(l, buy_price)) && crashed(price, buy_price)
+/// Whether an item lost its value since the buy: its lowest comparable BIN is
+/// [`crashed`] (the user's rule). The BIN only lifts the loss floor. The item
+/// is then listed at Coflnet's price, which knows its enchants and upgrades,
+/// so a cheap bare copy can't drag an upgraded one down to its own price.
+pub fn crash_confirmed(buy_price: u64, lbin: Option<u64>) -> bool {
+    lbin.is_some_and(|l| crashed(l, buy_price))
 }
 
 /// Listing price under the user's loss cap: Coflnet's `price`, raised to
 /// [`max_loss_floor`], except when `lbin` (if known) shows the item crashed
 /// ([`crash_confirmed`]); then Coflnet's price as it is.
 pub fn unprofitable_flip_price(price: u64, buy_price: u64, lbin: Option<u64>) -> u64 {
-    if crash_confirmed(price, buy_price, lbin) {
+    if crash_confirmed(buy_price, lbin) {
         price
     } else {
         price.max(max_loss_floor(buy_price))
@@ -511,8 +511,8 @@ mod tests {
         assert!(crashed(7_900_000, 10_000_000));
         assert!(!crashed(8_000_000, 10_000_000));
         assert_eq!(unprofitable_flip_price(7_500_000, 10_000_000, Some(7_900_000)), 7_500_000);
-        // Only the (maybe bare) lowest BIN is that low: the floor stays.
-        assert_eq!(unprofitable_flip_price(8_500_000, 10_000_000, Some(7_900_000)), floor);
+        // Coflnet still values it higher: its price, not the lowest BIN's.
+        assert_eq!(unprofitable_flip_price(8_500_000, 10_000_000, Some(7_900_000)), 8_500_000);
     }
 
     #[test]

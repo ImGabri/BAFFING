@@ -498,6 +498,24 @@ fn purchase_timeout_secs(purchase_at_ms: Option<i64>, now_ms: i64) -> u64 {
 /// flip_receive_instant is set when the flip is received and never changed (used for buy-speed).
 type FlipTrackerMap = Arc<Mutex<HashMap<String, (Flip, u64, Instant, Instant)>>>;
 
+/// Take the received flip that "You purchased `item_name` for `price`" is
+/// about. Flip names can end in Coflnet's markers ("§c.", "!", "-us"), which
+/// the chat line lacks; of several offers the one at that price, then the
+/// newest, wins.
+fn take_offer(
+    offers: &mut HashMap<String, (Flip, Instant)>,
+    item_name: &str,
+    price: u64,
+) -> Option<(Flip, Instant)> {
+    let wanted = frikadellen_baf::challenge::item_key(item_name);
+    let key = offers
+        .iter()
+        .filter(|(k, _)| frikadellen_baf::challenge::item_key(k) == wanted)
+        .max_by_key(|(_, (flip, at))| (flip.starting_bid == price, *at))
+        .map(|(k, _)| k.clone())?;
+    offers.remove(&key)
+}
+
 /// A name's entry in the flip tracker. Coflnet's listing names can carry
 /// markers the flip name lacks ("-us", "!", "."), so a direct key miss falls
 /// back to the marker-free key.
@@ -2839,7 +2857,7 @@ async fn main() -> Result<()> {
                         let key = frikadellen_baf::utils::remove_minecraft_colors(&item_name)
                             .to_lowercase();
                         let offer = match flip_offers_events.lock() {
-                            Ok(mut offers) => offers.remove(&key),
+                            Ok(mut offers) => take_offer(&mut offers, &item_name, price),
                             Err(_) => None,
                         };
                         match flip_tracker_events.lock() {
@@ -4995,8 +5013,7 @@ async fn main() -> Result<()> {
                                     // the user's rule is to relist everything, so it is
                                     // listed at Coflnet's price, but never more than 5%
                                     // under cost after fees unless it crashed: its lowest
-                                    // comparable BIN and Coflnet's price are over 20% under
-                                    // the buy price. `Some(buy)` here.
+                                    // comparable BIN is over 20% under the buy price. `Some(buy)` here.
                                     let unprofitable_buy: Option<u64> =
                                         unit_buy.and_then(|(buy_price, target)| {
                                             if target == 0 {
@@ -5080,7 +5097,7 @@ async fn main() -> Result<()> {
                                                 );
                                             let crashed =
                                                 frikadellen_baf::new_item_pricing::crash_confirmed(
-                                                    price, buy_price, lbin,
+                                                    buy_price, lbin,
                                                 );
                                             info!(
                                                 "[createAuction] Listing originally-unprofitable \"{}\" at {} (Coflnet {}, bought {}, lowest BIN {:?}{})",
@@ -6197,7 +6214,9 @@ async fn main() -> Result<()> {
                     };
                     if interruptible {
                         if let Some(next) = command_queue_processor.peek_queued() {
-                            if next.priority < cmd.priority {
+                            // A cancel from the panel is Critical as well: a buy
+                            // goes first all the same.
+                            if manage_orders || next.priority < cmd.priority {
                                 if manage_orders {
                                     // Not settled yet: look again in 2 ms.
                                     if !bot_client_clone.try_yield_manage_orders() {
@@ -8617,6 +8636,17 @@ mod tests {
         // A stack's price is not one item's; unknown items have none.
         assert_eq!(super::tracked_unit_buy(&tracker, "Omelette"), None);
         assert_eq!(super::tracked_unit_buy(&tracker, "Hyperion"), None);
+
+        // "You purchased" has no marker; the offer's name can have one.
+        let mut offers = HashMap::from([
+            ("ring of the century.".to_string(), {
+                let (flip, _, at, _) = entry("Ring of the Century§c.", 0);
+                (flip, at)
+            }),
+        ]);
+        assert!(super::take_offer(&mut offers, "Hyperion", 800).is_none());
+        assert!(super::take_offer(&mut offers, "Ring of the Century", 800).is_some());
+        assert!(offers.is_empty());
 
         let held = |n: usize| -> Vec<HeldItem> {
             (0..n)

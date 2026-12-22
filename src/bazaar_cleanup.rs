@@ -595,6 +595,8 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
         if again.is_some() {
             open = open_buys(&again).len();
             seen = again;
+        } else if seen.is_none() {
+            break; // no orders window twice: paused, Limbo or a dead queue
         }
     }
     if cancelled > 0 {
