@@ -737,9 +737,10 @@ input[type=number]::-webkit-inner-spin-button{opacity:.35}
             <canvas id="chart-ah"></canvas>
         </div>
         <div class="profit-stats">
-            <div class="profit-stat-box"><div class="label">Profit</div><div class="value" id="ah-profit-total">0</div></div>
+            <div class="profit-stat-box"><div class="label">Profit (sold, after fees)</div><div class="value" id="ah-profit-total">0</div></div>
             <div class="profit-stat-box"><div class="label">Uptime</div><div class="value" id="ah-uptime">—</div></div>
             <div class="profit-stat-box"><div class="label">Per hour</div><div class="value" id="ah-per-hour">0</div></div>
+            <div class="profit-stat-box" id="ah-unrealised-box"><div class="label">Expected from unsold items (not in profit)</div><div class="value" id="ah-unrealised">—</div></div>
         </div>
     </div>
 </div>
@@ -2025,11 +2026,25 @@ async function fetchProfit() {
         if (r.status === 401) return;
         const d = await r.json();
         const upStr = formatUptime(d.uptime_seconds);
-        const hours = d.uptime_seconds / 3600;
+        // Online time the totals cover; they can start later than the uptime.
+        const hours = (d.profit_seconds ?? d.uptime_seconds) / 3600;
 
         $('ah-profit-total').textContent = formatProfitLabel(d.ah_total);
         $('ah-uptime').textContent = upStr;
         $('ah-per-hour').textContent = hours > 0 ? formatProfitLabel(d.ah_total / hours) : '0';
+
+        const A = d.ah_ledger, H = d.ah_held;
+        if (A && H) {
+            $('ah-profit-total').title = A.sales + ' sales (' + A.wins + ' won, ' + A.losses + ' lost)'
+                + (A.unknown_cost_sales ? ', not counted: ' + A.unknown_cost_sales + ' with unknown buy price, '
+                    + formatProfitLabel(A.unknown_cost_proceeds) + ' received' : '');
+            $('ah-unrealised').textContent = formatProfitLabel(d.ah_unrealised);
+            $('ah-unrealised-box').title = H.items + ' items bought for ' + formatProfitLabel(H.cost)
+                + ', ' + formatProfitLabel(H.fees_paid) + ' listing fees paid'
+                + (H.unknown_cost_items ? '; ' + H.unknown_cost_items + ' more with unknown buy price' : '');
+        }
+        $('ah-per-hour').title = $('bz-per-hour').title = $('total-per-hour').title =
+            'Over the ' + formatUptime(Math.round(hours * 3600)) + ' online that the profit covers';
 
         $('bz-profit-total').textContent = formatProfitLabel(d.bz_total);
         $('bz-uptime').textContent = upStr;

@@ -2020,52 +2020,56 @@ pub fn should_notify_ban(ingame_name: &str, reason: &str) -> bool {
 /// Send a periodic profit summary embed.
 /// Always uses the real IGN — this goes to the user's personal webhook.
 ///
-/// `ah_profit`/`bz_profit` are THEORETICAL: AH is accrued at purchase time
-/// (target − price − fee) and never revised, so it answers "what did the flips I
-/// bought promise". `realized_ah` is Coflnet's `/cofl profit` figure: coins that
-/// actually landed from sales, as `(coins, unix_secs_when_refreshed)`. Both are
-/// shown because they answer different questions and diverge whenever stock sits
-/// unsold. `None` means Coflnet has not answered yet this session (or the bot is
-/// finder-primary and there is no Coflnet to ask), and the field is omitted.
+/// `ah_profit`/`bz_profit` are realised: collected coins minus buy price and
+/// fees (`ah_ledger`, `bazaar_ledger`). What the unsold AH items should bring is
+/// its own field, outside the total. `realized_ah` is Coflnet's `/cofl profit`
+/// figure as `(coins, unix_secs_when_refreshed)`, a cross-check over Coflnet's
+/// own time window. `None` means Coflnet has not answered yet this session (or
+/// the bot is finder-primary and there is no Coflnet to ask), and the field is
+/// omitted.
 pub async fn send_webhook_profit_summary(
     ingame_name: &str,
     ah_profit: i64,
     bz_profit: i64,
     realized_ah: Option<(i64, u64)>,
     uptime_secs: u64,
+    // Online seconds the two totals cover (`ProfitTracker::profit_seconds`).
+    profit_secs: u64,
     webhook_url: &str,
 ) {
     let total = ah_profit + bz_profit;
-    let hours = uptime_secs as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let per_hour = crate::profit::per_hour(total, profit_secs);
+    let sales = crate::ah_ledger::session_stats();
+    let held = crate::ah_ledger::held_summary();
 
     let mut fields = vec![
-        serde_json::json!({"name": "🏛️ Auction House Profit", "value": format!("```{}```", format_number(ah_profit as f64)), "inline": true}),
+        serde_json::json!({"name": "🏛️ AH Profit (sold items, after fees)", "value": format!("```{}```", format_number(ah_profit as f64)), "inline": true}),
         serde_json::json!({"name": "📦 Bazaar Profit", "value": format!("```{}```", format_number(bz_profit as f64)), "inline": true}),
         serde_json::json!({"name": "💰 Total Profit", "value": format!("```{}```", format_number(total as f64)), "inline": false}),
         serde_json::json!({"name": "⏱️ Profit per Hour", "value": format!("```{}```", format_number(per_hour)), "inline": true}),
     ];
+    if held.items > 0 {
+        fields.push(serde_json::json!({
+            "name": format!("📦 Expected from {} unsold AH items (not in total)", held.items),
+            "value": format!(
+                "```{} on {} cost```",
+                format_number(held.expected_profit as f64),
+                format_number(held.cost as f64)
+            ),
+            "inline": false
+        }));
+    }
+    if sales.unknown_cost_sales > 0 {
+        fields.push(serde_json::json!({
+            "name": format!("❔ {} AH sales with unknown buy price (not in total)", sales.unknown_cost_sales),
+            "value": format!("```{} received```", format_number(sales.unknown_cost_proceeds as f64)),
+            "inline": false
+        }));
+    }
     if let Some((realized, at)) = realized_ah {
-        // Realized total lands next to the theoretical one, plus the gap between
-        // them: a large negative gap means bought stock has not sold yet.
-        let unrealized = ah_profit - realized;
         fields.push(serde_json::json!({
-            "name": "✅ Realized Profit (sold)",
-            "value": format!("```{}```", format_number(realized as f64)),
-            "inline": true
-        }));
-        fields.push(serde_json::json!({
-            "name": "📉 Still Unrealized",
-            "value": format!("```{}```", format_number(unrealized as f64)),
-            "inline": true
-        }));
-        fields.push(serde_json::json!({
-            "name": "🕒 Realized Updated",
-            "value": format!("<t:{}:R>", at),
+            "name": "🔎 Coflnet's AH figure",
+            "value": format!("{} (<t:{}:R>)", format_number(realized as f64), at),
             "inline": true
         }));
     }

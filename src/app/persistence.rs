@@ -17,7 +17,8 @@ pub(crate) struct SessionTimeEntry {
 /// Persisted profit totals for a single account in `profit_stats.json`.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub(crate) struct ProfitStatsEntry {
-    /// Cumulative AH profit in coins.
+    /// Realised AH profit in coins (a copy; `ah_ledger.json` holds the one that
+    /// is restored).
     pub(crate) ah_total: i64,
     /// Cumulative Bazaar profit in coins.
     pub(crate) bz_total: i64,
@@ -32,6 +33,13 @@ pub(crate) struct ProfitStatsEntry {
     /// carried into a resumed session.
     #[serde(default)]
     pub(crate) bz_from_ledger: bool,
+    /// `ah_total` is the AH ledger's realised profit. Files written before it
+    /// hold the profit expected at purchase, which is not carried over.
+    #[serde(default)]
+    pub(crate) ah_from_ledger: bool,
+    /// Session uptime (seconds) at which both totals started at 0.
+    #[serde(default)]
+    pub(crate) period_start_secs: u64,
 }
 
 /// Load per-account profit stats from disk.
@@ -49,6 +57,7 @@ pub(crate) fn save_profit_stats(
     ign: &str,
     tracker: &frikadellen_baf::profit::ProfitTracker,
 ) {
+    frikadellen_baf::ah_ledger::flush();
     let (ah, bz) = tracker.totals();
     let mut map = load_profit_stats(path);
     map.insert(
@@ -58,6 +67,8 @@ pub(crate) fn save_profit_stats(
             bz_total: bz,
             saved_at: unix_now(),
             bz_from_ledger: true,
+            ah_from_ledger: true,
+            period_start_secs: tracker.period_start(),
         },
     );
     if let Ok(json) = serde_json::to_string_pretty(&map) {

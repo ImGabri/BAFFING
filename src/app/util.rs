@@ -10,13 +10,7 @@ use crate::*;
 /// - <100M → 2%
 /// - ≥100M → 2.5%
 pub(crate) fn calculate_ah_fee(price: u64) -> u64 {
-    if price < 10_000_000 {
-        price / 100
-    } else if price < 100_000_000 {
-        price * 2 / 100
-    } else {
-        price * 25 / 1000
-    }
+    frikadellen_baf::ah_ledger::listing_fee(price)
 }
 
 /// Format a coin amount with thousands separators.

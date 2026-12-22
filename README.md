@@ -286,7 +286,7 @@ ufw allow from <your-ip> to any port 8080
 | Tab | What It Shows |
 |---|---|
 | **Controls** | Connection status, uptime, session profit, active account, inventory grid, active auction listings, and a game chat box where you can type commands |
-| **AH Profit** | Auction house profit chart and flip history |
+| **AH Profit** | Realised auction house profit (collected coins minus buy price, all listing fees and the claim tax), its rate and chart. The profit expected from unsold items is shown separately and is not part of any total |
 | **BZ Profit** | Bazaar profit chart and order history |
 | **Total Profit** | Combined AH + Bazaar profit overview |
 | **Game View** | Your character's full inventory and guild vault contents |
