@@ -844,6 +844,24 @@ fn sidebar_shows_skyblock(lines: &[String]) -> bool {
     })
 }
 
+/// When Hypixel put the bot in Limbo (`mono_ms`, 0 = not there), and whether
+/// a server transfer started since (Limbo keeps the old sidebar, the transfer
+/// clears it).
+static LIMBO_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIMBO_LEFT: AtomicBool = AtomicBool::new(false);
+/// Commands are not held longer than this, whatever the sidebar says.
+const LIMBO_HOLD_MAX_MS: u64 = 10 * 60 * 1_000;
+
+/// Hypixel's own Limbo line. Player chat always starts with a rank or name.
+fn is_limbo_message(clean_message: &str) -> bool {
+    clean_message.trim_start().starts_with("You were spawned in Limbo")
+}
+
+/// Whether the Limbo hold that began at `since` ends at `now`.
+fn limbo_over(now: u64, since: u64, on_skyblock: bool) -> bool {
+    on_skyblock || now.saturating_sub(since) >= LIMBO_HOLD_MAX_MS
+}
+
 fn is_skyblock_join_message(clean_message: &str) -> bool {
     clean_message.starts_with("Welcome to Hypixel SkyBlock")
         || SKYBLOCK_PROFILE_STATUS_RE.is_match(clean_message)
@@ -2116,12 +2134,22 @@ impl BotClient {
         self.cached_empty_player_slots.load(Ordering::Relaxed)
     }
 
-    /// Clear window tracking state so the bot is no longer associated with
-    /// any open window.  Used during the AH flip countdown to ensure the
-    /// bot is free to process incoming flips.  The server-side window will
-    /// time out automatically.
-    pub fn close_current_window(&self) {
-        self.handlers.clear_window_tracking();
+    /// Whether the bot sits in Limbo, or in the lobby on its way back: from
+    /// Hypixel's "You were spawned in Limbo." until a server transfer brought
+    /// the SkyBlock sidebar back (at most [`LIMBO_HOLD_MAX_MS`]).
+    pub fn in_limbo(&self) -> bool {
+        let since = LIMBO_SINCE_MS.load(Ordering::SeqCst);
+        if since == 0 {
+            return false;
+        }
+        let left = LIMBO_LEFT.load(Ordering::SeqCst);
+        let on_skyblock = left && sidebar_shows_skyblock(&self.get_scoreboard_lines());
+        if limbo_over(mono_ms(), since, on_skyblock) {
+            LIMBO_SINCE_MS.store(0, Ordering::SeqCst);
+            info!("[Limbo] Over — commands go out again");
+            return false;
+        }
+        true
     }
 
     /// Returns true if the startup workflow is currently running.
@@ -2993,6 +3021,20 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
 
             forget_refunded_sell_offers(&clean_message);
 
+            if is_limbo_message(&clean_message) {
+                warn!("[Limbo] {} — holding commands until SkyBlock is back", clean_message);
+                LIMBO_LEFT.store(false, Ordering::SeqCst);
+                LIMBO_SINCE_MS.store(mono_ms().max(1), Ordering::SeqCst);
+            }
+
+            // The refusal's own words, whichever handler below acts on it.
+            if is_terminal_purchase_failure_message(&clean_message)
+                || claim_refusal(&clean_message).is_some()
+            {
+                let refused_in = *state.bot_state.read();
+                info!("[AH] Hypixel refused ({:?}): \"{}\"", refused_in, clean_message);
+            }
+
             // Claiming a sold auction frees its listing slot. Sales made while
             // the bot was offline never send the "sold" message, so without this
             // the auction-limit flag set at login (active + unclaimed sold = full)
@@ -3154,10 +3196,20 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // The bid is only known when WE asked for this cancel; a
                     // hand-cancelled auction reports 0 rather than a wrong number.
                     let requested = state.cancel_auction_item_name.read().clone();
-                    let bid = if !requested.is_empty()
+                    let ours = !requested.is_empty()
                         && remove_mc_colors(&requested).to_lowercase()
-                            == remove_mc_colors(&item).to_lowercase()
-                    {
+                            == remove_mc_colors(&item).to_lowercase();
+                    // Done: Hypixel closes the auction view before this line, so
+                    // don't sit out the 2 s "no follow-up window" wait (a flip
+                    // waited 1.8 s behind it). With a window still open the wait
+                    // stays the way out.
+                    if ours && state.handlers.current_window_id().is_none() {
+                        let generation = state.command_generation.load(Ordering::SeqCst);
+                        if end_flow(&state, BotState::CancellingAuction, generation) {
+                            info!("[CancelAuction] Cancel confirmed, going idle");
+                        }
+                    }
+                    let bid = if ours {
                         (*state.cancel_auction_starting_bid.read()).max(0) as u64
                     } else {
                         0
@@ -3422,7 +3474,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         let bot_clone = bot.clone();
                         let window_id = *state.last_window_id.read();
                         let shared_window_id = state.last_window_id.clone();
-                        let bot_state = state.bot_state.clone();
+                        let flow_state = state.clone();
+                        let generation = state.command_generation.load(Ordering::SeqCst);
                         let spam_flag = state.grace_period_spam_active.clone();
                         let click_interval_ms = state.bed_spam_click_delay.max(1);
                         info!(
@@ -3462,7 +3515,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                                 };
                                 if current_kind.contains("air") {
                                     info!("[AH] Grace period spam: window closed");
-                                    *bot_state.write() = BotState::Idle;
+                                    end_flow(&flow_state, BotState::Purchasing, generation);
                                     break;
                                 } else if current_kind.contains("gold_nugget") {
                                     // Grace period may still be active — keep clicking.
@@ -3481,7 +3534,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                                             "[AH] Grace period spam stopped after {} failed clicks",
                                             failed_clicks
                                         );
-                                        *bot_state.write() = BotState::Idle;
+                                        end_flow(&flow_state, BotState::Purchasing, generation);
                                         break;
                                     }
                                 }
@@ -4112,6 +4165,15 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     state.scoreboard_scores.write().clear();
                     *state.sidebar_objective.write() = None;
                     state.scoreboard_teams.write().clear();
+                    // Nor does an open window: its id means nothing on the next
+                    // server, so no click or close may go out for it.
+                    state.handlers.clear_window_tracking();
+                    state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+                    state.bed_timing_active.store(false, Ordering::Relaxed);
+                    state
+                        .grace_period_spam_active
+                        .store(false, Ordering::Relaxed);
+                    LIMBO_LEFT.store(true, Ordering::SeqCst);
                     info!("[Scoreboard] Configuration started (server transfer): sidebar cleared");
                 }
 
@@ -4405,6 +4467,35 @@ fn end_manage_orders(state: &BotClientState) {
     if *current == BotState::ManagingOrders {
         *current = BotState::Idle;
     }
+}
+
+/// Whether the flow that ran as `owner` under command `generation` still owns
+/// the bot: same state, and no newer command started.
+fn flow_owns_bot(now_state: BotState, owner: BotState, generation: (u64, u64)) -> bool {
+    now_state == owner && generation.0 == generation.1
+}
+
+/// Hand the bot from a window flow to `next`, but only if that flow still owns
+/// it. A flow keeps running for a moment after a buy or the queue timeout took
+/// the bot away; on 2026-12-21 19:43 a cut-off bazaar order set Idle over the
+/// listing that replaced it, and the listing was dropped.
+fn switch_flow(state: &BotClientState, owner: BotState, generation: u64, next: BotState) -> bool {
+    let mut current = state.bot_state.write();
+    let now_generation = state.command_generation.load(Ordering::SeqCst);
+    if !flow_owns_bot(*current, owner, (now_generation, generation)) {
+        debug!(
+            "[Flow] {:?} ended after losing the bot (now {:?}), state left alone",
+            owner, *current
+        );
+        return false;
+    }
+    *current = next;
+    true
+}
+
+/// End a window flow: Idle, if it still owns the bot (see [`switch_flow`]).
+fn end_flow(state: &BotClientState, owner: BotState, generation: u64) -> bool {
+    switch_flow(state, owner, generation, BotState::Idle)
 }
 
 /// A claim that got no window this long after its `/ah` gives up, so a hung
@@ -5319,6 +5410,8 @@ async fn handle_window_interaction(
     }
 
     let mut bot_state = *state.bot_state.read();
+    // Read after the state: a command bumps it before it sets its state.
+    let generation = state.command_generation.load(Ordering::SeqCst);
 
     // Auto-buy: if a BIN Auction View opens while the bot is idle right after the
     // operator ran `/viewauction <uuid>` by hand (panel, console, COFL execute),
@@ -5633,7 +5726,7 @@ async fn handle_window_interaction(
                             warn!("[AH] Bed timing: grace period did not end — giving up");
                             state.bed_timing_active.store(false, Ordering::Relaxed);
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Purchasing, generation);
                             return;
                         }
 
@@ -5664,7 +5757,7 @@ async fn handle_window_interaction(
                                 // The server closed it. Nothing to close back.
                                 info!("[AH] Bed timing: server closed window {}", window_id);
                                 state.bed_timing_active.store(false, Ordering::Relaxed);
-                                *state.bot_state.write() = BotState::Idle;
+                                end_flow(state, BotState::Purchasing, generation);
                                 return;
                             }
                             None => {}
@@ -5674,7 +5767,7 @@ async fn handle_window_interaction(
                             info!("[AH] Bed timing: window closed");
                             state.bed_timing_active.store(false, Ordering::Relaxed);
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Purchasing, generation);
                             return;
                         } else if current_kind.contains("gold_nugget") {
                             info!("[AH] Bed timing: gold_nugget appeared, clicking slot 31");
@@ -5690,7 +5783,7 @@ async fn handle_window_interaction(
                             ));
                             state.bed_timing_active.store(false, Ordering::Relaxed);
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Purchasing, generation);
                             return;
                         } else if current_kind.contains("bed") {
                             if state.bedtiming {
@@ -5809,7 +5902,7 @@ async fn handle_window_interaction(
                                 );
                                 state.bed_timing_active.store(false, Ordering::Relaxed);
                                 send_raw_close(bot, window_id, &state.handlers);
-                                *state.bot_state.write() = BotState::Idle;
+                                end_flow(state, BotState::Purchasing, generation);
                                 return;
                             }
                         }
@@ -5979,7 +6072,7 @@ async fn handle_window_interaction(
 
                 // No-op when the server already closed it (send_raw_close checks).
                 send_raw_close(bot, window_id, &state.handlers);
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::Purchasing, generation);
             }
         }
         BotState::Bazaar => {
@@ -6157,7 +6250,7 @@ async fn handle_window_interaction(
                             item_name
                         );
                         send_raw_close(bot, window_id, &state.handlers);
-                        *state.bot_state.write() = BotState::Idle;
+                        end_flow(state, BotState::Bazaar, generation);
                     }
                 }
                 return;
@@ -6202,7 +6295,7 @@ async fn handle_window_interaction(
                 if !confirm_ready {
                     warn!("[Bazaar] Confirm button (slot {}) never populated — aborting instead of clicking an empty slot", CONFIRM_SLOT);
                     send_raw_close(bot, window_id, &state.handlers);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::Bazaar, generation);
                     return;
                 }
 
@@ -6242,7 +6335,7 @@ async fn handle_window_interaction(
                     info!("[Bazaar] ===== ORDER COMPLETE =====");
                 }
                 send_raw_close(bot, window_id, &state.handlers);
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::Bazaar, generation);
                 return;
             }
 
@@ -6321,7 +6414,7 @@ async fn handle_window_interaction(
                 None => {
                     warn!("[InstaSell] No item name stored, closing window and going idle");
                     send_raw_close(bot, window_id, &state.handlers);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::InstaSelling, generation);
                     return;
                 }
             };
@@ -6375,7 +6468,7 @@ async fn handle_window_interaction(
                         warn!("[InstaSell] Item \"{}\" not found in bazaar search, closing window and going idle", item_name);
                         send_raw_close(bot, window_id, &state.handlers);
                         *state.insta_sell_item.write() = None;
-                        *state.bot_state.write() = BotState::Idle;
+                        end_flow(state, BotState::InstaSelling, generation);
                     }
                 }
             } else if step == BazaarStep::SearchResults {
@@ -6408,7 +6501,7 @@ async fn handle_window_interaction(
                         warn!("[InstaSell] \"Sell Instantly\" not found, closing window and going idle");
                         send_raw_close(bot, window_id, &state.handlers);
                         *state.insta_sell_item.write() = None;
-                        *state.bot_state.write() = BotState::Idle;
+                        end_flow(state, BotState::InstaSelling, generation);
                     }
                 }
             } else if step == BazaarStep::SelectOrderType {
@@ -6446,12 +6539,19 @@ async fn handle_window_interaction(
                     }
                 }
                 human_wait(state, 500).await;
+                if !switch_flow(
+                    state,
+                    BotState::InstaSelling,
+                    generation,
+                    BotState::ManagingOrders,
+                ) {
+                    return;
+                }
                 // Reset and return to ManagingOrders so collect can retry
                 info!("[InstaSell] Complete — returning to ManageOrders");
                 *state.insta_sell_item.write() = None;
                 *state.bazaar_step.write() = BazaarStep::Initial;
                 state.inventory_full.store(false, Ordering::Relaxed);
-                *state.bot_state.write() = BotState::ManagingOrders;
                 send_chat_command(bot, "/bz");
             }
         }
@@ -6502,7 +6602,7 @@ async fn handle_window_interaction(
                     info!("[ClaimPurchased] Found Claim All at slot {}", i);
                     click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
                     send_raw_close(bot, window_id, &state.handlers);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::ClaimingPurchased, generation);
                     found = true;
                 }
                 if !found {
@@ -6524,7 +6624,7 @@ async fn handle_window_interaction(
                     if !found {
                         info!("[ClaimPurchased] Nothing to claim, closing window and going idle");
                         send_raw_close(bot, window_id, &state.handlers);
-                        *state.bot_state.write() = BotState::Idle;
+                        end_flow(state, BotState::ClaimingPurchased, generation);
                     }
                 }
             } else if window_title.contains("BIN Auction View")
@@ -6534,7 +6634,7 @@ async fn handle_window_interaction(
                 human_wait(state, 200).await;
                 click_window_slot(bot, &state.last_window_id, window_id, 31).await;
                 send_raw_close(bot, window_id, &state.handlers);
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::ClaimingPurchased, generation);
             } else {
                 // Unrecognized window while claiming purchased — close and go idle.
                 warn!(
@@ -6542,7 +6642,7 @@ async fn handle_window_interaction(
                     window_title
                 );
                 send_raw_close(bot, window_id, &state.handlers);
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::ClaimingPurchased, generation);
             }
         }
         BotState::ClaimingSold => {
@@ -6589,7 +6689,7 @@ async fn handle_window_interaction(
                     // Claim All finishes everything — close window and go idle
                     send_raw_close(bot, window_id, &state.handlers);
                     state.auction_slot_blocked.store(false, Ordering::Relaxed);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::ClaimingSold, generation);
                 } else {
                     // Look for first claimable item (only window slots)
                     let mut found = false;
@@ -6621,7 +6721,7 @@ async fn handle_window_interaction(
                         }
                         send_raw_close(bot, window_id, &state.handlers);
                         state.auction_slot_blocked.store(false, Ordering::Relaxed);
-                        *state.bot_state.write() = BotState::Idle;
+                        end_flow(state, BotState::ClaimingSold, generation);
                     }
                 }
             } else if window_title.contains("BIN Auction View")
@@ -6654,7 +6754,7 @@ async fn handle_window_interaction(
                     warn!("[ClaimSold] Slot 31 is a relist/create button — closing (avoiding accidental relist)");
                     send_raw_close(bot, window_id, &state.handlers);
                     state.auction_slot_blocked.store(false, Ordering::Relaxed);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::ClaimingSold, generation);
                 } else if slot_31_lower.contains("claim") || slot_31_lower.contains("collect") {
                     info!("[ClaimSold] Clicking preferred Claim slot 31");
                     click_window_slot(bot, &state.last_window_id, window_id, 31).await;
@@ -6674,12 +6774,11 @@ async fn handle_window_interaction(
                 }
                 // Spawn a short watchdog: if Hypixel doesn't re-open Manage Auctions within
                 // 1.5 s, transition to Idle so the command queue can proceed.
-                let claim_state_ref = state.bot_state.clone();
+                let claim_state = state.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
-                    if *claim_state_ref.read() == BotState::ClaimingSold {
+                    if end_flow(&claim_state, BotState::ClaimingSold, generation) {
                         info!("[ClaimSold] No follow-up window after 1.5s, going idle");
-                        *claim_state_ref.write() = BotState::Idle;
                     }
                 });
             } else {
@@ -6691,7 +6790,7 @@ async fn handle_window_interaction(
                 );
                 send_raw_close(bot, window_id, &state.handlers);
                 state.auction_slot_blocked.store(false, Ordering::Relaxed);
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::ClaimingSold, generation);
             }
         }
         BotState::CancellingAuction => {
@@ -6759,7 +6858,7 @@ async fn handle_window_interaction(
                 if !found {
                     info!("[CancelAuction] Target auction not found in Manage Auctions, closing window and going idle");
                     send_raw_close(bot, window_id, &state.handlers);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::CancellingAuction, generation);
                 }
             } else if window_title.contains("BIN Auction View")
                 || window_title.contains("Auction View")
@@ -6774,15 +6873,14 @@ async fn handle_window_interaction(
                 } else {
                     info!("[CancelAuction] Cancel Auction button not found, closing window and going idle");
                     send_raw_close(bot, window_id, &state.handlers);
-                    *state.bot_state.write() = BotState::Idle;
+                    end_flow(state, BotState::CancellingAuction, generation);
                 }
                 // Watchdog: go idle if no follow-up window in 2s
-                let cancel_state_ref = state.bot_state.clone();
+                let cancel_state = state.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
-                    if *cancel_state_ref.read() == BotState::CancellingAuction {
+                    if end_flow(&cancel_state, BotState::CancellingAuction, generation) {
                         info!("[CancelAuction] No follow-up window after 2s, going idle");
-                        *cancel_state_ref.write() = BotState::Idle;
                     }
                 });
             } else if window_title.contains("Confirm") {
@@ -6813,7 +6911,7 @@ async fn handle_window_interaction(
                     cancelled_bid.max(0) as u64,
                     "confirm window",
                 );
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::CancellingAuction, generation);
             }
         }
         BotState::Selling => {
@@ -6876,7 +6974,7 @@ async fn handle_window_interaction(
                                     );
                                 }
                                 send_raw_close(bot, window_id, &state.handlers);
-                                *state.bot_state.write() = BotState::Idle;
+                                end_flow(state, BotState::Selling, generation);
                                 return;
                             }
                             info!("[Auction] Clicking Create Auction at slot {}", i);
@@ -6889,7 +6987,7 @@ async fn handle_window_interaction(
                                 "[Auction] Create Auction not found in Manage Auctions, going idle"
                             );
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Selling, generation);
                         }
                     } else if window_title.contains("Create Auction")
                         && !window_title.contains("BIN")
@@ -6956,7 +7054,7 @@ async fn handle_window_interaction(
                                 item_name
                             );
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Selling, generation);
                         }
                     }
                 }
@@ -7033,7 +7131,7 @@ async fn handle_window_interaction(
                         } else {
                             warn!("[Auction] ClickCreate→SelectBIN: item \"{}\" not found, going idle", item_name);
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Selling, generation);
                         }
                     }
                 }
@@ -7113,7 +7211,7 @@ async fn handle_window_interaction(
                         } else {
                             warn!("[Auction] Item \"{}\" not found in Create BIN Auction window, going idle", item_name);
                             send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                            end_flow(state, BotState::Selling, generation);
                         }
                     }
                 }
@@ -8190,7 +8288,7 @@ async fn handle_window_interaction(
                         debug!("[SellInventoryBz] Bazaar menu reopened after the sale — closing");
                         send_raw_close(bot, window_id, &state.handlers);
                         *state.bazaar_step.write() = BazaarStep::Initial;
-                        *state.bot_state.write() = BotState::Idle;
+                        end_flow(state, BotState::SellingInventoryBz, generation);
                         return;
                     }
                     None => 11,
@@ -8206,7 +8304,7 @@ async fn handle_window_interaction(
                 info!("[SellInventoryBz] Done — closing window and going idle");
                 send_raw_close(bot, window_id, &state.handlers);
                 *state.bazaar_step.write() = BazaarStep::Initial;
-                *state.bot_state.write() = BotState::Idle;
+                end_flow(state, BotState::SellingInventoryBz, generation);
             }
         }
         BotState::CheckingCookie => {
@@ -13194,6 +13292,46 @@ mod tests {
         *flow.bot_state.write() = BotState::ManagingOrders;
         end_manage_orders(&flow);
         assert_eq!(*flow.bot_state.read(), BotState::Idle);
+    }
+
+    #[test]
+    fn a_flow_that_lost_the_bot_leaves_the_state_alone() {
+        use super::{end_flow, switch_flow, BotClientState, BotState};
+        use std::sync::atomic::Ordering;
+        let state = BotClientState::default();
+        let generation = state.command_generation.load(Ordering::SeqCst);
+
+        // A listing took over from the bazaar order.
+        *state.bot_state.write() = BotState::Selling;
+        assert!(!end_flow(&state, BotState::Bazaar, generation));
+        assert_eq!(*state.bot_state.read(), BotState::Selling);
+
+        // The next bazaar order runs: same state, newer command.
+        *state.bot_state.write() = BotState::Bazaar;
+        state.command_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(!end_flow(&state, BotState::Bazaar, generation));
+        assert_eq!(*state.bot_state.read(), BotState::Bazaar);
+
+        // Still its own: done.
+        assert!(end_flow(&state, BotState::Bazaar, generation + 1));
+        assert_eq!(*state.bot_state.read(), BotState::Idle);
+        assert!(!switch_flow(
+            &state,
+            BotState::InstaSelling,
+            generation + 1,
+            BotState::ManagingOrders
+        ));
+        assert_eq!(*state.bot_state.read(), BotState::Idle);
+    }
+
+    #[test]
+    fn limbo_ends_on_skyblock_or_after_the_bound() {
+        use super::{is_limbo_message, limbo_over, LIMBO_HOLD_MAX_MS};
+        assert!(is_limbo_message("You were spawned in Limbo."));
+        assert!(!is_limbo_message("[MVP+] Someone: You were spawned in Limbo."));
+        assert!(!limbo_over(60_000, 1_000, false));
+        assert!(limbo_over(60_000, 1_000, true));
+        assert!(limbo_over(1_000 + LIMBO_HOLD_MAX_MS, 1_000, false));
     }
 
     #[test]

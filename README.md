@@ -45,7 +45,7 @@ A high-performance, Rust-powered macro that automates auction house sniping, baz
 ### ⚡ Fast Auction House Buying
 Snipes BIN (Buy It Now) auctions in sub-second time. The bot runs on a patched engine at 300 FPS for ~1.65 ms packet detection latency, making purchases before most other players can react. It reacts to confirmed window state (never clicking a slot or window that isn't there) so each action stays within a server tick. Optional **skip** mode (`skip = true`, alias `fastbuy`) pre-clicks the Confirm Purchase button in the same packet burst as the buy click for even faster execution.
 
-AH buys always come first. When Coflnet announces the next flip burst (about 10 seconds ahead), bazaar work stops and anything in progress is dropped or interrupted at a safe point, so the bot is free when the flips arrive. Bazaar resumes once the burst is over.
+AH buys always come first. When Coflnet announces the next flip burst (about 10 seconds ahead), no new bazaar work starts; a bazaar order in progress is finished (8 seconds at most) and Manage Orders stops at a safe point, so the bot is free when the flips arrive. Only an AH buy interrupts a bazaar order, and it does so at once. Bazaar resumes once the burst is over.
 
 **Free for the next flip sooner.**
 - A window a flow left open is closed while the bot idles, about half a second after the flow ends. The next buy then doesn't have to close it first, which used to cost it 150 ms on about 1 in 20 buys.
@@ -55,6 +55,9 @@ AH buys always come first. When Coflnet announces the next flip burst (about 10 
 - Listings and claims (several seconds of GUI a buy can't interrupt) also wait out the 5 seconds after any AH flip, since flips come in clusters, and the 20 seconds after Coflnet's countdown even with bazaar flipping off.
 - Every kind of Manage Orders visit (the collect pass, the login cleanup's targeted cancels) gives way to a buy, but never between an order click (or its `/bz`) and the window that click opens: the buy waits for that window, at most 0.5 s.
 - Queued buys run most profitable first.
+- A buy may take 10 seconds plus the time left until its bed lifts (up to 25 seconds more), so a bed flip far ahead is no longer given up before it can be bought.
+- An auction cancel is done when Hypixel confirms it in chat, not 2 seconds later.
+- In Limbo only the way back (`/lobby`, `/play sb`, `/is`) goes out; other commands are dropped until the SkyBlock sidebar is back.
 - After a login the startup work begins once the sidebar shows SkyBlock (about 7 seconds after spawn), not after a 45-second timeout; the timeout stays as a fallback.
 - A Coflnet connection that drops after being up for a minute or more retries after about 1 second instead of 5; later retries back off as before.
 

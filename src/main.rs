@@ -466,6 +466,31 @@ fn runs_during_short_pause(command_type: &frikadellen_baf::types::CommandType) -
     )
 }
 
+/// Commands that may run while the bot is in Limbo: the ones that lead back.
+fn runs_in_limbo(command_type: &frikadellen_baf::types::CommandType) -> bool {
+    match command_type {
+        frikadellen_baf::types::CommandType::GoToIsland => true,
+        frikadellen_baf::types::CommandType::SendChat { message } => matches!(
+            message.split_whitespace().next(),
+            Some("/lobby" | "/l" | "/play" | "/hub" | "/skyblock")
+        ),
+        _ => false,
+    }
+}
+
+/// Longest a bed flip's own wait may stretch its command timeout.
+const PURCHASE_BED_WAIT_MAX_MS: i64 = 25_000;
+
+/// Queue timeout of an AH buy: 10 s, plus the time left until the bed lifts.
+/// With a flat 10 s a bed 16.6 s away was given up before it could be bought:
+/// Confirm Purchase then opened while Idle and nothing clicked it (2026-12-21).
+fn purchase_timeout_secs(purchase_at_ms: Option<i64>, now_ms: i64) -> u64 {
+    let left_ms = purchase_at_ms.map_or(0, |at| {
+        at.saturating_sub(now_ms).clamp(0, PURCHASE_BED_WAIT_MAX_MS)
+    });
+    10 + (left_ms as u64).div_ceil(1_000)
+}
+
 /// Flip tracker entry: (flip, actual_buy_price, purchase_instant, flip_receive_instant)
 /// buy_price is 0 until ItemPurchased fires and updates it.
 /// flip_receive_instant is set when the flip is received and never changed (used for buy-speed).
@@ -5160,10 +5185,8 @@ async fn main() -> Result<()> {
                         bazaar_pause_until_ws.fetch_max(deadline, Ordering::Relaxed);
 
                         let flag = bazaar_flips_paused_ws.clone();
-                        // Free the bot for AH flips: forget the open window and drop
-                        // to Idle, unless an Auction House workflow is mid-flight. Its
-                        // next window may already be on the wire, and opening it while
-                        // Idle is what once ran a claim window through the buy flow.
+                        // Manage Orders stops here so the bot is free for AH flips;
+                        // every other workflow finishes (see yields_to_ah_countdown).
                         let current_state = bot_client_for_ws.state();
                         // A bazaar claim already clicked is left to finish: it takes
                         // about a second, and cutting it off can leave the order
@@ -5173,14 +5196,16 @@ async fn main() -> Result<()> {
                             && bot_client_for_ws.is_order_click_in_flight();
                         // Any other Manage Orders step is cut off only at a settled
                         // point, never between a click and the window it asks for
-                        // (checked last: it switches the state itself).
+                        // (checked last: it switches the state itself). Its window
+                        // stays tracked, so the leftover-window closer, or the next
+                        // command's SafeClose, sends the real ContainerClose. It
+                        // used to be forgotten here, and the next command went out
+                        // with a container still open.
                         if current_state.yields_to_ah_countdown()
                             && !claiming_order
-                            && (current_state != frikadellen_baf::types::BotState::ManagingOrders
-                                || bot_client_for_ws.try_yield_manage_orders())
+                            && bot_client_for_ws.try_yield_manage_orders()
                         {
-                            bot_client_for_ws.close_current_window();
-                            bot_client_for_ws.set_state(frikadellen_baf::types::BotState::Idle);
+                            debug!("[BazaarFlips] AH countdown: Manage Orders stopped");
                         } else {
                             debug!(
                                 "[BazaarFlips] AH countdown: leaving {:?} to finish",
@@ -5478,6 +5503,19 @@ async fn main() -> Result<()> {
             // Process commands from queue
             if let Some(cmd) = command_queue_processor.start_current() {
                 debug!("Processing command: {:?}", cmd.command_type);
+
+                // In Limbo (and the lobby after it) no SkyBlock command works:
+                // only the way back goes out. Coflnet and the periodic checks
+                // ask again for what is dropped here.
+                if !runs_in_limbo(&cmd.command_type) && bot_client_clone.in_limbo() {
+                    info!(
+                        "[Queue] In Limbo, not on SkyBlock — dropping {}",
+                        cmd.command_type.display_name()
+                    );
+                    command_queue_processor.complete_current();
+                    rest_unless_critical(&command_queue_processor, 50).await;
+                    continue;
+                }
 
                 // During startup, only allow startup-essential commands through.
                 // All other commands are deferred until startup completes to avoid
@@ -5789,6 +5827,9 @@ async fn main() -> Result<()> {
                     frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }
                     | frikadellen_baf::types::CommandType::BazaarSellOrder { .. } => 20,
                     frikadellen_baf::types::CommandType::SellToAuction { .. } => 15,
+                    frikadellen_baf::types::CommandType::PurchaseAuction { ref flip } => {
+                        purchase_timeout_secs(flip.purchase_at_ms, now_ms())
+                    }
                     _ => 10,
                 };
 
@@ -5856,7 +5897,9 @@ async fn main() -> Result<()> {
 
                     // Check if a higher-priority command is waiting and the
                     // current command is interruptible.  This lets AH flips
-                    // (Critical priority) preempt bazaar operations.
+                    // (Critical priority) preempt bazaar operations. Only AH buys
+                    // interrupt a bazaar order: a listing, claim or /tip used to
+                    // cut it off too (17 of 20 interrupts), mostly for nothing.
                     // Every ManageOrders type (collect-only, the login cleanup's
                     // targeted cancels, cancel_open) gives way to AH buys, and
                     // only to those: yielding to bazaar sells or listings would
@@ -5867,7 +5910,12 @@ async fn main() -> Result<()> {
                         cmd.command_type,
                         frikadellen_baf::types::CommandType::ManageOrders { .. }
                     );
-                    let interruptible = if manage_orders {
+                    let bazaar_order = matches!(
+                        cmd.command_type,
+                        frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }
+                            | frikadellen_baf::types::CommandType::BazaarSellOrder { .. }
+                    );
+                    let interruptible = if manage_orders || bazaar_order {
                         command_queue_processor.critical_queued()
                     } else {
                         cmd.interruptible
@@ -6820,7 +6868,8 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
-                if sidebar_shows_home(&lines) {
+                // Limbo keeps the last sidebar, so there it proves nothing.
+                if sidebar_shows_home(&lines) && !bot_client_island.in_limbo() {
                     consecutive_rejoin_attempts = 0;
                     island_miss = false;
                     transfer_stalls = 0;
@@ -6860,14 +6909,18 @@ async fn main() -> Result<()> {
                     // The world may have moved on during the backoff.
                     if skyblock_in_maintenance()
                         || bot_client_island.state() != BotState::Idle
-                        || sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
+                        || (sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
+                            && !bot_client_island.in_limbo())
                     {
                         continue;
                     }
                 }
 
                 let lines = bot_client_island.get_scoreboard_lines();
-                match island_guard_route(current_skyblock_area(&lines).as_deref(), island_miss) {
+                match island_guard_route(
+                    current_skyblock_area(&lines).as_deref(),
+                    island_miss || bot_client_island.in_limbo(),
+                ) {
                     IslandRoute::IslandCommand(area) => {
                         // Name the area (e.g. Hypixel evacuated us to the Hub on
                         // a server restart) so an irregular world change shows.
@@ -7925,6 +7978,32 @@ mod tests {
                 received_at: None,
             },
         }
+    }
+
+    #[test]
+    fn a_buy_timeout_covers_the_wait_for_its_bed() {
+        use super::purchase_timeout_secs as timeout;
+        let now = 1_772_456_420_000;
+        assert_eq!(timeout(None, now), 10);
+        // Not a bed: purchaseAt is in the past.
+        assert_eq!(timeout(Some(now - 5_000), now), 10);
+        assert_eq!(timeout(Some(now + 16_600), now), 27);
+        // A nonsense timestamp cannot block the queue.
+        assert_eq!(timeout(Some(i64::MAX), now), 35);
+    }
+
+    #[test]
+    fn only_the_way_back_runs_in_limbo() {
+        use frikadellen_baf::types::CommandType;
+        let chat = |message: &str| CommandType::SendChat {
+            message: message.to_string(),
+        };
+        assert!(super::runs_in_limbo(&chat("/lobby")));
+        assert!(super::runs_in_limbo(&chat("/play sb")));
+        assert!(super::runs_in_limbo(&CommandType::GoToIsland));
+        assert!(!super::runs_in_limbo(&chat("/tip someone megawalls")));
+        assert!(!super::runs_in_limbo(&CommandType::ClaimSoldItem));
+        assert!(!super::runs_in_limbo(&test_buy()));
     }
 
     #[test]
