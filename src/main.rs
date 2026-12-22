@@ -1117,6 +1117,10 @@ async fn main() -> Result<()> {
         config.bazaar_sell_relist_minutes,
         config.bazaar_tax_rate,
     );
+    frikadellen_baf::bazaar_pricing::configure_sell_lists(
+        &config.bazaar_sell_at_market_items,
+        &config.bazaar_never_sell_items,
+    );
     {
         // Live bazaar prices/volumes for the buy gates and sell floors
         // (refreshes once a minute, never during the AH flip window).
@@ -6094,6 +6098,12 @@ async fn main() -> Result<()> {
                     ..
                 } = &cmd.command_type
                 {
+                    if frikadellen_baf::bazaar_pricing::never_sell(item_name, item_tag.as_deref()) {
+                        info!("[BzNeverSell] {} is on bazaar_never_sell_items — not offered", item_name);
+                        command_queue_processor.complete_current();
+                        rest_unless_critical(&command_queue_processor, 50).await;
+                        continue;
+                    }
                     if frikadellen_baf::bazaar_sell_hold::intercept(
                         item_name,
                         item_tag.as_deref(),

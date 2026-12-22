@@ -397,6 +397,9 @@ pub fn bazaar_items_in_inventory(
             .and_then(|n| n.as_str())
             .map(|n| norm_display(n))
             .unwrap_or_default();
+        if crate::bazaar_pricing::never_sell(&name, Some(tag)) {
+            continue;
+        }
         match merged.iter_mut().find(|i| i.tag == tag) {
             Some(i) => i.count += count,
             None => merged.push(InvItem {

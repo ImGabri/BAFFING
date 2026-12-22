@@ -513,6 +513,8 @@ The bot rewrites the file only when a setting changes (that drops comments). A s
 | `bazaar_min_order_profit` | integer | `250000` | Smallest expected profit of one buy order after tax: order value × the lower of the net margin now and its 24-hour median. `0` = off |
 | `bazaar_own_picks` | string | `"log"` | The bot's own bazaar picks: `"log"` logs what it would buy and how that would have gone, `"off"` nothing. `"on"` is refused for now and only logs |
 | `bazaar_buy_skip_items` | list | see `src/bazaar_gates.rs` | Product ids or names never bought; attribute shards (`SHARD_*`, except the dragon shards) and essences are always skipped |
+| `bazaar_sell_at_market_items` | list | `[]` | Product ids or names sold at the market price whatever they cost (no break-even hold, no 5% loss limit) |
+| `bazaar_never_sell_items` | list | `[]` | Product ids or names never offered on the bazaar; they stay in the inventory |
 
 ### Webhooks
 

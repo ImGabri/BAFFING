@@ -356,6 +356,14 @@ pub struct Config {
     /// shards and essences are always skipped.
     #[serde(default = "frikadellen_default_bz_skip_items")]
     pub bazaar_buy_skip_items: Vec<String>,
+    /// Product ids or item names sold at the market price whatever they cost:
+    /// no break-even hold and no 5% loss limit. For lots the user gave up on.
+    #[serde(default)]
+    pub bazaar_sell_at_market_items: Vec<String>,
+    /// Product ids or item names never offered on the bazaar (worthless
+    /// leftovers that would only take an order slot). They stay in the inventory.
+    #[serde(default)]
+    pub bazaar_never_sell_items: Vec<String>,
     /// Smallest expected profit of one buy order after tax: its final value
     /// times the lower of the net margin now and the 24 h median margin.
     /// Unknown without live market data; then the order is placed. 0 = off.
@@ -886,6 +894,8 @@ impl Default for Config {
             bazaar_buy_volume_share_percent: default_bz_volume_share(),
             bazaar_buy_max_order_value: default_bz_max_order_value(),
             bazaar_buy_skip_items: frikadellen_default_bz_skip_items(),
+            bazaar_sell_at_market_items: Vec::new(),
+            bazaar_never_sell_items: Vec::new(),
             bazaar_min_order_profit: default_bz_min_order_profit(),
             bazaar_own_picks: default_bz_own_picks(),
             only_claim_own_auctions: false,

@@ -69,6 +69,38 @@ pub fn configure(buy_order_max_minutes: u64, sell_relist_minutes: u64, tax_rate_
     }
 }
 
+/// `bazaar_sell_at_market_items` and `bazaar_never_sell_items` as item keys.
+static AT_MARKET: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static NEVER_SELL: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Apply `bazaar_sell_at_market_items` and `bazaar_never_sell_items`.
+pub fn configure_sell_lists(at_market: &[String], never_sell: &[String]) {
+    *AT_MARKET.lock() = list_keys(at_market);
+    *NEVER_SELL.lock() = list_keys(never_sell);
+}
+
+fn list_keys(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| crate::bazaar_ledger::item_key(i))
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// Whether a list (see [`list_keys`]) names the item by name or product id.
+fn listed(keys: &[String], name: &str, tag: Option<&str>) -> bool {
+    !keys.is_empty()
+        && [Some(name), tag]
+            .into_iter()
+            .flatten()
+            .any(|n| keys.contains(&crate::bazaar_ledger::item_key(n)))
+}
+
+/// On `bazaar_never_sell_items`: no sell path may offer it.
+pub fn never_sell(item_name: &str, item_tag: Option<&str>) -> bool {
+    listed(&NEVER_SELL.lock(), item_name, item_tag)
+}
+
 /// Configured bazaar sell tax in percent (1.125 on this account).
 pub fn tax_rate_percent() -> f64 {
     f64::from_bits(TAX_RATE_BITS.load(Ordering::Relaxed))
@@ -158,7 +190,12 @@ static CRASH_LOGGED: Lazy<Mutex<HashMap<String, std::time::Instant>>> =
 /// For every sell path, the login cleanup's re-offers included: offer at
 /// `price.max(floor)`, and don't cancel an offer to relist it when the new
 /// price would not be lower than the current one after the floor.
+///
+/// Items on `bazaar_sell_at_market_items` have no floor.
 pub fn sell_floor(item_name: &str, tax_rate_percent: f64) -> Option<f64> {
+    if listed(&AT_MARKET.lock(), item_name, None) {
+        return None;
+    }
     let cost = crate::bazaar_ledger::avg_cost(item_name)?;
     if !(cost.is_finite() && cost > 0.0) {
         return None;
@@ -539,6 +576,17 @@ mod tests {
             floor: None,
             relist_after_secs: 1800,
         }
+    }
+
+    #[test]
+    fn sell_lists_match_by_name_or_product_id() {
+        let keys = list_keys(&["First Master Star".into(), "RECOMBOBULATOR_3000".into(), " ".into()]);
+        assert_eq!(keys.len(), 2, "blank entries are dropped");
+        assert!(listed(&keys, "§5First Master Star", None));
+        assert!(listed(&keys, "Recombobulator 3000", None));
+        assert!(listed(&keys, "Enchanted Book", Some("RECOMBOBULATOR_3000")));
+        assert!(!listed(&keys, "Second Master Star", Some("SECOND_MASTER_STAR")));
+        assert!(!listed(&[], "", None), "an empty list matches nothing");
     }
 
     #[test]
