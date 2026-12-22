@@ -246,6 +246,7 @@ mod tests {
             BotState::ClaimingPurchased,
             BotState::ClaimingSold,
             BotState::CancellingAuction,
+            BotState::Selling,
         ] {
             assert!(!state.yields_to_ah_countdown(), "{state:?}");
         }
@@ -315,6 +316,7 @@ impl BotState {
                 | BotState::ClaimingPurchased
                 | BotState::ClaimingSold
                 | BotState::CancellingAuction
+                | BotState::Selling
         )
     }
 }

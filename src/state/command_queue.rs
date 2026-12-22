@@ -215,7 +215,10 @@ impl CommandQueue {
     /// keep tracking it. Used to hold listings and claims out of the AH flip
     /// window while still letting a buy go first.
     pub fn requeue_current_behind_buys(&self) {
-        if let Some(cmd) = self.current_command.write().take() {
+        // Released before the queue lock: start_current takes queue, then
+        // current, and the opposite order here could deadlock the two.
+        let taken = self.current_command.write().take();
+        if let Some(cmd) = taken {
             let mut queue = self.queue.write();
             let pos = queue
                 .iter()

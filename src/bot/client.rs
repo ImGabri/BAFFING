@@ -807,6 +807,25 @@ fn claim_refusal(clean_message: &str) -> Option<&'static str> {
     }
 }
 
+/// If `clean_message` refuses the claim in progress, go Idle and return why.
+///
+/// All locking stays in here on purpose. A `bot_state.read()` written in an
+/// `if let` condition lives until the end of the whole if/else chain, so a
+/// `write()` in the body waits for its own thread: that froze the entire bot
+/// on 2026-12-22 11:07, when a claim met an already-collected auction.
+fn refuse_claim(bot_state: &RwLock<BotState>, clean_message: &str) -> Option<&'static str> {
+    let refusal = claim_refusal(clean_message)?;
+    let mut current = bot_state.write();
+    if !matches!(
+        *current,
+        BotState::ClaimingSold | BotState::ClaimingPurchased
+    ) {
+        return None;
+    }
+    *current = BotState::Idle;
+    Some(refusal)
+}
+
 /// Settle time after the sidebar first shows SkyBlock, before the startup
 /// workflow is scheduled (it then still waits the island-teleport delay).
 const SKYBLOCK_SIDEBAR_SETTLE_MS: (u64, u64) = (1_000, 2_000);
@@ -3092,13 +3111,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         let _ = state.event_tx.send(BotEvent::NoCookieDetected);
                     }
                 }
-            } else if let Some(refusal) = matches!(
-                *state.bot_state.read(),
-                BotState::ClaimingSold | BotState::ClaimingPurchased
-            )
-            .then(|| claim_refusal(&clean_message))
-            .flatten()
-            {
+            } else if let Some(refusal) = refuse_claim(&state.bot_state, &clean_message) {
                 // Hypixel answered the claim's /viewauction or /ah with a chat
                 // line instead of a window: "auction wasn't found" / "has
                 // expired" (it was ALREADY claimed, e.g. via Claim All or the
@@ -3108,23 +3121,12 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 // would otherwise hang until the 60 s queue timeout and hold
                 // every buy (2026-12-15 12:49, 12-19 21:29). The claim sweep
                 // retries what is still unclaimed.
-                let was_claiming = {
-                    let mut bs = state.bot_state.write();
-                    if matches!(*bs, BotState::ClaimingSold | BotState::ClaimingPurchased) {
-                        *bs = BotState::Idle;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if was_claiming {
-                    info!("[Claim] Hypixel refused the claim ({}) — going idle", refusal);
-                    let window_id = *state.last_window_id.read();
-                    if window_id > 0 {
-                        send_raw_close(&bot, window_id, &state.handlers);
-                    }
-                    state.auction_slot_blocked.store(false, Ordering::Relaxed);
+                info!("[Claim] Hypixel refused the claim ({}) — going idle", refusal);
+                let window_id = *state.last_window_id.read();
+                if window_id > 0 {
+                    send_raw_close(&bot, window_id, &state.handlers);
                 }
+                state.auction_slot_blocked.store(false, Ordering::Relaxed);
             } else if clean_message.contains("canceled your auction for")
                 || clean_message.contains("cancelled your auction for")
             {
@@ -13189,5 +13191,26 @@ mod tests {
         *flow.bot_state.write() = BotState::ManagingOrders;
         end_manage_orders(&flow);
         assert_eq!(*flow.bot_state.read(), BotState::Idle);
+    }
+
+    #[test]
+    fn refused_claim_goes_idle_without_holding_the_state_lock() {
+        let state = RwLock::new(BotState::ClaimingSold);
+        if let Some(reason) = refuse_claim(&state, "This auction wasn't found!") {
+            assert_eq!(reason, "auction not found, already claimed");
+            // The caller's body may lock the state: no guard outlives the call.
+            assert!(state.try_write().is_some());
+        } else {
+            panic!("refusal not recognised");
+        }
+        assert_eq!(*state.read(), BotState::Idle);
+
+        // Not claiming, or not a refusal: untouched.
+        *state.write() = BotState::Purchasing;
+        assert!(refuse_claim(&state, "This auction wasn't found!").is_none());
+        assert_eq!(*state.read(), BotState::Purchasing);
+        *state.write() = BotState::ClaimingSold;
+        assert!(refuse_claim(&state, "You collected 5 coins").is_none());
+        assert_eq!(*state.read(), BotState::ClaimingSold);
     }
 }
