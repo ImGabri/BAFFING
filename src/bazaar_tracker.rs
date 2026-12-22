@@ -194,9 +194,12 @@ impl BazaarOrderTracker {
         self.remove_best_match(item_name, is_buy_order, None, false)
     }
 
-    /// Remove a collected order and return its data. With several orders for
-    /// the same item it prefers one of `amount` units, then one marked
-    /// filled, then the oldest. (It used to take the newest, so a claim of
+    /// Remove a collected order and return its data. A partial claim
+    /// (`amount` under the order's) returns the order but keeps tracking it:
+    /// the rest is still open in game and holds an order slot (2026-12-21/22:
+    /// 24 sell offers refused at the limit, the count was too low).
+    /// With several orders for the same item it prefers one of `amount` units,
+    /// then one marked filled, then the oldest. (It used to take the newest, so a claim of
     /// "2x Packmaster Shard bought for 2,077,504 each" picked up a newer
     /// order's 2,000,002 price.)
     pub fn remove_collected_order(
@@ -205,6 +208,19 @@ impl BazaarOrderTracker {
         is_buy_order: bool,
         amount: Option<u64>,
     ) -> Option<TrackedBazaarOrder> {
+        // A partial claim leaves the rest of the order open: keep it.
+        if let Some(claimed) = amount {
+            let key = normalize_for_match(item_name);
+            let orders = self.orders.read();
+            let best = best_match(&orders, &key, is_buy_order, amount, true)
+                .and_then(|pos| orders.get(pos))
+                .filter(|o| o.status == "open" && claimed < o.amount)
+                .cloned();
+            drop(orders);
+            if best.is_some() {
+                return best;
+            }
+        }
         self.remove_best_match(item_name, is_buy_order, amount, true)
     }
 
@@ -217,25 +233,7 @@ impl BazaarOrderTracker {
     ) -> Option<TrackedBazaarOrder> {
         let key = normalize_for_match(item_name);
         let mut orders = self.orders.write();
-        // Lower is better: (amount mismatch, status rank, placed_at, index).
-        let result = orders
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| {
-                (o.status == "open" || o.status == "filled")
-                    && o.is_buy_order == is_buy_order
-                    && normalize_for_match(&o.item_name) == key
-            })
-            .min_by_key(|(i, o)| {
-                let filled = o.status == "filled";
-                let status_rank = if filled == prefer_filled { 0 } else { 1 };
-                let amount_rank = match amount {
-                    Some(a) if a != o.amount => 1,
-                    _ => 0,
-                };
-                (amount_rank, status_rank, o.placed_at, *i)
-            })
-            .map(|(i, _)| i)
+        let result = best_match(&orders, &key, is_buy_order, amount, prefer_filled)
             .map(|pos| orders.remove(pos));
         drop(orders);
         self.save_orders_to_disk();
@@ -286,6 +284,16 @@ impl BazaarOrderTracker {
     }
 
     fn note_scan_at(&self, claimable: usize, now: Instant) {
+        if claimable == 0 {
+            // Nothing in the window is filled, so a "filled" mark is wrong
+            // (put on another order of the same item, or already claimed).
+            // It would block buying until the order is gone.
+            let mut orders = self.orders.write();
+            for o in orders.iter_mut().filter(|o| o.status == "filled") {
+                o.status = "open".to_string();
+            }
+            drop(orders);
+        }
         let mut scan = self.scan.write();
         scan.last = Some(now);
         scan.unclaimed_since = if claimable == 0 {
@@ -646,6 +654,35 @@ impl Default for BazaarOrderTracker {
     }
 }
 
+/// Index of the tracked order a claim or cancel most likely belongs to.
+fn best_match(
+    orders: &[TrackedBazaarOrder],
+    key: &str,
+    is_buy_order: bool,
+    amount: Option<u64>,
+    prefer_filled: bool,
+) -> Option<usize> {
+    // Lower is better: (amount mismatch, status rank, placed_at, index).
+    orders
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            (o.status == "open" || o.status == "filled")
+                && o.is_buy_order == is_buy_order
+                && normalize_for_match(&o.item_name) == key
+        })
+        .min_by_key(|(i, o)| {
+            let filled = o.status == "filled";
+            let status_rank = if filled == prefer_filled { 0 } else { 1 };
+            let amount_rank = match amount {
+                Some(a) if a != o.amount => 1,
+                _ => 0,
+            };
+            (amount_rank, status_rank, o.placed_at, *i)
+        })
+        .map(|(i, _)| i)
+}
+
 fn normalize_for_match(name: &str) -> String {
     name.to_lowercase().trim().to_string()
 }
@@ -963,9 +1000,41 @@ mod tests {
             .remove_collected_order("Packmaster Shard", true, Some(64))
             .unwrap();
         assert_eq!(o.price_per_unit, 2_000_002.0);
+        assert_eq!(tracker.order_count(), 0);
         assert!(tracker
             .remove_collected_order("Packmaster Shard", true, None)
             .is_none());
+    }
+
+    #[test]
+    fn partial_claim_keeps_the_order() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 10, 5.0, "open", 100);
+        let o = tracker
+            .remove_collected_order("Packmaster Shard", true, Some(4))
+            .unwrap();
+        assert_eq!((o.amount, o.price_per_unit), (10, 5.0));
+        assert_eq!(tracker.order_count(), 1, "6 units are still on order");
+        // The rest filled ("Filled 10/10"): gone.
+        assert!(tracker
+            .remove_collected_order("Packmaster Shard", true, Some(10))
+            .is_some());
+        assert_eq!(tracker.order_count(), 0);
+        // Hypixel said it filled: gone whatever amount the window showed.
+        push_order(&tracker, 10, 5.0, "filled", 100);
+        tracker.remove_collected_order("Packmaster Shard", true, Some(4));
+        assert_eq!(tracker.order_count(), 0);
+    }
+
+    #[test]
+    fn window_without_claimable_orders_clears_filled_marks() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        push_order(&tracker, 10, 5.0, "filled", 100);
+        tracker.note_scan(1);
+        assert!(tracker.has_filled_orders());
+        tracker.note_scan(0);
+        assert!(!tracker.has_filled_orders());
+        assert_eq!(tracker.order_count(), 1);
     }
 
     #[test]

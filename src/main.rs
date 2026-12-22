@@ -3499,16 +3499,13 @@ async fn main() -> Result<()> {
                     is_buy_order,
                     already_collected,
                 } => {
-                    // When already_collected is true, a BazaarOrderCollected event
-                    // already removed this order from the tracker (partial collect
-                    // followed by cancel of the unfilled remainder).  Calling
-                    // remove_order again would incorrectly remove a DIFFERENT
-                    // same-item order.
-                    let order_data = if !already_collected {
-                        bazaar_tracker_events.remove_order(&item_name, is_buy_order)
-                    } else {
-                        None
-                    };
+                    // Also after a partial collect of the same order
+                    // (already_collected): the tracker keeps a partly claimed
+                    // order until its rest is cancelled. Its full amount is not
+                    // what was cancelled then, so it is left out of the message.
+                    let order_data = bazaar_tracker_events
+                        .remove_order(&item_name, is_buy_order)
+                        .filter(|_| !already_collected);
                     let order_type = if is_buy_order { "BUY" } else { "SELL" };
                     info!(
                         "[BazaarOrders] Order cancelled: {} ({})",
@@ -3608,8 +3605,7 @@ async fn main() -> Result<()> {
                     // A bazaar buy/sell order was filled — trigger a ManageOrders run
                     // immediately so the items are collected without waiting for the next
                     // periodic check.  Only enqueue if bazaar flips are enabled and no
-                    // ManageOrders is already queued/running (prevents duplicate processing
-                    // that causes double cancel/collect Hypixel chat messages).
+                    // ManageOrders is already queued.
                     //
                     // When inventory is full and the fill is a BUY order, skip
                     // triggering ManageOrders — collecting BUY items requires free
@@ -3619,8 +3615,10 @@ async fn main() -> Result<()> {
                     if enable_bazaar_flips_events.load(Ordering::Relaxed) {
                         if is_buy_order && bot_client_clone.is_inventory_full() {
                             info!("[BazaarOrders] BUY order filled but inventory full — deferring ManageOrders for \"{}\"", item_name);
-                        } else if command_queue_clone.has_manage_orders() {
-                            info!("[BazaarOrders] Order filled — ManageOrders already queued/running, skipping duplicate");
+                        } else if command_queue_clone.has_queued_manage_orders() {
+                            // Only a queued one: a running one has usually read
+                            // the window before this fill.
+                            info!("[BazaarOrders] Order filled — ManageOrders already queued, skipping duplicate");
                         } else {
                             info!("[BazaarOrders] Order filled — queuing ManageOrders");
                             command_queue_clone.enqueue(
@@ -5505,10 +5503,17 @@ async fn main() -> Result<()> {
                 // ManageOrders — they will be re-queued when bazaar flips resume.
                 // The login bazaar cleanup must run even while AH flips arrive
                 // (it already holds back all but huge ones).
-                if should_drop_bazaar_command_during_ah_pause(
+                // The pre-break pass runs during it too, and then no BUY order
+                // may go up any more: it would stay open while offline.
+                let buy_before_break = matches!(
+                    cmd.command_type,
+                    frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }
+                ) && frikadellen_baf::bazaar_cleanup::PRE_BREAK
+                    .load(Ordering::Relaxed);
+                if buy_before_break || should_drop_bazaar_command_during_ah_pause(
                     &cmd.command_type,
                     bazaar_flips_paused_proc.load(Ordering::Relaxed)
-                        && !frikadellen_baf::bazaar_cleanup::is_active(),
+                        && !frikadellen_baf::bazaar_cleanup::ignores_ah_window(),
                     bot_client_clone.is_inventory_full(),
                 ) {
                     if matches!(
@@ -6373,15 +6378,14 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Periodic stale bazaar order cleanup — remove tracked orders that are older
-    // than the cancel timeout so the web panel doesn't accumulate stale entries
-    // from orders that were cancelled/collected without emitting events.
+    // Periodic stale bazaar order cleanup, only a backstop: every read of the
+    // orders window already drops what is gone. Sell offers stay open for
+    // hours, and the old 30 min limit forgot 247 live orders in 8.5 h, so buys
+    // took the slots kept free for sell offers.
     {
         let bazaar_tracker_cleanup = bazaar_tracker.clone();
-        let cancel_minutes_per_million = config.bazaar_order_cancel_minutes_per_million;
         tokio::spawn(async move {
-            // Max age = 2 × cancel_timeout or at least 30 minutes (in seconds)
-            let max_age_secs = std::cmp::max(cancel_minutes_per_million * 2, 30) * 60;
+            let max_age_secs: u64 = 7 * 24 * 3600;
             loop {
                 sleep(Duration::from_secs(60)).await;
                 let removed = bazaar_tracker_cleanup.remove_stale_orders(max_age_secs);

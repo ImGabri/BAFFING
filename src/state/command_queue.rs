@@ -319,6 +319,17 @@ impl CommandQueue {
             .any(|c| matches!(c.command_type, CommandType::ManageOrders { .. }))
     }
 
+    /// Returns true if a ManageOrders command is waiting in the queue, not
+    /// counting the running one: for a running ManageOrders (or a fill seen
+    /// during it) that wants another pass, [`Self::has_manage_orders`] is
+    /// always true.
+    pub fn has_queued_manage_orders(&self) -> bool {
+        self.queue
+            .read()
+            .iter()
+            .any(|c| matches!(c.command_type, CommandType::ManageOrders { .. }))
+    }
+
     /// Returns true if a ClaimSoldItem command is queued or currently executing.
     /// Used to coalesce repeated `collectAuctions` signals into a single claim.
     pub fn has_claim_sold(&self) -> bool {
@@ -631,6 +642,7 @@ mod tests {
 
         q.enqueue(dummy_manage_orders(), CommandPriority::Normal, false);
         assert!(q.has_manage_orders());
+        assert!(q.has_queued_manage_orders());
     }
 
     #[test]
@@ -642,6 +654,8 @@ mod tests {
         // Start executing it — should still be detected as current
         let _ = q.start_current();
         assert!(q.has_manage_orders());
+        // The running one leaves room for a follow-up pass.
+        assert!(!q.has_queued_manage_orders());
 
         // Complete it — should no longer be detected
         q.complete_current();

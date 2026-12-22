@@ -487,7 +487,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `bazaar_buy_min_turnover_per_hour` | integer | `20000000` | Coins per hour the slower side of the item's book must trade |
 | `bazaar_buy_max_spike_percent` | float | `10.0` | Skip items more than this % above their 24-hour median price |
 | `bazaar_buy_volume_share_percent` | float | `5.0` | Buy-order size as % of the item's hourly instasell volume (at least Coflnet's amount) |
-| `bazaar_buy_max_order_value` | integer | `15000000` | Largest single buy order |
+| `bazaar_buy_max_order_value` | integer | `15000000` | Largest single buy order; an item that costs more per unit is not bought |
 | `bazaar_buy_skip_items` | list | see `src/bazaar_gates.rs` | Product ids or names never bought; attribute shards (`SHARD_*`, except the dragon shards) and essences are always skipped |
 
 ### Webhooks
