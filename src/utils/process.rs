@@ -1,4 +1,5 @@
-use tracing::info;
+use std::time::Duration;
+use tracing::{error, info};
 
 /// Restart the current process by re-executing the binary.
 ///
@@ -36,5 +37,47 @@ pub fn restart_process() -> ! {
                 crate::logging::exit_process(1);
             }
         }
+    }
+}
+
+/// A panic exits the process at the earliest this long after its start, so a
+/// panic that comes back after every login can't become a login loop.
+pub const PANIC_EXIT_MIN_UPTIME: Duration = Duration::from_secs(10 * 60);
+
+/// Message of a caught panic.
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_string()
+    }
+}
+
+/// A task the bot can't work without has panicked: exit, so the service manager
+/// starts a clean process (systemd: after 30 s, at most 5 times in 10 minutes).
+/// Waits first if the process is younger than [`PANIC_EXIT_MIN_UPTIME`].
+pub async fn exit_after_panic(uptime: Duration) -> ! {
+    let wait = PANIC_EXIT_MIN_UPTIME.saturating_sub(uptime);
+    error!(
+        "[Restart] Exiting in {}s after a panic, for a clean start",
+        wait.as_secs()
+    );
+    tokio::time::sleep(wait).await;
+    crate::logging::exit_process(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_text_reads_both_payload_kinds() {
+        let fixed = std::panic::catch_unwind(|| -> u8 { panic!("fixed") }).unwrap_err();
+        assert_eq!(panic_text(&*fixed), "fixed");
+        let n = 7;
+        let formatted = std::panic::catch_unwind(|| -> u8 { panic!("slot {n}") }).unwrap_err();
+        assert_eq!(panic_text(&*formatted), "slot 7");
     }
 }

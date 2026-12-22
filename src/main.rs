@@ -1836,8 +1836,22 @@ async fn main() -> Result<()> {
     // queue and be evaluated the moment the event loop starts.
     if pending_break_secs.is_some() {
         let mut stale = 0usize;
-        while ws_rx.try_recv().is_ok() {
+        // Coflnet sends its region redirect about a second after a connect, so
+        // it is in this backlog too. Dropping it kept every session that began
+        // with a break on the entry host. The last one counts.
+        let mut redirect: Option<String> = None;
+        while let Ok(event) = ws_rx.try_recv() {
             stale += 1;
+            if let frikadellen_baf::websocket::CoflEvent::Command(cmd) = &event {
+                if let Some(target) = frikadellen_baf::websocket::cofl_connect_target(cmd) {
+                    redirect = Some(target.to_string());
+                }
+            }
+        }
+        if let Some(url) = redirect {
+            if ws_client.switch_region(&url).await {
+                info!("[RegionSwitch] Following the redirect received during the break: {}", url);
+            }
         }
         if stale > 0 {
             info!(
@@ -4594,6 +4608,13 @@ async fn main() -> Result<()> {
                                     .or_else(|| raw.strip_prefix("ws://"))
                                     .unwrap_or(raw);
                                 let new_url = format!("wss://{}", host);
+                                // The entry host repeats its redirect on every
+                                // connect; following it to a host that just
+                                // failed would bounce between the two forever.
+                                if !ws_client_clone.accepts_region(&new_url) {
+                                    info!("[RegionSwitch] Ignoring /cofl connect to {} — already there, or it failed in the last 30 minutes", new_url);
+                                    continue;
+                                }
                                 info!("[RegionSwitch] /cofl connect → reconnecting to {}", new_url);
                                 let _ = chat_tx_ws.send(format!(
                                     "§f[§4BAF§f]: §bSwitching server → §e{}§7 (reconnecting)…",
@@ -5432,7 +5453,7 @@ async fn main() -> Result<()> {
     let chat_tx_proc = chat_tx.clone();
     let ws_client_proc = ws_client.clone();
     let bot_client_proc_inv = bot_client.clone();
-    tokio::spawn(async move {
+    let queue_task = tokio::spawn(async move {
         use frikadellen_baf::types::BotState;
         // Debounce: avoid requesting sellinventory too frequently when inventory is full
         let mut last_sellinventory_request = Instant::now() - Duration::from_secs(300);
@@ -5942,6 +5963,14 @@ async fn main() -> Result<()> {
                 // still run promptly even when no commands arrive.
                 let _ = tokio::time::timeout(Duration::from_millis(500), &mut notified).await;
             }
+        }
+    });
+    // Without the queue processor the bot stays online but does nothing. It
+    // may have died in the middle of a GUI flow, so start over cleanly.
+    tokio::spawn(async move {
+        if let Err(e) = queue_task.await {
+            error!("[Queue] Command processor died: {}", e);
+            frikadellen_baf::utils::exit_after_panic(session_start.elapsed()).await;
         }
     });
 
