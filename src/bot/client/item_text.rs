@@ -909,6 +909,31 @@ pub(super) fn parse_unit_price_from_lore(lore: &[String]) -> Option<f64> {
     None
 }
 
+/// The price in a "... price: 4,860,000 coins" line, None for shortened numbers.
+pub(super) fn parse_listing_price(text: &str) -> Option<u64> {
+    let clean = remove_mc_colors(text).to_lowercase();
+    let after = clean.split_once("price:")?.1.trim_start();
+    let end = after
+        .find(|c: char| !c.is_ascii_digit() && c != ',')
+        .unwrap_or(after.len());
+    if after[end..].starts_with(|c: char| c == '.' || c.is_alphabetic()) {
+        return None;
+    }
+    after[..end].replace(',', "").parse().ok()
+}
+
+/// The price a "Create BIN Auction" window shows for our item: on the price
+/// button (slot 31), else on the create button (slot 29).
+pub(super) fn shown_listing_price(slots: &[azalea_inventory::ItemStack]) -> Option<u64> {
+    [31, 29].into_iter().find_map(|i| {
+        let item = slots.get(i)?;
+        get_item_display_name_from_slot(item)
+            .into_iter()
+            .chain(get_item_lore_from_slot(item))
+            .find_map(|line| parse_listing_price(&line))
+    })
+}
+
 /// Returns true when Hypixel chat indicates the purchase flow is terminally invalid
 /// and should be aborted immediately instead of waiting for the GUI watchdog timeout.
 pub(super) fn is_terminal_purchase_failure_message(message: &str) -> bool {

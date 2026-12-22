@@ -493,6 +493,13 @@ static UNAUCTIONABLE_ITEM_IDS: once_cell::sync::Lazy<
     parking_lot::Mutex<std::collections::HashSet<String>>,
 > = once_cell::sync::Lazy::new(Default::default);
 
+/// Chat lines that mean the listing being set up must not go on: the item can't
+/// be auctioned at all, or not at our price (Hypixel then fills in its own cap).
+fn refuses_listing(clean_message: &str) -> bool {
+    clean_message.starts_with("You cannot auction this item")
+        || clean_message.starts_with("You may only auction ")
+}
+
 /// Remember that Hypixel refused to auction this item UUID.
 pub fn mark_unauctionable(item_id: &str) -> bool {
     UNAUCTIONABLE_ITEM_IDS.lock().insert(item_id.to_string())
@@ -3325,12 +3332,14 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         });
                     }
                 }
-            } else if clean_message.starts_with("You cannot auction this item")
+            } else if refuses_listing(&clean_message)
                 && *state.bot_state.read() == BotState::Selling
             {
-                // Hypixel refuses this item outright (soulbound/untradeable). Continuing
-                // the flow only clicks through price/duration/confirm into a 5 s watchdog
-                // timeout, and COFL re-requests it forever. Abort now and remember it.
+                // Hypixel refuses this item outright (soulbound/untradeable) or its price
+                // (common items: at most 5x the NPC sell price). Continuing the flow clicks
+                // through into a 5 s watchdog timeout, or lists the item at Hypixel's own
+                // cap: a Farmer Orb went up at 1,440 instead of 4,860,000 on 2026-12-22.
+                // COFL re-requests it forever. Abort now and remember it.
                 state.auction_sell_aborted.store(true, Ordering::Relaxed);
                 let item = state.auction_item_name.read().clone();
                 let item_id = state.auction_item_id.read().clone();
@@ -3339,8 +3348,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     Some(id) if crate::listing_guard::is_item_uuid(id) => {
                         mark_unauctionable(id);
                         warn!(
-                            "[Auction] ABORTING: Hypixel won't auction \"{}\" ({}) — skipping it until restart",
-                            item, id
+                            "[Auction] ABORTING: Hypixel won't auction \"{}\" ({}): \"{}\" — skipping it until restart",
+                            item, id, clean_message
                         );
                     }
                     _ => warn!(
@@ -7337,6 +7346,23 @@ async fn handle_window_interaction(
                             send_raw_close(bot, window_id, &state.handlers);
                             // Stay in Selling state so the retry task can re-open /ah
                             return;
+                        }
+                        // Log only for now: the wording is not confirmed yet, and a
+                        // misread price must not stop every listing.
+                        let wanted = *state.auction_starting_bid.read();
+                        match shown_listing_price(&slots) {
+                            Some(shown) if shown == wanted => {
+                                info!("[Auction] Price check: window shows {} coins, as wanted", shown)
+                            }
+                            Some(shown) => warn!(
+                                "[Auction] PRICE CHECK MISMATCH: \"{}\" shows {} coins, wanted {}",
+                                item_name, shown, wanted
+                            ),
+                            None => info!(
+                                "[Auction] Price check: no price found; slot 31 {:?} / slot 29 {:?}",
+                                slots.get(31).map(|i| (get_item_display_name_from_slot(i), get_item_lore_from_slot(i))),
+                                slots.get(29).map(|i| (get_item_display_name_from_slot(i), get_item_lore_from_slot(i)))
+                            ),
                         }
                         info!("[Auction] Both price and duration set, clicking slot 29 (confirm item)");
                         *state.auction_step.write() = AuctionStep::FinalConfirm;
@@ -11777,7 +11803,19 @@ fn extract_viewauction_uuid(msg: &str) -> Option<String> {
 
 #[cfg(test)]
 mod unauctionable_tests {
-    use super::{is_unauctionable, mark_unauctionable};
+    use super::{is_unauctionable, mark_unauctionable, refuses_listing};
+
+    #[test]
+    fn a_refused_price_stops_the_listing() {
+        assert!(refuses_listing(
+            "You may only auction common items at 5x their NPC sell price!"
+        ));
+        assert!(refuses_listing("You cannot auction this item!"));
+        assert!(!refuses_listing("BIN Auction started for Farmer Orb!"));
+        assert!(!refuses_listing(
+            "You may only use this command after 4s on the server!"
+        ));
+    }
 
     #[test]
     fn refused_item_ids_are_remembered_per_id() {
@@ -12456,6 +12494,18 @@ mod tests {
         let msg = "[Bazaar] Your Sell Offer for Perfect Ruby Gemstone was filled!";
         let result = parse_bazaar_filled_notification(msg);
         assert_eq!(result, Some(("Perfect Ruby Gemstone".to_string(), false)));
+    }
+
+    #[test]
+    fn listing_price_line_is_read_exactly() {
+        use super::parse_listing_price as p;
+        assert_eq!(p("§fItem price: §64,860,000 coins"), Some(4_860_000));
+        assert_eq!(p("Item price: 1,440 coins"), Some(1_440));
+        assert_eq!(p("Item price: 4.8M coins"), None);
+        assert_eq!(p("Item price: 48k"), None);
+        assert_eq!(p("Item price:"), None);
+        assert_eq!(p("Price per unit: 12 coins"), None);
+        assert_eq!(p("Creation fee: 1,200 coins"), None);
     }
 
     #[test]
