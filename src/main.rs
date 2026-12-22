@@ -3446,6 +3446,7 @@ async fn main() -> Result<()> {
                     is_buy_order,
                     claimed_amount,
                 } => {
+                    bazaar_tracker_events.note_claimed();
                     backend_handle_events.report_event(
                         "order_collected",
                         &ingame_name_for_events,

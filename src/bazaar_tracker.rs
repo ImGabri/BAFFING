@@ -283,6 +283,21 @@ impl BazaarOrderTracker {
         self.note_scan_at(claimable, Instant::now());
     }
 
+    /// A claim went through, so claiming works: restart the "unclaimed" clock.
+    /// Restarted, not cleared, so the visit for what is left stays due. Big
+    /// lots fill in pieces and nearly every read shows something claimable;
+    /// without this, buying stopped after 150 s of healthy claiming.
+    pub fn note_claimed(&self) {
+        self.note_claimed_at(Instant::now());
+    }
+
+    fn note_claimed_at(&self, now: Instant) {
+        let mut scan = self.scan.write();
+        if scan.unclaimed_since.is_some() {
+            scan.unclaimed_since = Some(now);
+        }
+    }
+
     fn note_scan_at(&self, claimable: usize, now: Instant) {
         if claimable == 0 {
             // Nothing in the window is filled, so a "filled" mark is wrong
@@ -725,6 +740,26 @@ mod tests {
         assert!(tracker.buy_block_reason_at(36, at(181)).is_none());
         // No reads any more: stop.
         assert!(tracker.buy_block_reason_at(36, at(480)).is_some());
+    }
+
+    #[test]
+    fn a_successful_claim_restarts_the_unclaimed_clock() {
+        use std::time::Duration;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        // Nothing claimable yet: a claim must not start the clock.
+        tracker.note_scan_at(0, t0);
+        tracker.note_claimed_at(at(1));
+        assert!(tracker.buy_block_reason_at(36, at(170)).is_none());
+        // A big lot fills in pieces: each read shows more, each claim works.
+        tracker.note_scan_at(1, at(180));
+        tracker.note_claimed_at(at(300));
+        tracker.note_scan_at(1, at(320));
+        assert!(tracker.buy_block_reason_at(36, at(400)).is_none());
+        // Claims stop working: buying stops too.
+        tracker.note_scan_at(1, at(440));
+        assert!(tracker.buy_block_reason_at(36, at(460)).is_some());
     }
 
     #[test]
