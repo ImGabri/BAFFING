@@ -411,8 +411,7 @@ fn save(ledger: &Ledger) {
             return;
         }
     };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)) {
+    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
         warn!("[BazaarLedger] Failed to write {}: {}", path.display(), e);
     }
 }

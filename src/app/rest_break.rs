@@ -25,7 +25,11 @@ pub(crate) fn write_rest_break_marker(ign: &str, until_unix: u64, maintenance: b
     if maintenance {
         v["reason"] = serde_json::json!("maintenance");
     }
-    if let Err(e) = std::fs::write(rest_break_marker_path(), v.to_string()) {
+    if let Err(e) = frikadellen_baf::utils::write_atomic(
+        &rest_break_marker_path(),
+        v.to_string().as_bytes(),
+        true,
+    ) {
         tracing::warn!("[Humanization] Failed to write rest-break marker: {}", e);
     }
 }
@@ -91,6 +95,11 @@ pub(crate) async fn take_rest_break_and_restart(
     // the fresh process waits out the remaining break offline, with the web
     // panel still up, before it reconnects.
     flip_intake_paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Write the marker before the clean-up below, which can take over a minute:
+    // a crash, deploy or watchdog restart in that time must still take the
+    // break. The caller has just begun the new day when this is the night, so
+    // without the marker the bot would log straight back in on a fresh budget.
+    write_rest_break_marker(ign, unix_now() + break_secs, maintenance);
     // Last look at the bazaar orders (collect fills, keep the web panel's
     // order list current during the break). Not before maintenance: the
     // server may already be going down.
@@ -109,8 +118,9 @@ pub(crate) async fn take_rest_break_and_restart(
     save_flip_tracker(flip_tracker_path, ign, flip_tracker);
     save_session_time(session_times_path, ign, total_secs);
 
-    // Persist the break deadline, then restart. The next process start stays
-    // offline until this time and sends the "break over" webhook.
+    // Persist the final deadline (the break counts from here, not from before
+    // the clean-up), then restart. The next process start stays offline until
+    // this time and sends the "break over" webhook.
     let until = unix_now() + break_secs;
     write_rest_break_marker(ign, until, maintenance);
     if maintenance {

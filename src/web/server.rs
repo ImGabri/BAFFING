@@ -1430,7 +1430,11 @@ async fn switch_account(
         next_name
     );
 
-    if let Err(e) = std::fs::write(&s.account_index_path, payload.index.to_string()) {
+    if let Err(e) = crate::utils::write_atomic(
+        &s.account_index_path,
+        payload.index.to_string().as_bytes(),
+        false,
+    ) {
         warn!("[WebGUI] Failed to write account index: {}", e);
     }
 
@@ -2240,6 +2244,7 @@ async fn save_config(
         let mut config: crate::config::Config =
             toml::from_str(&toml_str).map_err(|e| format!("Invalid config TOML: {}", e))?;
         reject_empty_panel_password(&config)?;
+        let _guard = loader.exclusive();
         // Preserve server-managed COFL session tokens: get_config strips them
         // before sending to the client, so the incoming TOML never contains
         // them. Restore them from the current on-disk config so saving from the
@@ -2366,6 +2371,34 @@ fn merge_config_patch(
     serde_json::from_value(doc).map_err(|e| format!("Invalid config value: {e}"))
 }
 
+/// Settings the running bot picks up as soon as they are saved. All others are
+/// read once at startup.
+const LIVE_SETTINGS: [&str; 5] = [
+    "enable_ah_flips",
+    "enable_bazaar_flips",
+    "only_claim_own_auctions",
+    "web_gui_password",
+    "auction_duration_hours",
+];
+
+/// The panel's answer to a save: says so when a restart is still needed.
+fn saved_message(changed: &[String]) -> String {
+    let waiting: Vec<&str> = changed
+        .iter()
+        .map(String::as_str)
+        .filter(|key| !LIVE_SETTINGS.contains(key))
+        .collect();
+    if waiting.is_empty() {
+        format!("Saved {} setting(s)", changed.len())
+    } else {
+        format!(
+            "Saved {} setting(s). Takes effect after the next break or restart: {}",
+            changed.len(),
+            waiting.join(", ")
+        )
+    }
+}
+
 async fn save_config_json(
     State(s): State<WebSharedState>,
     Json(patch): Json<serde_json::Map<String, serde_json::Value>>,
@@ -2378,6 +2411,7 @@ async fn save_config_json(
     let enable_bz = s.enable_bazaar_flips.clone();
     let changed: Vec<String> = patch.keys().cloned().collect();
     match tokio::task::spawn_blocking(move || -> Result<(Option<String>, bool, u64), String> {
+        let _guard = loader.exclusive();
         let existing = loader
             .load()
             .map_err(|e| format!("Failed to load config: {e}"))?;
@@ -2421,11 +2455,7 @@ async fn save_config_json(
                     }
                 });
             }
-            (
-                StatusCode::OK,
-                format!("Saved {} setting(s)", changed.len()),
-            )
-                .into_response()
+            (StatusCode::OK, saved_message(&changed)).into_response()
         }
         Ok(Err(msg)) => {
             warn!("[WebGUI] Config patch rejected: {}", msg);
@@ -2689,6 +2719,23 @@ mod tests {
         // No stamp: keep the snapshot value (null stays unknown).
         assert_eq!(secs_left_now(None, Some(42), now), Some(42));
         assert_eq!(secs_left_now(None, None, now), None);
+    }
+
+    #[test]
+    fn a_save_names_the_settings_that_need_a_restart() {
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            saved_message(&keys(&["enable_ah_flips"])),
+            "Saved 1 setting(s)"
+        );
+        let msg = saved_message(&keys(&["enable_ah_flips", "auto_cookie"]));
+        assert!(msg.starts_with("Saved 2 setting(s)."), "{msg}");
+        assert!(msg.ends_with("restart: auto_cookie"), "{msg}");
+        // Every live setting must be a real one.
+        let doc = config_to_json(&crate::config::Config::default()).unwrap();
+        for key in LIVE_SETTINGS {
+            assert!(doc.get(key).is_some(), "{key}");
+        }
     }
 
     #[test]

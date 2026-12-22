@@ -265,7 +265,9 @@ fn save_own_listings() {
         }
         match serde_json::to_string(&listings) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(persistence_path(), json) {
+                if let Err(e) =
+                    crate::utils::write_atomic(&persistence_path(), json.as_bytes(), false)
+                {
                     warn!(
                         "[AuctionOwnership] Failed to write own_auctions.json: {}",
                         e

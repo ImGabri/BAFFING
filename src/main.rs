@@ -696,6 +696,7 @@ async fn rest_unless_critical(queue: &CommandQueue, ms: u64) -> bool {
 async fn main() -> Result<()> {
     // Initialize logging
     init_logger()?;
+    frikadellen_baf::logging::install_panic_hook();
     let _flush_logs_on_exit = frikadellen_baf::logging::FlushLogsOnDrop;
 
     // When this process is a managed VPS instance the backend launches it with a
@@ -7125,7 +7126,11 @@ async fn main() -> Result<()> {
                     sleep(Duration::from_secs(3)).await;
                 }
                 // Persist the next account index so the next process invocation picks it up.
-                if let Err(e) = std::fs::write(&index_path, next_index.to_string()) {
+                if let Err(e) = frikadellen_baf::utils::write_atomic(
+                    &index_path,
+                    next_index.to_string().as_bytes(),
+                    false,
+                ) {
                     warn!("[AccountSwitch] Failed to write account index: {}", e);
                 }
                 let baf_msg = format!("§f[§4BAF§f]: §eSwitching to account §b{}§e...", next_name);
@@ -7226,21 +7231,25 @@ async fn main() -> Result<()> {
             loop {
                 sleep(Duration::from_secs(60)).await;
                 let total_secs = prev_secs_save + started_save.elapsed().as_secs();
-                if let Some(day) = &stealth_save {
-                    // Only time spent ONLINE counts against the day: the delta
-                    // since the last tick happened while the connection was up,
-                    // whereas `total_secs` carries uptime from earlier days too.
-                    let delta = total_secs.saturating_sub(counted_secs);
-                    if delta > 0 {
-                        frikadellen_baf::stealth::lock(day).add_spent(delta);
-                    }
-                }
+                // Only time spent ONLINE counts against the day: the delta
+                // since the last tick happened while the connection was up,
+                // whereas `total_secs` carries uptime from earlier days too.
+                let delta = total_secs.saturating_sub(counted_secs);
                 counted_secs = total_secs;
-                save_session_time(&session_times_path_save, &ign_save, total_secs);
-                save_profit_stats(&profit_path_save, &ign_save, &profit_tracker_save);
-                // Same tick as profit: a kill -9 must not cost the sell-time
-                // baselines of everything currently listed.
-                save_flip_tracker(&flip_tracker_path_save, &ign_save, &flip_tracker_save);
+                // Some of these wait for the disk: hand the other tasks on this
+                // worker (flips, buys) to another thread meanwhile.
+                tokio::task::block_in_place(|| {
+                    if let Some(day) = &stealth_save {
+                        if delta > 0 {
+                            frikadellen_baf::stealth::lock(day).add_spent(delta);
+                        }
+                    }
+                    save_session_time(&session_times_path_save, &ign_save, total_secs);
+                    save_profit_stats(&profit_path_save, &ign_save, &profit_tracker_save);
+                    // Same tick as profit: a kill -9 must not cost the sell-time
+                    // baselines of everything currently listed.
+                    save_flip_tracker(&flip_tracker_path_save, &ign_save, &flip_tracker_save);
+                });
             }
         });
     }
@@ -7326,9 +7335,11 @@ async fn main() -> Result<()> {
             if config.stealth_daily_online_minutes > 0 {
                 let base = frikadellen_baf::stealth::night_base_secs(&ingame_name);
                 info!(
-                    "[Stealth] Nights start around {:02}:{:02} UTC (±45m), 7.5-9.5h long",
+                    "[Stealth] Nights start around {:02}:{:02} UTC (±45m), {}-{}h long",
                     base / 3600,
-                    base % 3600 / 60
+                    base % 3600 / 60,
+                    frikadellen_baf::stealth::NIGHT_MIN_SECS / 3600,
+                    frikadellen_baf::stealth::NIGHT_MAX_SECS / 3600
                 );
             }
         } else {
@@ -7348,6 +7359,17 @@ async fn main() -> Result<()> {
                 let mut rng = rand::rng();
                 rng.random_range(min_interval * 60..=max_interval * 60)
             };
+            // A restart in the middle of a span (deploy, crash) goes on with it.
+            // Drawing a new one made spans longer than the configured maximum.
+            // After a break the old span is history.
+            if let (false, Some(day)) = (after_rest_break, stealth_day_sched.as_ref()) {
+                let left = frikadellen_baf::stealth::lock(day)
+                    .resume_span_secs(unix_now(), max_interval * 60);
+                if let Some(secs) = left {
+                    info!("[Stealth] Restarted during an online span — going on with it");
+                    interval_secs = secs;
+                }
+            }
             // Never start a span that would run past today's allowance: the day
             // ends when the budget runs out, not one whole span later. A disabled
             // budget (0) reports a huge remainder and leaves the span alone.
@@ -7396,6 +7418,11 @@ async fn main() -> Result<()> {
                     interval_secs as f64 / 60.0
                 );
             }
+            if let Some(day) = &stealth_day_sched {
+                tokio::task::block_in_place(|| {
+                    frikadellen_baf::stealth::lock(day).set_span_end(unix_now() + interval_secs)
+                });
+            }
             sleep(Duration::from_secs(interval_secs)).await;
 
             // If the macro is paused by the user, wait until it's unpaused
@@ -7435,7 +7462,7 @@ async fn main() -> Result<()> {
                             guard.remaining_secs(),
                             (min_interval + max_interval) * 30,
                         );
-                        let nap = frikadellen_baf::stealth::sample_range(min_break * 60, max_nap);
+                        let nap = frikadellen_baf::stealth::draw_nap_secs(min_break * 60, max_nap);
                         let plan = frikadellen_baf::stealth::plan_break(
                             now,
                             night,
@@ -7469,6 +7496,11 @@ async fn main() -> Result<()> {
                             secs as f64 / 60.0,
                             frikadellen_baf::stealth::utc_hhmm(unix_now() + secs)
                         );
+                        if let Some(day) = &stealth_day_sched {
+                            tokio::task::block_in_place(|| {
+                                frikadellen_baf::stealth::lock(day).set_span_end(unix_now() + secs)
+                            });
+                        }
                         sleep(Duration::from_secs(secs)).await;
                     }
                 }
@@ -7515,12 +7547,15 @@ async fn main() -> Result<()> {
             print_mc_chat(&baf_msg);
             let _ = chat_tx_human.send(baf_msg);
 
-            // Roll the day over at the same moment the break marker is written,
-            // with no await in between: a crash anywhere earlier leaves the spent
+            // Roll the day over at the same moment the break marker is written
+            // (first thing in take_rest_break_and_restart), with no await in
+            // between: a crash anywhere earlier leaves the spent
             // budget in place, so the next start still closes the day instead of
             // trading the reset night for a fresh allowance.
             if let (Some(_), Some(day)) = (day_over_spent, stealth_day_sched.as_ref()) {
-                frikadellen_baf::stealth::lock(day).start_new_day(unix_now(), break_secs);
+                tokio::task::block_in_place(|| {
+                    frikadellen_baf::stealth::lock(day).start_new_day(unix_now(), break_secs)
+                });
             }
 
             let total_secs = prev_secs_human + started_human.elapsed().as_secs();

@@ -290,7 +290,7 @@ ufw allow from <your-ip> to any port 8080
 | **BZ Profit** | Bazaar profit chart and order history |
 | **Total Profit** | Combined AH + Bazaar profit overview |
 | **Game View** | Your character's full inventory and guild vault contents |
-| **Config** | GUI editor for all `config.toml` settings, organized by category — change settings without restarting the bot |
+| **Config** | GUI editor for all `config.toml` settings, organized by category. Most changes take effect after the next break or restart |
 
 ### Panel Features
 
@@ -407,7 +407,7 @@ stealth_daily_online_minutes = 600    # per-day online allowance, 0 = no cap
 
 - Every online span and every offline gap is drawn from its range with a triangular distribution, so draws cluster in the middle of the range instead of bouncing between two fixed endpoints.
 - The daily allowance is redrawn within ±9% every day (660 minutes gives 10–12 hours), so no two days match. Once it is spent the bot does not take another short nap: it logs off for the night. The night sits at a fixed time of day per account (starting between 02:00 and 04:00 UTC, ±45 minutes each day, lasting 7–9 hours), so days average 24 hours instead of drifting later. When the next nap plus one more session would run into the night, there is no nap: the last session goes on until the night starts (or the allowance runs out), like a player who stays on until bedtime, instead of logging off a mean 20 minutes early. While online, the bot pauses bazaar work for 1–3 minutes every 30–60 minutes; AH flips are still bought and items still listed and claimed.
-- The day is persisted in `stealth_day.json` next to the executable, so a crash or a manual restart mid-day does not hand the account a fresh allowance, and only time spent online counts against it.
+- The day is persisted in `stealth_day.json` next to the executable, so a crash or a manual restart mid-day does not hand the account a fresh allowance, and only time spent online counts against it. The end of the current online span is kept too, so a restart does not draw a new, longer one. If the bot was off for a whole night, the next start begins a new day.
 - It overrides the humanization ranges above for scheduled breaks while it is on (those still drive the panel's on-demand break button).
 
 Off by default, and it changes WHEN the account is online, not what it does while online: movement, clicking and buy timing are untouched.
@@ -428,7 +428,9 @@ proxy_credentials = "username:password"
 
 ## Configuration Reference
 
-The `config.toml` file is created automatically on first run. You can edit it with a text editor or use the **Config** tab in the web panel. All settings are hot-reloadable through the web panel.
+The `config.toml` file is created automatically on first run. You can edit it with a text editor or use the **Config** tab in the web panel. Most settings are read once at startup, so a change takes effect after the next break or restart. Applied right away when saved in the web panel: `enable_ah_flips`, `enable_bazaar_flips`, `only_claim_own_auctions`, `web_gui_password` and `auction_duration_hours` (for the listings Coflnet starts).
+
+The bot rewrites the file only when a setting changes (that drops comments). A setting it does not know, such as a typo or one from a newer version, stays in the file and is named in a warning in the log.
 
 ### General
 
@@ -515,7 +517,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | `stealth_enabled` | boolean | `false` | Randomise online spans, offline gaps and daily online time |
 | `stealth_min_session_minutes` | integer | `60` | Minimum online span in minutes |
 | `stealth_max_session_minutes` | integer | `300` | Maximum online span in minutes |
-| `stealth_min_break_minutes` | integer | `30` | Minimum offline gap in minutes |
+| `stealth_min_break_minutes` | integer | `30` | Minimum offline gap in minutes. When the day is so tight that every gap would be this short, gaps vary ±30% around it instead |
 | `stealth_max_break_minutes` | integer | `180` | Maximum offline gap in minutes |
 | `stealth_daily_online_minutes` | integer | `600` | Online allowance per day before logging off for the night (`0` = no cap) |
 
@@ -532,7 +534,7 @@ The `config.toml` file is created automatically on first run. You can edit it wi
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `use_cofl_chat` | boolean | `true` | Use Coflnet in-game chat |
-| `auto_cookie` | integer | `0` | Auto-purchase booster cookie interval (0 = disabled) |
+| `auto_cookie` | integer | `0` | Hours of booster cookie time left: at login the bot buys a cookie when less than this is left (0 = disabled) |
 | `hypixel_api_key` | string | — | Hypixel API key for fetching active auctions |
 
 ---
