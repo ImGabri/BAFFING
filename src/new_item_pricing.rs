@@ -442,7 +442,10 @@ const SOLD_MIN_SALES: usize = 4;
 /// How far under the median of recent sales a listing goes (%).
 pub const SOLD_UNDERCUT_PERCENT: f64 = 2.0;
 /// The sales rule never lists more than this far above Coflnet (%).
-pub const SOLD_MAX_RAISE_PERCENT: u64 = 15;
+pub const SOLD_MAX_RAISE_PERCENT: u64 = 20;
+/// ... and only acts when that is at least this far above Coflnet (%): smaller
+/// raises cost slot time and earned nothing in the replay (2026-12-22).
+pub const SOLD_MIN_RAISE_PERCENT: u64 = 7;
 /// From this Coflnet price up the sales rule is off: single upgrades are worth
 /// too much there (a Hyperion with missing scrolls would have gone from 948M
 /// to 1,083M).
@@ -530,6 +533,11 @@ fn costly_upgrades(
             // Full of fuming potato books.
             if number(value) >= 15.0 {
                 out.insert(key.clone(), 1);
+            }
+        } else if key == "upgrade_level" {
+            // Names show at most five stars, crimson gear and lava rods have more.
+            if number(value) > 5.0 {
+                out.insert(key.clone(), number(value) as u32);
             }
         } else if COUNTED.contains(&key.as_str()) {
             if number(value) > 0.0 {
@@ -738,8 +746,8 @@ fn is_identical_good(tag: &str) -> bool {
 }
 
 /// The listing price given the `median` of recent sales: `live` (Coflnet's
-/// price after the lowest-BIN rule), raised to 2% under the median, at most
-/// 15% above `coflnet_price`. An `identical` good Coflnet prices over 1.1x
+/// price after the lowest-BIN rule), raised to 2% under the median when that is
+/// 7% or more above `coflnet_price`, at most 20%. An `identical` good Coflnet prices over 1.1x
 /// the median goes down to 2% under it, but not under the loss cap of
 /// `buy_price` (see [`unprofitable_flip_price`]); without a buy price it
 /// stays.
@@ -756,13 +764,24 @@ fn sold_median_price(
     }
     let under = undercut_price(median, SOLD_UNDERCUT_PERCENT, 0);
     if identical && coflnet_price as u128 * 10 > median as u128 * 11 {
+        // 1% under the lowest BIN is still the cheapest copy, so a rising market
+        // isn't sold at its old median; at most 1.1x the median, one odd BIN
+        // shouldn't set the price.
+        let under = lbin.map_or(under, |l| {
+            under.max(undercut_price(l, COMPARABLE_UNDERCUT_PERCENT, 0).min(median + median / 10))
+        });
         return match buy_price {
             Some(buy) => unprofitable_flip_price(under, buy, lbin).min(coflnet_price),
             None => live,
         };
     }
     let cap = coflnet_price + coflnet_price * SOLD_MAX_RAISE_PERCENT / 100;
-    live.max(under.min(undercut_price(cap, 0.0, 0)))
+    // Under 100M: the relist script never cuts listings from there up.
+    let wanted = under.min(undercut_price(cap, 0.0, 0)).min(SOLD_MAX_PRICE - 1_000);
+    if (wanted as u128) * 100 < coflnet_price as u128 * (100 + SOLD_MIN_RAISE_PERCENT) as u128 {
+        return live;
+    }
+    live.max(wanted)
 }
 
 /// The recent sales of `tag`, from the cache or with one request. `None` when
@@ -1103,8 +1122,8 @@ mod tests {
         // copy with the same enchant is clearly better and doesn't count.
         let (m, n) = of("MYTHIC", &want, "mine", now).unwrap();
         assert_eq!((m, n), (44_000_000, 14));
-        // 15% cap over Coflnet's 34.3M.
-        assert_eq!(sold_median_price(34_300_000, 34_300_000, m, false, None, None), 39_445_000);
+        // 20% cap over Coflnet's 34.3M.
+        assert_eq!(sold_median_price(34_300_000, 34_300_000, m, false, None, None), 41_160_000);
         // An earlier sale of this very item doesn't count.
         assert_eq!(of("MYTHIC", &want, "other", now), Some((32_350_000, 13)));
         // Other rarity, other stars, or older than 72 h: no answer.
@@ -1168,6 +1187,11 @@ mod tests {
         assert_eq!(price(Some(22_900_000)), floor);
         // ... unless the lowest BIN is over 20% under the buy price.
         assert_eq!(price(Some(20_000_000)), 22_540_000);
+        // Every other seller asks more than the median: 1% under them.
+        let rising = |lbin| sold_median_price(29_399_999, 29_399_999, 23_000_000, true, Some(20_000_000), Some(lbin));
+        assert_eq!(rising(24_000_000), 23_760_000);
+        assert_eq!(rising(40_000_000), 25_300_000);
+        assert_eq!(rising(21_000_000), 22_540_000);
         // Buy price unknown: not lowered.
         assert_eq!(sold_median_price(37_600_000, 38_000_000, 23_000_000, true, None, None), 38_000_000);
         // Within 1.1x the median, and gear above it: never lowered.
@@ -1178,10 +1202,14 @@ mod tests {
 
     #[test]
     fn the_sales_rule_keeps_the_higher_price_and_stops_at_100m() {
-        // Reaper Scythe: Coflnet 26.1M, median 32.5M, capped at +15%.
-        assert_eq!(sold_median_price(26_100_000, 26_100_000, 32_500_000, false, None, None), 30_015_000);
-        // Wolf Talisman: 7.6M against 9.0M, also capped.
-        assert_eq!(sold_median_price(7_600_000, 7_600_000, 9_000_000, false, None, None), 8_740_000);
+        // Reaper Scythe: Coflnet 26.1M, median 32.5M, capped at +20%.
+        assert_eq!(sold_median_price(26_100_000, 26_100_000, 32_500_000, false, None, None), 31_320_000);
+        // Wolf Talisman: 7.6M against 9.0M: 2% under the median.
+        assert_eq!(sold_median_price(7_600_000, 7_600_000, 9_000_000, false, None, None), 8_820_000);
+        // Less than 7% to gain: Coflnet's price stays.
+        assert_eq!(sold_median_price(30_000_000, 30_000_000, 32_000_000, false, None, None), 30_000_000);
+        // Never raised to 100M or more.
+        assert_eq!(sold_median_price(92_000_000, 92_000_000, 120_000_000, false, None, None), 99_999_000);
         // The lowest-BIN rule already went higher.
         assert_eq!(sold_median_price(30_000_000, 33_000_000, 32_000_000, false, None, None), 33_000_000);
         // The Hyperion with missing scrolls keeps its 948M.

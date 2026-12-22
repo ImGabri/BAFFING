@@ -292,8 +292,8 @@ pub struct Config {
     pub comparable_lbin_pricing: bool,
 
     /// Before listing, also look at the last 72 hours of sales of the same
-    /// item on Coflnet's public API and list at least 2% under their median,
-    /// at most 15% above Coflnet's price. Dyes Coflnet prices over 1.1x the
+    /// item on Coflnet's public API and list 2% under their median when that is
+    /// 7% or more above Coflnet's price, at most 20%. Dyes Coflnet prices over 1.1x the
     /// median are listed 2% under it. Off from 100M up; a failed lookup
     /// changes nothing.
     #[serde(default = "default_true")]
