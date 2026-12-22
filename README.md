@@ -131,7 +131,7 @@ With `bazaar_instasell_leftovers = true`, stacks above the cap are instasold wit
 - **Outbid recommendations:** if someone already bids above Coflnet's price, the order joins the top bid (+0.1) instead of queueing behind it.
 - **One lot per item:** no new buy while a buy order for the same item is open, or while unsold units are still held, unless the new price is within 2% of what they cost.
 - **Skipped items:** weak or volatile items (`bazaar_buy_skip_items`: Refined Tungsten/Umber/Diamond/Mithril, Tungsten and Umber Keys, Summoning Eye, Booster Cookie, Recombobulator, Wet Sponge, Ultimate Wise V), plus attribute shards (product ids `SHARD_*`) and essences. Dragon shards (Power, Apex and Komodo Dragon) are bought like other items, and so are plain items such as Glacite or Prismarine Shard.
-- **Expected profit:** order value × the lower of the net margin now and its 24-hour median, at least 500k (`bazaar_min_order_profit`). Smaller orders take one of the 21 order slots for little. Without live market data the check is skipped.
+- **Expected profit:** order value × the lower of the net margin now and its 24-hour median, at least 250k (`bazaar_min_order_profit`). Smaller orders take one of the 21 order slots for little. Without live market data the check is skipped.
 - **Order size:** 5% of the item's hourly volume, at least Coflnet's amount, at most 15M and 2 stacks.
 
   This is the biggest lever in the backtest (2026-12-21, 10 days, 232 items, calibrated against 1,007 real orders). Orders had been about 1.5% of hourly volume, so a whole buy/claim/sell/claim cycle earned 0.1–0.15M. The model went from 2.5M to 6.4M per online hour at 5% / 15M, and to 12M at 10% / 30M, which the bot hasn't validated yet.
@@ -510,7 +510,7 @@ The bot rewrites the file only when a setting changes (that drops comments). A s
 | `bazaar_buy_max_spike_percent` | float | `10.0` | Skip items more than this % above their 24-hour median price |
 | `bazaar_buy_volume_share_percent` | float | `5.0` | Buy-order size as % of the item's hourly instasell volume (at least Coflnet's amount) |
 | `bazaar_buy_max_order_value` | integer | `15000000` | Largest single buy order; an item that costs more per unit is not bought |
-| `bazaar_min_order_profit` | integer | `500000` | Smallest expected profit of one buy order after tax: order value × the lower of the net margin now and its 24-hour median. `0` = off |
+| `bazaar_min_order_profit` | integer | `250000` | Smallest expected profit of one buy order after tax: order value × the lower of the net margin now and its 24-hour median. `0` = off |
 | `bazaar_own_picks` | string | `"log"` | The bot's own bazaar picks: `"log"` logs what it would buy and how that would have gone, `"off"` nothing. `"on"` is refused for now and only logs |
 | `bazaar_buy_skip_items` | list | see `src/bazaar_gates.rs` | Product ids or names never bought; attribute shards (`SHARD_*`, except the dragon shards) and essences are always skipped |
 

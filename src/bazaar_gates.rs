@@ -43,7 +43,7 @@ impl Default for BuyGateConfig {
             volume_share: 0.05,
             max_order_value: 15_000_000.0,
             min_order_value: 250_000.0,
-            min_order_profit: 500_000.0,
+            min_order_profit: 250_000.0,
             skip_items: default_skip_items(),
         }
     }
@@ -350,8 +350,8 @@ mod tests {
 
     #[test]
     fn orders_under_the_profit_minimum_are_skipped() {
-        let cfg = BuyGateConfig::default();
-        assert_eq!(cfg.min_order_profit, 500_000.0);
+        assert_eq!(BuyGateConfig::default().min_order_profit, 250_000.0);
+        let cfg = BuyGateConfig { min_order_profit: 500_000.0, ..BuyGateConfig::default() };
         let buy = |units_per_week: f64, ask: f64, spread: Option<f64>, cfg: &BuyGateConfig| {
             decide_buy("X", None, 100_000.0, 10, Some(q(99_999.9, ask, units_per_week)), None, spread, Exposure::default(), 128, cfg)
         };

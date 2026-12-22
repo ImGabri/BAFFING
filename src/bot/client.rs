@@ -4535,6 +4535,10 @@ static ORDER_CANCELLED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// the one it clicked (0 for a targeted run).
 static ORDERS_LEFT_TO_CLAIM: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+/// Orders past their age limit the last window read showed, without the one
+/// clicked then.
+static ORDERS_LEFT_TO_CANCEL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// How long a cancel click still has to wait at `now` after the cancel
 /// confirmed at `cancelled_at` (`mono_ms`, 0 = never).
@@ -4576,7 +4580,18 @@ async fn wait_cancel_cooldown(state: &BotClientState, window_id: u8, generation:
 /// (2026-12-21 09:54, Fine Sapphire x50). The login cleanup and the pre-break
 /// pass make their own visits.
 fn requeue_claims(state: &BotClientState) {
-    let left = ORDERS_LEFT_TO_CLAIM.load(Ordering::SeqCst);
+    requeue_orders(state, ORDERS_LEFT_TO_CLAIM.load(Ordering::SeqCst), "claim");
+}
+
+/// The same after a *confirmed* cancel, for other orders past their age limit.
+/// One cancel per 150 s visit left dead buy orders up for 35 min (median since
+/// 2026-12-21 13:38) instead of 20. Each pass counts anew and only a confirmed
+/// cancel gets here, so it ends.
+fn requeue_cancels(state: &BotClientState) {
+    requeue_orders(state, ORDERS_LEFT_TO_CANCEL.load(Ordering::SeqCst), "cancel");
+}
+
+fn requeue_orders(state: &BotClientState, left: usize, what: &str) {
     if left == 0 || crate::bazaar_cleanup::ignores_ah_window() {
         return;
     }
@@ -4586,7 +4601,7 @@ fn requeue_claims(state: &BotClientState) {
     if queue.has_queued_manage_orders() {
         return;
     }
-    info!("[ManageOrders] {} more order(s) to claim — re-queuing ManageOrders", left);
+    info!("[ManageOrders] {} more order(s) to {} — re-queuing ManageOrders", left, what);
     queue.enqueue(
         crate::types::CommandType::ManageOrders {
             cancel_open: false,
@@ -7623,6 +7638,17 @@ async fn handle_window_interaction(
                     };
                     sell_orders.iter().filter(|o| o.4).count() + buys
                 };
+                let to_cancel = if target_item.is_some() || cancel_open {
+                    0
+                } else {
+                    sell_orders
+                        .iter()
+                        .chain(buy_orders.iter())
+                        .filter(|o| {
+                            !o.4 && should_cancel_open_order_due_to_age(o.2.clone(), cancel_mins)
+                        })
+                        .count()
+                };
                 let chosen_order: Option<OrderEntry> = if let Some(ref target) = target_item {
                     // Targeted cancel: find the specific order matching the web GUI
                     // request or COFL's `cancelOrder` message.
@@ -7738,6 +7764,8 @@ async fn handle_window_interaction(
                         order_amount,
                         order_unit_price,
                     )) => {
+                        ORDERS_LEFT_TO_CANCEL
+                            .store(to_cancel.saturating_sub(usize::from(!claimable)), Ordering::SeqCst);
                         ORDERS_LEFT_TO_CLAIM
                             .store(to_claim - usize::from(claimable && to_claim > 0 && !is_part_buy(i)), Ordering::SeqCst);
                         let order_is_buy = order_identity
@@ -8114,6 +8142,7 @@ async fn handle_window_interaction(
 
                         let action_deadline =
                             tokio::time::Instant::now() + tokio::time::Duration::from_secs(3);
+                        let cancelled_before = *state.manage_orders_cancelled.read();
                         let mut cancel_slot: Option<usize> = None;
                         let mut collect_slot: Option<usize> = None;
                         loop {
@@ -8327,8 +8356,12 @@ async fn handle_window_interaction(
                         state.bazaar_at_limit.store(false, Ordering::Relaxed);
                         end_manage_orders(state, generation);
 
-                        // Re-queue so remaining claims are processed promptly.
+                        // Re-queue so remaining claims are processed promptly,
+                        // and other orders past their age limit.
                         requeue_claims(state);
+                        if *state.manage_orders_cancelled.read() > cancelled_before {
+                            requeue_cancels(state);
+                        }
                     }
                 }
             } else {

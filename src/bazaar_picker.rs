@@ -43,6 +43,13 @@ const BUY_FOR_SECS: u64 = 20 * 60;
 const SELL_FOR_SECS: u64 = 2 * 3600;
 /// An undercut sell offer goes back to the top after this long.
 const RELIST_SECS: u64 = 30 * 60;
+/// Part of the flow an order gets while it is on top, fitted to our real orders
+/// (2026-12-22): others share the price and outbid between two quotes.
+const BUY_FLOW_SHARE: f64 = 0.6;
+const SELL_FLOW_SHARE: f64 = 0.4;
+/// Own picks must expect at least this much, more than Coflnet's tips
+/// (`bazaar_min_order_profit`): the replay needed it to beat them.
+const MIN_PICK_PROFIT: f64 = 500_000.0;
 /// Most units per order: two stacks, or two books (one slot each).
 const MAX_UNITS: u64 = 128;
 const MAX_BOOKS: u64 = 2;
@@ -147,6 +154,7 @@ pub fn pick(
             let (mid, spread) = medians(tag);
             judge(tag, *q, mid, spread?, cfg)
         })
+        .filter(|p| p.expected_profit >= MIN_PICK_PROFIT)
         .collect();
     picks.sort_by(|a, b| {
         b.expected_profit
@@ -216,9 +224,9 @@ impl Paper {
                 let top = |q: &MarketQuote| q.best_bid <= self.pick.price + EPS;
                 let share = (f64::from(top(&last)) + f64::from(top(&q))) / 2.0;
                 self.on_top += u32::from(top(&q));
-                self.filled += share * traded(last.sell_moving_week, q.sell_moving_week);
+                self.filled += BUY_FLOW_SHARE * share * traded(last.sell_moving_week, q.sell_moving_week);
                 let secs = now.saturating_sub(self.placed);
-                let filled = (self.filled as u64).min(self.pick.amount);
+                let filled = ((self.filled + 1e-6) as u64).min(self.pick.amount);
                 if filled < self.pick.amount && secs < BUY_FOR_SECS {
                     return None;
                 }
@@ -236,11 +244,11 @@ impl Paper {
             Phase::Selling { price, since } => {
                 let top = |q: &MarketQuote| q.best_ask <= 0.0 || q.best_ask >= price - EPS;
                 let share = (f64::from(top(&last)) + f64::from(top(&q))) / 2.0;
-                let units = (share * traded(last.buy_moving_week, q.buy_moving_week))
+                let units = (SELL_FLOW_SHARE * share * traded(last.buy_moving_week, q.buy_moving_week))
                     .min(self.bought as f64 - self.filled);
                 self.filled += units;
                 self.proceeds += units * price;
-                let sold = self.filled as u64;
+                let sold = (self.filled + 1e-6) as u64;
                 let secs = now.saturating_sub(self.placed);
                 if sold < self.bought && secs < SELL_FOR_SECS {
                     if !top(&q) && now.saturating_sub(since) >= RELIST_SECS {
@@ -255,7 +263,11 @@ impl Paper {
                     of: self.bought,
                     secs,
                     net,
-                    profit: net * self.pick.price * sold as f64,
+                    // What didn't sell is worth the best bid, so losers show too.
+                    profit: (self.proceeds
+                        + (self.bought as f64 - self.filled).max(0.0) * q.best_bid)
+                        * keep
+                        - self.pick.price * self.bought as f64,
                 })
             }
         }
@@ -434,27 +446,27 @@ mod tests {
 
     #[test]
     fn a_paper_buy_fills_from_real_trades_while_on_top() {
-        let mut p = paper(100);
-        // 40 units traded while we were on top.
+        let mut p = paper(60);
+        // 40 units traded while we were on top: 60% of them ours, 24.
         assert_eq!(p.step(q(99_999.9, 110_000.1, 1_040.0, 5_000.0), 60, 1.125), None);
-        // Outbid at the end of the minute: half of 60 = 30.
+        // Outbid at the end of the minute: 60% of half of 60 = 18.
         assert_eq!(p.step(q(100_500.0, 110_000.1, 1_100.0, 5_000.0), 120, 1.125), None);
         // Outbid throughout, and the hourly drop of the counter: nothing.
         assert_eq!(p.step(q(100_500.0, 110_000.1, 1_300.0, 5_000.0), 180, 1.125), None);
         assert_eq!(p.step(q(99_000.0, 110_000.1, 900.0, 5_000.0), 240, 1.125), None);
-        // On top again: 30 more, full.
+        // On top again: 18 more, full.
         let out = p.step(q(99_000.0, 108_000.1, 930.0, 5_000.0), 300, 1.125).unwrap();
         let Outcome::Buy { filled, secs, on_top, net } = out.clone() else { panic!("{out:?}") };
-        assert_eq!((filled, secs), (100, 300));
+        assert_eq!((filled, secs), (60, 300));
         assert!((on_top - 0.6).abs() < 1e-9, "3 of 5 quotes");
         assert!((net - (1.08 * 0.98875 - 1.0)).abs() < 1e-9);
         assert!(!p.done(&out));
-        // Offered at 108,000; 100 units instabought while it is the lowest.
-        assert_eq!(p.step(q(99_000.0, 108_000.0, 930.0, 5_099.0), 360, 1.125), None);
-        let out = p.step(q(99_000.0, 108_000.0, 930.0, 5_100.0), 420, 1.125).unwrap();
-        assert!(matches!(out, Outcome::Sell { sold: 100, of: 100, secs: 420, .. }), "{out:?}");
+        // Offered at 108,000; 150 units instabought while it is the lowest, 40% ours.
+        assert_eq!(p.step(q(99_000.0, 108_000.0, 930.0, 5_149.0), 360, 1.125), None);
+        let out = p.step(q(99_000.0, 108_000.0, 930.0, 5_150.0), 420, 1.125).unwrap();
+        assert!(matches!(out, Outcome::Sell { sold: 60, of: 60, secs: 420, .. }), "{out:?}");
         assert!(p.done(&out));
-        assert!(describe(&out, &p.pick).starts_with("SELL RESULT X sold 100/100"));
+        assert!(describe(&out, &p.pick).starts_with("SELL RESULT X sold 60/60"));
     }
 
     #[test]
@@ -466,18 +478,20 @@ mod tests {
         assert!(p.done(&out));
 
         let mut p = paper(10);
-        assert!(p.step(q(99_999.9, 110_000.1, 1_010.0, 5_000.0), 60, 1.125).is_some());
+        assert!(p.step(q(99_999.9, 110_000.1, 1_020.0, 5_000.0), 60, 1.125).is_some());
         // Undercut: the 500 sales are not ours, relisted lower after 30 min.
-        assert_eq!(p.step(q(99_999.9, 105_000.0, 1_010.0, 5_000.0), 600, 1.125), None);
-        assert_eq!(p.step(q(99_999.9, 105_000.0, 1_010.0, 5_500.0), 1_900, 1.125), None);
+        assert_eq!(p.step(q(99_999.9, 105_000.0, 1_020.0, 5_000.0), 600, 1.125), None);
+        assert_eq!(p.step(q(99_999.9, 105_000.0, 1_020.0, 5_500.0), 1_900, 1.125), None);
         assert_eq!(p.phase, Phase::Selling { price: 104_999.9, since: 1_900 });
         // Never under break-even after tax.
-        assert_eq!(p.step(q(90_000.0, 95_000.0, 1_010.0, 5_500.0), 3_800, 1.125), None);
+        assert_eq!(p.step(q(90_000.0, 95_000.0, 1_020.0, 5_500.0), 3_800, 1.125), None);
         let Phase::Selling { price, .. } = p.phase else { panic!() };
         assert!((price * 0.98875 - 100_000.0).abs() < 1.0);
         // Two hours after the buy order: given up.
-        let out = p.step(q(90_000.0, 95_000.0, 1_010.0, 5_700.0), 7_200, 1.125).unwrap();
-        assert!(matches!(out, Outcome::Sell { sold: 0, of: 10, .. }), "{out:?}");
+        let out = p.step(q(90_000.0, 95_000.0, 1_020.0, 5_700.0), 7_200, 1.125).unwrap();
+        let Outcome::Sell { sold: 0, of: 10, profit, .. } = out else { panic!("{out:?}") };
+        // Unsold units count at the best bid: 10 x 90,000 less tax, cost 1M.
+        assert!((profit + 110_125.0).abs() < 1.0, "{profit}");
     }
 
     #[test]

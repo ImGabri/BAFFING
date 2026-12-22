@@ -767,7 +767,7 @@ fn default_bz_max_order_value() -> u64 {
     15_000_000
 }
 fn default_bz_min_order_profit() -> u64 {
-    500_000
+    250_000
 }
 fn default_bz_own_picks() -> String {
     "log".to_string()
@@ -1703,7 +1703,7 @@ proxy_credentials = "myuser:mypassword"
     #[test]
     fn bazaar_pick_and_profit_keys_have_defaults() {
         let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.bazaar_min_order_profit, 500_000);
+        assert_eq!(config.bazaar_min_order_profit, 250_000);
         assert_eq!(config.bazaar_own_picks, "log");
         let config: Config =
             toml::from_str("bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"").unwrap();

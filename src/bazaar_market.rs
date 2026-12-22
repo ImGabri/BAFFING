@@ -285,7 +285,10 @@ fn record_history(quotes: &HashMap<String, MarketQuote>) {
     if !add_samples(&mut h, quotes, now_secs()) {
         return;
     }
-    if let Ok(s) = serde_json::to_string(&*h) {
+    let json = serde_json::to_string(&*h);
+    // The buy gate reads the history: don't hold the lock while writing.
+    drop(h);
+    if let Ok(s) = json {
         let _ = crate::utils::write_atomic(&history_path(), s.as_bytes(), false);
     }
 }
