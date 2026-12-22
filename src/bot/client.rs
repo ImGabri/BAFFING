@@ -5098,11 +5098,23 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
         CommandType::ClaimSoldItem => {
             crate::ah_claims::note_claim_started();
             *state.claiming_purchased.write() = false;
-            let uuid = state
-                .claim_sold_uuid_queue
-                .write()
-                .pop_front()
-                .or_else(|| state.claim_sold_uuid.write().take());
+            // A sale stores its uuid in both the queue and the single slot; a
+            // queued uuid also clears the slot copy, or the next claim reopens
+            // an auction that was already collected ("This auction wasn't
+            // found!"), a wasted GUI round trip.
+            let popped = state.claim_sold_uuid_queue.write().pop_front();
+            let uuid = {
+                let mut last = state.claim_sold_uuid.write();
+                match popped {
+                    Some(u) => {
+                        if last.as_deref() == Some(u.as_str()) {
+                            *last = None;
+                        }
+                        Some(u)
+                    }
+                    None => last.take(),
+                }
+            };
             if let Some(uuid) = uuid {
                 info!("Claiming sold item via direct /viewauction {}", uuid);
                 send_chat_command(bot, &format!("/viewauction {}", uuid));
