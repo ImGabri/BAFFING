@@ -291,6 +291,28 @@ pub(super) fn normalize_for_matching(s: &str) -> String {
         .join(" ")
 }
 
+/// Whether a bazaar search result is the wanted item: the same name apart from
+/// colours, icons and punctuation. Coflnet leaves the "Ultimate" out of some
+/// enchants ("Wise V" is "Ultimate Wise V"). Anything looser buys another item:
+/// "Protection VI" is also part of "Blast Protection VI", bought for 3.2M and
+/// 3.55M on 2026-12-21/22 and worth 88 coins.
+pub(super) fn is_bazaar_item(display: &str, wanted: &str) -> bool {
+    let (display, wanted) =
+        (crate::bazaar_ledger::item_key(display), crate::bazaar_ledger::item_key(wanted));
+    !wanted.is_empty()
+        && (display == wanted || display.strip_prefix("ultimate ") == Some(wanted.as_str()))
+}
+
+/// The slot of the wanted item on a bazaar search page ([`is_bazaar_item`]).
+pub(super) fn find_bazaar_item_slot(
+    slots: &[azalea_inventory::ItemStack],
+    wanted: &str,
+) -> Option<usize> {
+    slots.iter().position(|item| {
+        get_item_display_name_from_slot(item).is_some_and(|d| is_bazaar_item(&d, wanted))
+    })
+}
+
 pub(super) fn find_slot_by_name(
     slots: &[azalea_inventory::ItemStack],
     name: &str,

@@ -6419,7 +6419,7 @@ async fn handle_window_interaction(
                         return;
                     }
                     let slots = read_slots();
-                    let f = find_slot_by_name(&slots, &item_name);
+                    let f = find_bazaar_item_slot(&slots, &item_name);
                     if f.is_some() || tokio::time::Instant::now() >= poll_deadline {
                         break f;
                     }
@@ -6668,7 +6668,7 @@ async fn handle_window_interaction(
                         return;
                     }
                     let slots = bot.menu().expect("client inventory unavailable").slots();
-                    if let Some(i) = find_slot_by_name(&slots, &item_name) {
+                    if let Some(i) = find_bazaar_item_slot(&slots, &item_name) {
                         break Some(i);
                     }
                     if tokio::time::Instant::now() >= poll_deadline {
@@ -12456,6 +12456,29 @@ mod tests {
         let msg = "[Bazaar] Your Sell Offer for Perfect Ruby Gemstone was filled!";
         let result = parse_bazaar_filled_notification(msg);
         assert_eq!(result, Some(("Perfect Ruby Gemstone".to_string(), false)));
+    }
+
+    #[test]
+    fn bazaar_search_takes_only_the_wanted_item() {
+        for (display, wanted) in [
+            ("§9Protection VI", "Protection VI"),
+            ("§d§lUltimate Wise V", "Wise V"),
+            ("\u{e008} Fine Amethyst Gemstone", "Fine Amethyst Gemstone"),
+            ("Fine Amethyst Gemstone", "\u{e008} Fine Amethyst Gemstone"),
+            ("Turbo-Mushrooms I", "Turbo Mushrooms I"),
+        ] {
+            assert!(is_bazaar_item(display, wanted), "{display} is {wanted}");
+        }
+        for (display, wanted) in [
+            ("§9Blast Protection VI", "Protection VI"),
+            ("§9Fire Protection VI", "Protection VI"),
+            ("Protection VII", "Protection VI"),
+            ("Enchanted Diamond Block", "Enchanted Diamond"),
+            ("Enchanted Diamond", "Diamond"),
+            ("Anything", ""),
+        ] {
+            assert!(!is_bazaar_item(display, wanted), "{display} is not {wanted}");
+        }
     }
 
     #[test]

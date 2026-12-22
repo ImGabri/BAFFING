@@ -832,7 +832,10 @@ async fn sold_median(
         return None;
     }
     let (own_uuid, ours) = own_item(inventory_json, *slot)?;
-    let sales = recent_sales(tag).await?;
+    let Some(sales) = recent_sales(tag).await else {
+        tracing::warn!("[createAuction] {}: the recent sales of {} could not be read, price unchanged", item_name, tag);
+        return None;
+    };
     median_of_sales(
         &sales,
         chrono::Utc::now().timestamp(),
@@ -886,6 +889,10 @@ pub async fn raise_to_market(
             );
             return listed;
         }
+        tracing::info!(
+            "[createAuction] {}: recent sales ({} {}) have a median of {} over {} sales, price stays at {}",
+            item_name, rarity, tag, median, count, live
+        );
     }
     if let Some(lbin) = lbin.filter(|_| live > price) {
         tracing::info!(
