@@ -563,7 +563,7 @@ impl BazaarOrderTracker {
             }
             match serde_json::to_string(&orders) {
                 Ok(json) => {
-                    if let Err(e) = std::fs::write(&path, json) {
+                    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
                         warn!("[BazaarTracker] Failed to write {}: {}", path.display(), e);
                     }
                 }
@@ -585,7 +585,7 @@ impl BazaarOrderTracker {
             }
             match serde_json::to_string(&costs) {
                 Ok(json) => {
-                    if let Err(e) = std::fs::write(&path, json) {
+                    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
                         warn!("[BazaarTracker] Failed to write {}: {}", path.display(), e);
                     }
                 }

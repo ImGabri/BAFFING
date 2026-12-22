@@ -61,7 +61,7 @@ pub(crate) fn save_profit_stats(
         },
     );
     if let Ok(json) = serde_json::to_string_pretty(&map) {
-        if let Err(e) = std::fs::write(path, json) {
+        if let Err(e) = frikadellen_baf::utils::write_atomic(path, json.as_bytes(), false) {
             tracing::warn!("[Profit] Failed to save profit stats: {}", e);
         }
     }
@@ -177,7 +177,7 @@ pub(crate) fn save_flip_tracker(path: &std::path::Path, ign: &str, tracker: &Fli
         map.insert(ign.to_string(), snapshot);
     }
     if let Ok(json) = serde_json::to_string_pretty(&map) {
-        if let Err(e) = std::fs::write(path, json) {
+        if let Err(e) = frikadellen_baf::utils::write_atomic(path, json.as_bytes(), true) {
             warn!("[FlipTracker] Failed to save flip tracker: {}", e);
         }
     }
@@ -232,7 +232,7 @@ pub(crate) fn save_session_time(path: &std::path::Path, ign: &str, total_secs: u
         },
     );
     if let Ok(json) = serde_json::to_string_pretty(&times) {
-        if let Err(e) = std::fs::write(path, json) {
+        if let Err(e) = frikadellen_baf::utils::write_atomic(path, json.as_bytes(), false) {
             tracing::warn!("[SessionTime] Failed to save session times: {}", e);
         }
     }
@@ -244,6 +244,6 @@ pub(crate) fn clear_session_time(path: &std::path::Path, ign: &str) {
     let mut times = load_session_times(path);
     times.remove(ign);
     if let Ok(json) = serde_json::to_string_pretty(&times) {
-        let _ = std::fs::write(path, json);
+        let _ = frikadellen_baf::utils::write_atomic(path, json.as_bytes(), false);
     }
 }

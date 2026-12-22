@@ -222,6 +222,30 @@ pub fn paced_max_break_secs(
     (slack / breaks_left).clamp(min_break, max_break)
 }
 
+/// Length of the next nap. Normally [`sample_range`] over `min_break..=max_nap`.
+///
+/// On a tight day [`paced_max_break_secs`] leaves (almost) no room above the
+/// minimum, and nearly every nap lasted exactly the minimum (73% in a
+/// simulation of the live settings). Such naps are drawn from ±30% around the
+/// minimum instead (14–26 min for 20): the same offline time on average.
+pub fn draw_nap_secs(min_break: u64, max_nap: u64) -> u64 {
+    if max_nap <= min_break * 135 / 100 {
+        sample_range(min_break * 7 / 10, min_break * 13 / 10)
+    } else {
+        sample_range(min_break, max_nap)
+    }
+}
+
+/// End of the last night that is over at `now_unix`.
+fn last_night_end(ign: &str, now_unix: u64) -> u64 {
+    let today = now_unix / DAY_SECS;
+    (today.saturating_sub(2)..=today)
+        .map(|day| night_of_day(ign, day).end_unix)
+        .filter(|&end| end <= now_unix)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Length of the next online span: [`plan_online_secs`], then cut so it ends
 /// when the night starts. A login inside the night window (or minutes before
 /// it) still gets [`LATE_SPAN_SECS`].
@@ -494,6 +518,10 @@ pub struct StealthDay {
     pub spent_secs: u64,
     /// Allowed online seconds for this day, 0 = no cap.
     pub budget_secs: u64,
+    /// UNIX time the current online span ends, 0 = none. A restart in the
+    /// middle of a span goes on with it instead of drawing a new one.
+    #[serde(default)]
+    pub span_end_unix: u64,
 }
 
 /// Persistence + policy for the daily budget of a single account.
@@ -508,7 +536,8 @@ pub struct StealthTracker {
 impl StealthTracker {
     /// Load the persisted day for `ign`, starting a fresh one when the file is
     /// missing or corrupt, names another account, or is older than a sane day
-    /// window (a box that was off overnight must not resume yesterday's spend).
+    /// window, or began before a night that is over by now (a box that was off
+    /// overnight must not resume yesterday's spend).
     pub fn load(ign: &str, now_unix: u64, daily_hint_secs: u64) -> Self {
         Self::load_from(day_path(), ign, now_unix, daily_hint_secs)
     }
@@ -516,12 +545,20 @@ impl StealthTracker {
     fn load_from(path: PathBuf, ign: &str, now_unix: u64, daily_hint_secs: u64) -> Self {
         /// Anything older than this is yesterday's file, not a day in progress.
         const DAY_MAX_AGE_SECS: u64 = 36 * 60 * 60;
+        /// A day that began this shortly before the night's end is today's.
+        const EARLY_START_SECS: u64 = 60 * 60;
 
         let existing = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<StealthDay>(&raw).ok())
             .filter(|day| {
-                day.ign == ign && now_unix.saturating_sub(day.anchor_unix) <= DAY_MAX_AGE_SECS
+                day.ign == ign
+                    && now_unix.saturating_sub(day.anchor_unix) <= DAY_MAX_AGE_SECS
+                    // Only the scheduler rolls the day over, when it starts the
+                    // night. After a night spent off without it (bot stopped,
+                    // long break from the panel), the spent budget would send
+                    // the bot to bed until the NEXT night ends.
+                    && last_night_end(ign, now_unix) <= day.anchor_unix + EARLY_START_SECS
             });
 
         let mut tracker = match existing {
@@ -536,6 +573,7 @@ impl StealthTracker {
                     anchor_unix: now_unix,
                     spent_secs: 0,
                     budget_secs: draw_day_budget_secs(daily_hint_secs, ign, now_unix / DAY_SECS),
+                    span_end_unix: 0,
                 },
                 path,
                 daily_hint_secs,
@@ -608,7 +646,25 @@ impl StealthTracker {
         self.day.anchor_unix = now_unix.saturating_add(offline_secs);
         self.day.spent_secs = 0;
         self.day.budget_secs = self.draw_budget();
+        self.day.span_end_unix = 0;
         self.save();
+    }
+
+    /// Remember when the current online span ends, for [`Self::resume_span_secs`].
+    pub fn set_span_end(&mut self, end_unix: u64) {
+        self.day.span_end_unix = end_unix;
+        self.save();
+    }
+
+    /// What is left of the span a restart interrupted, `None` when there is
+    /// none. At least [`LATE_SPAN_SECS`] (no login for a few seconds) and at most
+    /// `max_session_secs` (a file from a wrong clock can't make a span endless).
+    pub fn resume_span_secs(&self, now_unix: u64, max_session_secs: u64) -> Option<u64> {
+        (self.day.span_end_unix > now_unix).then(|| {
+            (self.day.span_end_unix - now_unix)
+                .min(max_session_secs)
+                .max(LATE_SPAN_SECS)
+        })
     }
 
     /// Allowance for the day starting at `anchor_unix`.
@@ -634,7 +690,7 @@ impl StealthTracker {
         let Ok(raw) = serde_json::to_string(&self.day) else {
             return;
         };
-        if let Err(e) = std::fs::write(&self.path, raw) {
+        if let Err(e) = crate::utils::write_atomic(&self.path, raw.as_bytes(), true) {
             tracing::warn!("[Stealth] Failed to persist day state: {}", e);
         }
     }
@@ -801,6 +857,79 @@ mod tests {
         assert_eq!(later.spent_secs(), 0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_night_spent_off_starts_a_new_day() {
+        let hint = 900 * 60;
+        let night = night_of_day("Notch", 20_441);
+        let load =
+            |path: &PathBuf, now: u64| StealthTracker::load_from(path.clone(), "Notch", now, hint);
+
+        // Played since the last night ended, stopped 1 h before this one with
+        // the budget nearly gone, started again 10 min after the night.
+        let path = temp_path("skipped-night");
+        let _ = std::fs::remove_file(&path);
+        let mut day = load(&path, night_of_day("Notch", 20_440).end_unix);
+        day.add_spent(day.budget_secs() - 600);
+        assert!(load(&path, night.start_unix - 3600).spent_secs() > 0);
+        // During the night it is still the old day.
+        assert!(load(&path, night.start_unix + 3600).spent_secs() > 0);
+        assert_eq!(load(&path, night.end_unix + 600).spent_secs(), 0);
+
+        // The normal wake-up: the day begins when the night ends.
+        day.start_new_day(night.start_unix, night.end_unix - night.start_unix);
+        day.add_spent(300);
+        assert_eq!(load(&path, night.end_unix + 600).spent_secs(), 300);
+        assert_eq!(load(&path, night.end_unix + 12 * 3600).spent_secs(), 300);
+
+        // A new day begun in the last hour of the night is kept.
+        let _ = std::fs::remove_file(&path);
+        load(&path, night.end_unix - 1800).add_spent(300);
+        assert_eq!(load(&path, night.end_unix + 600).spent_secs(), 300);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_restart_goes_on_with_the_same_span() {
+        let path = temp_path("span");
+        let _ = std::fs::remove_file(&path);
+        let max = 300 * 60;
+        let now = 1_000_000;
+        let mut day = StealthTracker::load_from(path.clone(), "Notch", now, 600 * 60);
+        assert_eq!(day.resume_span_secs(now, max), None);
+        day.set_span_end(now + 7200);
+
+        let mut resumed = StealthTracker::load_from(path.clone(), "Notch", now + 1200, 600 * 60);
+        assert_eq!(resumed.resume_span_secs(now + 1200, max), Some(6000));
+        // Nearly over: a short stay, not a login for a few seconds.
+        assert_eq!(
+            resumed.resume_span_secs(now + 7190, max),
+            Some(LATE_SPAN_SECS)
+        );
+        // Over: draw a new one. Nonsense: capped.
+        assert_eq!(resumed.resume_span_secs(now + 7200, max), None);
+        resumed.set_span_end(now + 90 * 86_400);
+        assert_eq!(resumed.resume_span_secs(now, max), Some(max));
+        // The night ends it.
+        resumed.start_new_day(now, 8 * 3600);
+        assert_eq!(resumed.resume_span_secs(now, max), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tight_naps_vary_around_the_minimum() {
+        let min = 20 * 60;
+        let naps: Vec<u64> = (0..4000).map(|_| draw_nap_secs(min, min)).collect();
+        assert!(naps.iter().all(|n| (14 * 60..=26 * 60).contains(n)));
+        let mean = naps.iter().sum::<u64>() as f64 / naps.len() as f64;
+        assert!((mean - min as f64).abs() < 20.0, "mean {mean}");
+        let exact = naps.iter().filter(|n| **n / 60 == 20).count();
+        assert!(exact < naps.len() / 4, "{exact} naps of 20 min");
+        // With room above the minimum nothing changes.
+        for _ in 0..500 {
+            assert!((min..=3600).contains(&draw_nap_secs(min, 3600)));
+        }
     }
 
     #[test]
@@ -1027,7 +1156,7 @@ mod tests {
                     day.remaining_secs(),
                     (min_s + max_s) / 2,
                 );
-                let short = sample_range(min_b, hi);
+                let short = draw_nap_secs(min_b, hi);
                 let remaining = day.remaining_secs();
                 match plan_break(now, night, day.day_is_over(min_s), short, min_s, min_b, remaining) {
                     BreakPlan::Short(secs) => now += secs,

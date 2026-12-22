@@ -228,7 +228,7 @@ fn record_history(quotes: &HashMap<String, MarketQuote>) {
     }
     h.mids.retain(|_, v| v.last().is_some_and(|(t, _)| now.saturating_sub(*t) <= HISTORY_SPAN_SECS));
     if let Ok(s) = serde_json::to_string(&*h) {
-        let _ = std::fs::write(history_path(), s);
+        let _ = crate::utils::write_atomic(&history_path(), s.as_bytes(), false);
     }
 }
 

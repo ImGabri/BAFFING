@@ -1983,7 +1983,8 @@ fn claim_ban_notification(ingame_name: &str, identity: &str) -> bool {
         key,
         serde_json::json!({ "identity": identity, "at": now_unix() }),
     );
-    if let Err(e) = std::fs::write(&path, serde_json::Value::Object(ledger).to_string()) {
+    let json = serde_json::Value::Object(ledger).to_string();
+    if let Err(e) = crate::utils::write_atomic(&path, json.as_bytes(), false) {
         // Losing the ledger means a duplicate notification later, which is far
         // better than swallowing the one notification that matters.
         warn!("[BanNotify] Failed to write ban-notify ledger: {}", e);

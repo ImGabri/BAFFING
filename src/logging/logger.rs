@@ -115,6 +115,51 @@ pub fn init_logger() -> Result<()> {
     Ok(())
 }
 
+/// Write every panic to latest.log before the default handler runs. Without
+/// this a panic in a background task only shows on the console.
+///
+/// Does not go through `tracing`: the panicking thread may be inside the logger,
+/// and a full log queue makes writers wait. It appends one line to the file
+/// itself and takes no lock of ours, so it can't deadlock.
+pub fn install_panic_hook() {
+    let log_file = get_logs_dir().join("latest.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        let location = info.location().map(|l| l.to_string());
+        let line = panic_line(
+            std::thread::current().name().unwrap_or("unnamed"),
+            location.as_deref().unwrap_or("unknown location"),
+            message,
+        );
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&log_file)
+        {
+            // One write call, so it can't mix with a line of the log writer.
+            let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
+/// One log line for a panic, in the layout of the other lines.
+fn panic_line(thread: &str, location: &str, message: &str) -> String {
+    format!(
+        "{} ERROR frikadellen_baf::panic: thread '{}' panicked at {}: {}\n",
+        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ"),
+        thread,
+        location,
+        message.replace('\n', " | ")
+    )
+}
+
 /// Keeps the background log writer alive; dropping it flushes queued lines.
 static LOG_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
     std::sync::Mutex::new(None);
@@ -378,6 +423,17 @@ pub fn print_mc_chat(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_is_one_log_line_with_thread_and_location() {
+        let line = panic_line("tokio-rt-worker", "src/main.rs:12:5", "left\nright");
+        assert!(line.contains("Z ERROR "), "{line}");
+        assert!(
+            line.ends_with("thread 'tokio-rt-worker' panicked at src/main.rs:12:5: left | right\n"),
+            "{line}"
+        );
+        assert_eq!(line.matches('\n').count(), 1);
+    }
 
     #[test]
     fn test_remove_color_codes() {

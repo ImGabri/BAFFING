@@ -488,9 +488,7 @@ pub fn load_sell_book(path: &std::path::Path) -> SellBook {
 
 /// Write the book atomically (temp file + rename).
 pub fn save_sell_book(path: &std::path::Path, book: &SellBook) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(book).unwrap_or_default())?;
-    std::fs::rename(&tmp, path)
+    crate::utils::write_atomic(path, &serde_json::to_vec(book)?, false)
 }
 
 static SELL_BOOK: Lazy<Mutex<SellBook>> = Lazy::new(|| {

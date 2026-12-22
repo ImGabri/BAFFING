@@ -140,7 +140,7 @@ fn load() -> LoginHistory {
 fn save(history: &LoginHistory) {
     match serde_json::to_string(history) {
         Ok(json) => {
-            if let Err(e) = std::fs::write(history_path(), json) {
+            if let Err(e) = crate::utils::write_atomic(&history_path(), json.as_bytes(), false) {
                 tracing::warn!("[LoginPacing] Could not write login history: {e}");
             }
         }
