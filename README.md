@@ -59,7 +59,10 @@ AH buys always come first. When Coflnet announces the next flip burst (about 10 
 - An auction cancel is done when Hypixel confirms it in chat, not 2 seconds later.
 - In Limbo only the way back (`/lobby`, `/play sb`, `/is`) goes out; other commands are dropped until the SkyBlock sidebar is back.
 - After a login the startup work begins once the sidebar shows SkyBlock (about 7 seconds after spawn), not after a 45-second timeout; the timeout stays as a fallback.
-- A Coflnet connection that drops after being up for a minute or more retries after about 1 second instead of 5; later retries back off as before.
+- A Coflnet connection that drops after being up for a minute or more retries after about 1 second instead of 5; later retries wait 3, 6, 12 ... 60 seconds. One that goes silent is pinged after 65 seconds and replaced 25 seconds later if nothing comes back.
+- Coflnet's redirect to a regional host is also followed when it arrived during a rest break. A regional host that can't be reached or turns the bot away is dropped for the configured one and left alone for 30 minutes. The redirect is never written to the config.
+- Coflnet sometimes sends the bot's own auctions as flips. They are recognised by the seller's UUID and skipped.
+- An internal error (panic) in one command drops that command only. Three within 10 minutes, or one in the command queue itself, end the process so the service starts it again, never sooner than 10 minutes after the last start.
 
 **Coflnet challenge flips.** Now and then Coflnet sends a flip that is overvalued on purpose and corrects it about 10 seconds later. The bot doesn't buy a flip that was corrected. If one was already bought, its listing is capped at the corrected price, and a warning shows in chat. Listings of freshly bought items wait until 12 seconds after the flip arrived, usually about 5 seconds more than before, so a correction can still come in. Buys are not held up by this.
 

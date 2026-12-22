@@ -2764,7 +2764,12 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
         let command_bot = bot.clone();
         let command_state = state.clone();
         tokio::spawn(async move {
-            command_processor(command_bot, command_state).await;
+            let run = std::panic::AssertUnwindSafe(command_processor(command_bot, command_state));
+            if let Err(e) = futures::FutureExt::catch_unwind(run).await {
+                error!("[CommandProcessor] Died: {}", crate::utils::panic_text(&*e));
+                drop(e);
+                crate::utils::exit_after_panic(std::time::Duration::from_millis(mono_ms())).await;
+            }
         });
         let closer_bot = bot.clone();
         let closer_state = state.clone();
@@ -4327,6 +4332,8 @@ fn handle_disconnect_if_requested(bot: &Client, state: &BotClientState) -> bool 
 /// which meant a `PurchaseAuction` could sit idle until the next packet/event.
 /// This dedicated loop removes that extra scheduling jitter.
 async fn command_processor(bot: Client, state: BotClientState) {
+    // When commands panicked (`mono_ms`), within the last PANIC_WINDOW_MS.
+    let mut panics: Vec<u64> = Vec::new();
     loop {
         // Check for a pending disconnect request before waiting for the next command.
         if handle_disconnect_if_requested(&bot, &state) {
@@ -4353,10 +4360,48 @@ async fn command_processor(bot: Client, state: BotClientState) {
                 }
                 COMMAND_EXECUTING.store(true, Ordering::SeqCst);
                 // A leftover-window close being written finishes first.
+                // It takes well under 1 ms; still set after 200 ms, the closer
+                // died in between, and waiting on would block every command.
+                let wait_from = mono_ms();
                 while LEFTOVER_CLOSE_IN_FLIGHT.load(Ordering::SeqCst) {
+                    if mono_ms().saturating_sub(wait_from) >= 200 {
+                        warn!("[GUI] Leftover-window closer is stuck — going on without it");
+                        LEFTOVER_CLOSE_IN_FLIGHT.store(false, Ordering::SeqCst);
+                        break;
+                    }
                     tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
                 }
-                execute_command(&bot, &cmd, &state).await;
+                // A panic costs this one command, not every command after it.
+                let run = std::panic::AssertUnwindSafe(execute_command(&bot, &cmd, &state));
+                let outcome = futures::FutureExt::catch_unwind(run).await;
+                if let Err(e) = outcome {
+                    error!(
+                        "[CommandProcessor] Panic in {:?}, command dropped: {}",
+                        cmd.command_type,
+                        crate::utils::panic_text(&*e)
+                    );
+                    drop(e);
+                    // As after a queue timeout: Idle, and no flow left half open
+                    // (the next command closes any open window first) and no
+                    // buy click still armed.
+                    state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
+                    state
+                        .grace_period_spam_active
+                        .store(false, Ordering::Relaxed);
+                    order_click_done();
+                    *state.manage_orders_deadline.write() = None;
+                    *state.bot_state.write() = BotState::Idle;
+                    let now = mono_ms();
+                    panics.push(now);
+                    if panics_need_restart(&mut panics, now) {
+                        error!(
+                            "[CommandProcessor] {} panics within 10 minutes — restarting",
+                            panics.len()
+                        );
+                        crate::utils::exit_after_panic(std::time::Duration::from_millis(now))
+                            .await;
+                    }
+                }
                 COMMAND_EXECUTING.store(false, Ordering::SeqCst);
                 // Time first, so a reader that sees the count sees its time.
                 LAST_EXECUTED_AT_MS.store(mono_ms(), Ordering::SeqCst);
@@ -4364,6 +4409,20 @@ async fn command_processor(bot: Client, state: BotClientState) {
             }
         }
     }
+}
+
+/// How far back command panics count.
+const PANIC_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// This many command panics in that time mean the client itself is broken.
+const PANICS_BEFORE_RESTART: usize = 3;
+
+/// Whether the process should start over: too many recent panics, and up long
+/// enough that the restart comes at once. Before that it keeps trying.
+/// Forgets panics (`mono_ms` times) older than [`PANIC_WINDOW_MS`].
+fn panics_need_restart(panics: &mut Vec<u64>, now_ms: u64) -> bool {
+    panics.retain(|at| now_ms.saturating_sub(*at) < PANIC_WINDOW_MS);
+    panics.len() >= PANICS_BEFORE_RESTART
+        && now_ms >= crate::utils::PANIC_EXIT_MIN_UPTIME.as_millis() as u64
 }
 
 /// Commands handed to the bot task ([`BotClient::send_command`]) and how many
@@ -11699,6 +11758,20 @@ mod duplicate_sell_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_repeated_command_panics_restart_the_process() {
+        use super::{panics_need_restart, PANIC_WINDOW_MS};
+        let late = 60 * 60 * 1000;
+        assert!(!panics_need_restart(&mut vec![late - 1, late], late));
+        assert!(panics_need_restart(&mut vec![late - 2, late - 1, late], late));
+        // Old panics are forgotten.
+        let mut old = vec![late - PANIC_WINDOW_MS, late - 1, late];
+        assert!(!panics_need_restart(&mut old, late));
+        assert_eq!(old.len(), 2);
+        // Right after a start it keeps trying: no login loop.
+        assert!(!panics_need_restart(&mut vec![1, 2, 3], 60_000));
+    }
 
     #[test]
     fn config_watchdog_restarts_only_a_phase_stuck_past_the_limit() {
