@@ -223,6 +223,17 @@ impl Ledger {
             .position(|l| pred(l) && item_key(&l.name) == key)
     }
 
+    fn highest_cost(&self, name: &str) -> Option<u64> {
+        let key = item_key(name);
+        let costs: Option<Vec<u64>> = self
+            .lots
+            .iter()
+            .filter(|l| item_key(&l.name) == key)
+            .map(|l| l.cost)
+            .collect();
+        costs?.into_iter().max()
+    }
+
     /// The copy in the inventory whose expected price is closest to `price`, the
     /// oldest on a tie. Copies of one item can differ a lot in value (enchants).
     fn unlisted_lot(&self, key: &str, price: u64) -> Option<usize> {
@@ -516,6 +527,12 @@ pub fn preview_sale(name: &str, price: u64) -> Option<(i64, u64)> {
     Some((coins as i64 - cost as i64 - lot.fees as i64, cost))
 }
 
+/// The highest buy price among the unsold copies of `name`. `None` when there
+/// is none or one copy's buy price is unknown.
+pub fn highest_open_cost(name: &str) -> Option<u64> {
+    LEDGER.lock().highest_cost(name)
+}
+
 /// Realised totals of this session.
 pub fn session_stats() -> SessionStats {
     LEDGER.lock().session
@@ -576,6 +593,22 @@ mod tests {
         ] {
             assert_eq!(parse_chat_line(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn new_item_pricing_gets_the_dearest_copy_s_cost() {
+        let mut l = Ledger::default();
+        assert_eq!(l.highest_cost("Snowflake Dye"), None);
+        l.buy("Snowflake Dye", 20_000_000, None, NOW);
+        l.buy("Snowflake Dye", 26_000_000, None, NOW);
+        l.buy("Holly Dye", 90_000_000, None, NOW);
+        assert_eq!(l.highest_cost("§fSnowflake Dye"), Some(26_000_000));
+        // Listed without a known buy.
+        l.lots.push(AhLot {
+            name: "Snowflake Dye".to_string(),
+            ..AhLot::default()
+        });
+        assert_eq!(l.highest_cost("Snowflake Dye"), None);
     }
 
     #[test]

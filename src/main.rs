@@ -5145,8 +5145,12 @@ async fn main() -> Result<()> {
                                     }
 
                                     // Every other listing: never under the cheapest
-                                    // comparable BIN (new_item_pricing::raise_to_market).
-                                    let comparable = if config_clone.comparable_lbin_pricing {
+                                    // comparable BIN or the median of recent sales
+                                    // (new_item_pricing::raise_to_market).
+                                    let lbin_rule = config_clone.comparable_lbin_pricing;
+                                    let comparable = if lbin_rule
+                                        || config_clone.sold_median_pricing
+                                    {
                                         own_slot.and_then(|slot| {
                                             frikadellen_baf::new_item_pricing::comparable_inputs(
                                                 inventory_json.as_deref()?,
@@ -5195,6 +5199,13 @@ async fn main() -> Result<()> {
                                     } else {
                                         None
                                     };
+                                    // The inventory and slot for the check against
+                                    // recent sales, read in the pricing task.
+                                    let sold_check = if config_clone.sold_median_pricing {
+                                        inventory_json.zip(own_slot)
+                                    } else {
+                                        None
+                                    };
                                     if let Some(tag) = lbin_tag {
                                         let buy_price = unit_buy.map(|(buy_price, _)| buy_price);
                                         let ign = ingame_name_listing.clone();
@@ -5225,7 +5236,13 @@ async fn main() -> Result<()> {
                                                 if let Some((ctag, rarity)) = &comparable {
                                                     list_price =
                                                         frikadellen_baf::new_item_pricing::raise_to_market(
-                                                            price, ctag, rarity, &item_name, &ign,
+                                                            price,
+                                                            ctag,
+                                                            rarity,
+                                                            &item_name,
+                                                            &ign,
+                                                            lbin_rule,
+                                                            sold_check.as_ref(),
                                                         )
                                                         .await;
                                                 }
@@ -5293,7 +5310,13 @@ async fn main() -> Result<()> {
                                                 let price = match &comparable {
                                                     Some((ctag, rarity)) => {
                                                         frikadellen_baf::new_item_pricing::raise_to_market(
-                                                            price, ctag, rarity, &item_name, &ign,
+                                                            price,
+                                                            ctag,
+                                                            rarity,
+                                                            &item_name,
+                                                            &ign,
+                                                            lbin_rule,
+                                                            sold_check.as_ref(),
                                                         )
                                                         .await
                                                     }

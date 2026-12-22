@@ -15,11 +15,18 @@
 //! BIN (same tag, rarity, stars and pet level) is above Coflnet's price, the
 //! listing goes up 1% under it instead, at most 10% above Coflnet's price.
 //! It only ever raises Coflnet's price.
+//!
+//! The lowest BIN is often one odd listing, so recent sales are checked too
+//! ([`sold_median`]): an item goes up at least 2% under their median, at most
+//! 15% above Coflnet's price. Identical goods (dyes) that Coflnet prices over
+//! 1.1x that median go down to it. Backtest: +0.25M per listing over the
+//! lowest-BIN rule alone (backtest/profit3/sellprice.md).
 
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const API: &str = "https://sky.coflnet.com/api";
 const TIMEOUT: Duration = Duration::from_secs(6);
@@ -30,8 +37,7 @@ static FIRST_SEEN: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(Default::defaul
 static OWN_UUID: Lazy<Mutex<Option<String>>> = Lazy::new(Default::default);
 /// Earliest time the next Coflnet request may go out (at most one a second,
 /// even when Coflnet sends a burst of createAuction).
-static NEXT_REQUEST: Lazy<Mutex<std::time::Instant>> =
-    Lazy::new(|| Mutex::new(std::time::Instant::now()));
+static NEXT_REQUEST: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
 
 /// How far under the cheapest comparable BIN a listing goes (%).
 pub const COMPARABLE_UNDERCUT_PERCENT: f64 = 1.0;
@@ -40,16 +46,27 @@ pub const COMPARABLE_MAX_RAISE_PERCENT: u64 = 10;
 
 /// Wait for this module's turn to call Coflnet (≤ 1 request a second).
 async fn pace() {
+    pace_within(Duration::MAX).await;
+}
+
+/// [`pace`], but gives up at once (`false`) when the turn is more than `max`
+/// away.
+async fn pace_within(max: Duration) -> bool {
     let wait = {
         let mut next = NEXT_REQUEST.lock();
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let at = (*next).max(now);
+        let wait = at - now;
+        if wait > max {
+            return false;
+        }
         *next = at + Duration::from_millis(1_100);
-        at - now
+        wait
     };
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
+    true
 }
 
 fn client() -> Option<reqwest::Client> {
@@ -416,27 +433,448 @@ pub async fn comparable_lbin(
     lowest_comparable_bin(&json, own.as_deref(), rarity, &want)
 }
 
+// ── Recent sales of the same item ───────────────────────────
+
+/// Only sales this recent count.
+const SOLD_WINDOW_SECS: i64 = 72 * 3600;
+/// Fewer sales than this say nothing.
+const SOLD_MIN_SALES: usize = 4;
+/// How far under the median of recent sales a listing goes (%).
+pub const SOLD_UNDERCUT_PERCENT: f64 = 2.0;
+/// The sales rule never lists more than this far above Coflnet (%).
+pub const SOLD_MAX_RAISE_PERCENT: u64 = 15;
+/// From this Coflnet price up the sales rule is off: single upgrades are worth
+/// too much there (a Hyperion with missing scrolls would have gone from 948M
+/// to 1,083M).
+pub const SOLD_MAX_PRICE: u64 = 100_000_000;
+/// The whole request may take this long, then Coflnet's price stays.
+const SOLD_TIMEOUT: Duration = Duration::from_secs(3);
+/// Skip the sales check when the request's turn is further away than this
+/// (many listings at once).
+const SOLD_MAX_QUEUE: Duration = Duration::from_secs(10);
+/// How long a tag's sales are reused.
+const SOLD_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Upgrades worth real money on an item: name → level (1 when it has none).
+type Upgrades = BTreeMap<String, u32>;
+
+/// One sale from Coflnet's sold list of a tag.
+#[derive(Debug, Clone)]
+struct Sale {
+    price: u64,
+    /// Unix time it sold.
+    end: i64,
+    rarity: String,
+    variant: Variant,
+    uuid: Option<String>,
+    upgrades: Upgrades,
+}
+
+/// When a tag's sales were fetched, and the sales.
+type CachedSales = (Instant, Arc<Vec<Sale>>);
+/// Item tag → its recent sales.
+static SALES: Lazy<Mutex<HashMap<String, CachedSales>>> = Lazy::new(Default::default);
+
+/// The costly upgrades among an item's flat attributes (Coflnet's
+/// `flattenedNbt` spelling) and enchantments. Cheap ones (hot potato books,
+/// FINE gems, enchants up to VI, kill counters) are left out.
+fn costly_upgrades(
+    attributes: &serde_json::Map<String, serde_json::Value>,
+    enchantments: &[(String, u32)],
+) -> Upgrades {
+    const COUNTED: &[&str] = &[
+        "rarity_upgrades",
+        "is_shiny",
+        "wood_singularity_count",
+        "art_of_war_count",
+        "divan_powder_coating",
+        "ethermerge",
+        "tuned_transmission",
+        "jalapeno_count",
+        "polarvoid",
+    ];
+    const PARTS: &[&str] = &[
+        "power_ability_scroll",
+        "skin",
+        "dye_item",
+        "drill_part_upgrade_module",
+        "drill_part_fuel_tank",
+        "drill_part_engine",
+        "talisman_enrichment",
+        "heldItem",
+        "line.part",
+        "hook.part",
+        "sinker.part",
+    ];
+    // Enchants that level up by use, or whose top level is cheap.
+    const CHEAP_ENCHANTS: &[&str] = &[
+        "feather_falling",
+        "infinite_quiver",
+        "champion",
+        "hecatomb",
+        "compact",
+        "expertise",
+        "cultivating",
+        "efficiency",
+        "absorb",
+    ];
+    let number = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
+        serde_json::Value::Bool(b) => f64::from(u8::from(*b)),
+        other => other.as_f64().unwrap_or(0.0),
+    };
+    let mut out = Upgrades::new();
+    for (key, value) in attributes {
+        let text = value.as_str().unwrap_or("");
+        if key == "hpc" {
+            // Full of fuming potato books.
+            if number(value) >= 15.0 {
+                out.insert(key.clone(), 1);
+            }
+        } else if COUNTED.contains(&key.as_str()) {
+            if number(value) > 0.0 {
+                out.insert(key.clone(), 1);
+            }
+        } else if PARTS.contains(&key.as_str()) {
+            if !text.is_empty() {
+                out.insert(key.clone(), 1);
+            }
+        } else if key == "ability_scroll" {
+            for scroll in text.split_whitespace() {
+                out.insert(scroll.to_string(), 1);
+            }
+        } else if matches!(text, "FLAWLESS" | "PERFECT") {
+            out.insert(format!("gem {}", key), 1);
+        }
+    }
+    for (name, level) in enchantments {
+        if name.starts_with("ultimate") || (*level >= 7 && !CHEAP_ENCHANTS.contains(&name.as_str()))
+        {
+            out.insert(name.clone(), *level);
+        }
+    }
+    out
+}
+
+/// Whether a sold item is clearly worth more than ours: it has a costly
+/// upgrade ours lacks (or has lower) and ours has none that it lacks.
+fn clearly_better(sold: &Upgrades, ours: &Upgrades) -> bool {
+    let exceeds = |a: &Upgrades, b: &Upgrades| {
+        a.iter()
+            .any(|(name, level)| *level > b.get(name).copied().unwrap_or(0))
+    };
+    exceeds(sold, ours) && !exceeds(ours, sold)
+}
+
+/// Uuid and costly upgrades of the item at `slot` of the cached inventory
+/// JSON. `None` when its SkyBlock data can't be read.
+fn own_item(inventory_json: &str, slot: u64) -> Option<(Option<String>, Upgrades)> {
+    use serde_json::Value;
+    let inv: Value = serde_json::from_str(inventory_json).ok()?;
+    let custom = inv
+        .get("slots")?
+        .as_array()?
+        .get(slot as usize)?
+        .get("nbt")?
+        .get("minecraft:custom_data")?;
+    let custom = custom.get("nbt").unwrap_or(custom);
+    let data = custom.get("ExtraAttributes").unwrap_or(custom).as_object()?;
+    data.get("id")?;
+    // The same flat spelling as Coflnet's.
+    let mut flat = serde_json::Map::new();
+    let mut enchantments: Vec<(String, u32)> = Vec::new();
+    for (key, value) in data {
+        match (key.as_str(), value) {
+            ("enchantments", Value::Object(e)) => {
+                enchantments = e
+                    .iter()
+                    .filter_map(|(n, l)| Some((n.clone(), l.as_u64()? as u32)))
+                    .collect();
+            }
+            ("gems", Value::Object(gems)) => {
+                for (gem_slot, gem) in gems {
+                    let quality = gem.get("quality").unwrap_or(gem);
+                    flat.insert(gem_slot.clone(), quality.clone());
+                }
+            }
+            ("petInfo", Value::String(info)) => {
+                if let Ok(Value::Object(info)) = serde_json::from_str::<Value>(info) {
+                    flat.extend(info);
+                }
+            }
+            ("hot_potato_count", v) => {
+                flat.insert("hpc".to_string(), v.clone());
+            }
+            (_, Value::Array(list)) => {
+                let words: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
+                flat.insert(key.clone(), Value::String(words.join(" ")));
+            }
+            (_, Value::Object(sub)) => {
+                for (k, v) in sub {
+                    flat.insert(format!("{}.{}", key, k), v.clone());
+                }
+            }
+            (_, v) => {
+                flat.insert(key.clone(), v.clone());
+            }
+        }
+    }
+    let uuid = data.get("uuid").and_then(|u| u.as_str()).map(str::to_string);
+    Some((uuid, costly_upgrades(&flat, &enchantments)))
+}
+
+/// The single-item BIN sales since `since` (unix time) in a sold-list
+/// response. Rows that can't be read are left out.
+fn parse_sales(json: &serde_json::Value, since: i64) -> Vec<Sale> {
+    let Some(rows) = json.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            if row.get("bin")?.as_bool() != Some(true) || row.get("count")?.as_u64() != Some(1) {
+                return None;
+            }
+            let end = row.get("end")?.as_str()?.trim_end_matches('Z');
+            let end = chrono::NaiveDateTime::parse_from_str(end, "%Y-%m-%dT%H:%M:%S%.f")
+                .ok()?
+                .and_utc()
+                .timestamp();
+            let price = row.get("highestBidAmount")?.as_u64()?;
+            if price == 0 || end < since {
+                return None;
+            }
+            let attributes = row
+                .get("flattenedNbt")
+                .and_then(|n| n.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let enchantments: Vec<(String, u32)> = row
+                .get("enchantments")
+                .and_then(|e| e.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|e| {
+                            Some((
+                                e.get("type")?.as_str()?.to_string(),
+                                e.get("level")?.as_u64()? as u32,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(Sale {
+                price,
+                end,
+                rarity: row.get("tier")?.as_str()?.to_string(),
+                variant: Variant::of(row.get("itemName")?.as_str()?),
+                uuid: attributes
+                    .get("uuid")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string),
+                upgrades: costly_upgrades(&attributes, &enchantments),
+            })
+        })
+        .collect()
+}
+
+/// Middle of `prices`, the upper one of an even number.
+fn median(prices: &[u64]) -> Option<u64> {
+    let mut sorted = prices.to_vec();
+    sorted.sort_unstable();
+    sorted.get(sorted.len() / 2).copied()
+}
+
+/// The lower of the medians of the newest 15 and the newest 5 `prices`
+/// (newest first), and how many counted. `None` under [`SOLD_MIN_SALES`].
+fn cautious_median(prices: &[u64]) -> Option<(u64, usize)> {
+    if prices.len() < SOLD_MIN_SALES {
+        return None;
+    }
+    let newest = |n: usize| &prices[..prices.len().min(n)];
+    let m = median(newest(15))?.min(median(newest(5))?);
+    Some((m, newest(15).len()))
+}
+
+/// What our item recently sold for ([`cautious_median`]) and the number of
+/// sales behind it. A sale counts with the same rarity and [`Variant`]; sales
+/// of this very item don't (`own_uuid`; without a uuid the newest sale at
+/// `buy_price`). [`clearly_better`] items can only lower the result, never
+/// raise it.
+fn median_of_sales(
+    sales: &[Sale],
+    now: i64,
+    rarity: &str,
+    want: &Variant,
+    own_uuid: Option<&str>,
+    ours: &Upgrades,
+    buy_price: Option<u64>,
+) -> Option<(u64, usize)> {
+    let mut same: Vec<&Sale> = sales
+        .iter()
+        .filter(|s| (now - SOLD_WINDOW_SECS..=now + 600).contains(&s.end))
+        .filter(|s| s.rarity.eq_ignore_ascii_case(rarity) && s.variant == *want)
+        .filter(|s| own_uuid.is_none() || s.uuid.as_deref() != own_uuid)
+        .collect();
+    same.sort_by_key(|s| std::cmp::Reverse(s.end));
+    if own_uuid.is_none() {
+        if let Some(i) = same.iter().position(|s| Some(s.price) == buy_price) {
+            same.remove(i);
+        }
+    }
+    let all: Vec<u64> = same.iter().map(|s| s.price).collect();
+    let fair: Vec<u64> = same
+        .iter()
+        .filter(|s| !clearly_better(&s.upgrades, ours))
+        .map(|s| s.price)
+        .collect();
+    let (all_median, _) = cautious_median(&all)?;
+    let (fair_median, n) = cautious_median(&fair)?;
+    Some((all_median.min(fair_median), n))
+}
+
+/// Goods of which every copy is the same.
+fn is_identical_good(tag: &str) -> bool {
+    tag.starts_with("DYE_")
+}
+
+/// The listing price given the `median` of recent sales: `live` (Coflnet's
+/// price after the lowest-BIN rule), raised to 2% under the median, at most
+/// 15% above `coflnet_price`. An `identical` good Coflnet prices over 1.1x
+/// the median goes down to 2% under it, but not under the loss cap of
+/// `buy_price` (see [`unprofitable_flip_price`]); without a buy price it
+/// stays.
+fn sold_median_price(
+    coflnet_price: u64,
+    live: u64,
+    median: u64,
+    identical: bool,
+    buy_price: Option<u64>,
+    lbin: Option<u64>,
+) -> u64 {
+    if coflnet_price >= SOLD_MAX_PRICE {
+        return live;
+    }
+    let under = undercut_price(median, SOLD_UNDERCUT_PERCENT, 0);
+    if identical && coflnet_price as u128 * 10 > median as u128 * 11 {
+        return match buy_price {
+            Some(buy) => unprofitable_flip_price(under, buy, lbin).min(coflnet_price),
+            None => live,
+        };
+    }
+    let cap = coflnet_price + coflnet_price * SOLD_MAX_RAISE_PERCENT / 100;
+    live.max(under.min(undercut_price(cap, 0.0, 0)))
+}
+
+/// The recent sales of `tag`, from the cache or with one request. `None` when
+/// that fails or takes too long.
+async fn recent_sales(tag: &str) -> Option<Arc<Vec<Sale>>> {
+    let cached = SALES.lock().get(tag).cloned();
+    if let Some((at, sales)) = cached {
+        if at.elapsed() < SOLD_CACHE_TTL {
+            return Some(sales);
+        }
+    }
+    let client = client()?;
+    if !pace_within(SOLD_MAX_QUEUE).await {
+        return None;
+    }
+    // Coflnet ignores rarity and star filters here, so they are applied later.
+    let url = format!("{}/auctions/tag/{}/sold?page=0&pageSize=500", API, tag);
+    let response = client.get(&url).timeout(SOLD_TIMEOUT).send().await.ok()?;
+    let body = response.error_for_status().ok()?.bytes().await.ok()?;
+    let since = chrono::Utc::now().timestamp() - SOLD_WINDOW_SECS;
+    // ~300 KB of JSON: not on a thread the buy path may need.
+    let sales = tokio::task::spawn_blocking(move || {
+        let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        json.is_array().then(|| parse_sales(&json, since))
+    })
+    .await
+    .ok()??;
+    let sales = Arc::new(sales);
+    let mut cache = SALES.lock();
+    cache.retain(|_, (at, _)| at.elapsed() < SOLD_CACHE_TTL);
+    cache.insert(tag.to_string(), (Instant::now(), sales.clone()));
+    Some(sales)
+}
+
+/// [`median_of_sales`] for the item at `slot` of the inventory JSON. `None`
+/// (keep today's price) for expensive, mixed and master-starred items, too few
+/// sales and any failure.
+async fn sold_median(
+    coflnet_price: u64,
+    tag: &str,
+    rarity: &str,
+    item_name: &str,
+    (inventory_json, slot): &(String, u64),
+    buy_price: Option<u64>,
+) -> Option<(u64, usize)> {
+    let want = Variant::of(item_name);
+    if coflnet_price >= SOLD_MAX_PRICE || want.master_stars > 0 || !tag_is_comparable(tag) {
+        return None;
+    }
+    let (own_uuid, ours) = own_item(inventory_json, *slot)?;
+    let sales = recent_sales(tag).await?;
+    median_of_sales(
+        &sales,
+        chrono::Utc::now().timestamp(),
+        rarity,
+        &want,
+        own_uuid.as_deref(),
+        &ours,
+        buy_price,
+    )
+}
+
 /// The price to list `item_name` at: Coflnet's `price`, raised by
-/// [`market_price`] when the cheapest comparable BIN is higher. A failed
-/// lookup keeps Coflnet's price.
+/// [`market_price`] when the cheapest comparable BIN is higher (`lbin_rule`),
+/// then checked against recent sales ([`sold_median_price`]) when
+/// `sold_check` has the inventory JSON and the item's slot. A failed lookup
+/// changes nothing.
 pub async fn raise_to_market(
     price: u64,
     tag: &str,
     rarity: &str,
     item_name: &str,
     ingame_name: &str,
+    lbin_rule: bool,
+    sold_check: Option<&(String, u64)>,
 ) -> u64 {
-    let Some(lbin) = comparable_lbin(tag, item_name, rarity, ingame_name).await else {
-        return price;
+    // Several copies can have cost different amounts: the dearest one's price
+    // keeps every copy inside the loss cap.
+    let buy_price = crate::ah_ledger::highest_open_cost(item_name);
+    let lbin_lookup = async {
+        if lbin_rule {
+            comparable_lbin(tag, item_name, rarity, ingame_name).await
+        } else {
+            None
+        }
     };
-    let raised = market_price(price, lbin);
-    if raised > price {
+    let sold_lookup = async {
+        match sold_check {
+            Some(item) => sold_median(price, tag, rarity, item_name, item, buy_price).await,
+            None => None,
+        }
+    };
+    let (lbin, sold) = tokio::join!(lbin_lookup, sold_lookup);
+    let live = lbin.map_or(price, |l| market_price(price, l));
+    if let Some((median, count)) = sold {
+        let listed =
+            sold_median_price(price, live, median, is_identical_good(tag), buy_price, lbin);
+        if listed != live {
+            tracing::info!(
+                "[createAuction] {} listed at {} instead of {}: recent sales ({} {}) have a median of {} over {} sales (Coflnet {}, lowest comparable BIN {:?}, bought {:?})",
+                item_name, listed, live, rarity, tag, median, count, price, lbin, buy_price
+            );
+            return listed;
+        }
+    }
+    if let Some(lbin) = lbin.filter(|_| live > price) {
         tracing::info!(
             "[createAuction] {} listed at {} instead of Coflnet's {}: cheapest comparable BIN ({} {}) is {}",
-            item_name, raised, price, rarity, tag, lbin
+            item_name, live, price, rarity, tag, lbin
         );
     }
-    raised
+    live
 }
 
 /// `price`, held to the user's loss cap when it is under `buy_price`'s
@@ -594,6 +1032,244 @@ mod tests {
         assert_eq!(comparable_inputs(&inv, 3), None);
         assert_eq!(comparable_inputs(&inv, 4), None);
         assert!(comparable_inputs(&inv, 5).is_some());
+    }
+
+    /// A sale of a recombobulated ✪✪✪✪✪ item, as Coflnet's sold list has it.
+    fn sold(price: u64, end: &str, extra: &[(&str, &str)], ench: &[(&str, u32)]) -> serde_json::Value {
+        let mut nbt = serde_json::Map::new();
+        nbt.insert("rarity_upgrades".to_string(), "1".into());
+        for (k, v) in extra {
+            nbt.insert(k.to_string(), (*v).into());
+        }
+        let ench: Vec<serde_json::Value> = ench
+            .iter()
+            .map(|(t, l)| serde_json::json!({"type": t, "level": l}))
+            .collect();
+        serde_json::json!({
+            "itemName": "Ancient Necron's Leggings ✪✪✪✪✪", "highestBidAmount": price,
+            "end": end, "bin": true, "count": 1, "tier": "MYTHIC",
+            "enchantments": ench, "flattenedNbt": nbt
+        })
+    }
+
+    fn unix(time: &str) -> i64 {
+        chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    /// The 15 newest sales before our Necron's Leggings of 2026-12-21 went up
+    /// at Coflnet's 34.3M. They sold in 6 minutes and were resold at 40.0M.
+    fn necron_sales() -> serde_json::Value {
+        const LS5: &[(&str, u32)] = &[("ultimate_last_stand", 5)];
+        const GEMS: &[(&str, &str)] = &[
+            ("COMBAT_0", "FLAWLESS"),
+            ("JASPER_0", "PERFECT"),
+            ("hpc", "15"),
+        ];
+        serde_json::Value::Array(vec![
+            sold(50_000_000, "2026-12-20T19:29:45", &[], &[("ultimate_legion", 3)]),
+            sold(35_000_000, "2026-12-20T20:10:18", &[], &[]),
+            sold(67_000_000, "2026-12-20T20:12:38", &[("hpc", "15")], &[("ultimate_legion", 5)]),
+            sold(48_888_888, "2026-12-20T20:28:03", &[], &[]),
+            sold(48_000_000, "2026-12-20T21:29:09", &[], &[]),
+            sold(128_888_777, "2026-12-20T22:19:00", GEMS, &[("ultimate_legion", 5)]),
+            sold(77_777_777, "2026-12-20T22:51:17", &[("dye_item", "DYE_PASTEL_SKY")], LS5),
+            sold(25_000_000, "2026-12-20T22:55:15", &[], &[]),
+            sold(48_000_000, "2026-12-20T23:08:58", &[("hpc", "15")], &[]),
+            sold(22_000_000, "2026-12-20T23:25:28", &[], &[]),
+            sold(44_000_000, "2026-12-20T23:45:09", &[("uuid", "other")], LS5),
+            sold(25_000_000, "2026-12-20T23:48:14", &[], &[]),
+            sold(32_350_000, "2026-12-21T00:28:14", &[], &[]),
+            sold(50_000_000, "2026-12-21T01:03:38", &[], &[("ultimate_legion", 3)]),
+            sold(55_000_000, "2026-12-21T01:07:35", GEMS, &[]),
+        ])
+    }
+
+    #[test]
+    fn recent_sales_raise_an_underpriced_item() {
+        let now = unix("2026-12-21T01:30:00");
+        let sales = parse_sales(&necron_sales(), now - SOLD_WINDOW_SECS);
+        assert_eq!(sales.len(), 15);
+        let want = Variant::of("Ancient Necron's Leggings ✪✪✪✪✪");
+        let ours: Upgrades = [("rarity_upgrades", 1), ("ultimate_last_stand", 5)]
+            .map(|(k, v)| (k.to_string(), v))
+            .into();
+        let of = |rarity: &str, want: &Variant, uuid: &str, now: i64| {
+            median_of_sales(&sales, now, rarity, want, Some(uuid), &ours, None)
+        };
+        // Last 5: 44.0 of [55, 50, 32.35, 25, 44]; last 15: 48.0. The dyed
+        // copy with the same enchant is clearly better and doesn't count.
+        let (m, n) = of("MYTHIC", &want, "mine", now).unwrap();
+        assert_eq!((m, n), (44_000_000, 14));
+        // 15% cap over Coflnet's 34.3M.
+        assert_eq!(sold_median_price(34_300_000, 34_300_000, m, false, None, None), 39_445_000);
+        // An earlier sale of this very item doesn't count.
+        assert_eq!(of("MYTHIC", &want, "other", now), Some((32_350_000, 13)));
+        // Other rarity, other stars, or older than 72 h: no answer.
+        assert_eq!(of("LEGENDARY", &want, "mine", now), None);
+        assert_eq!(of("MYTHIC", &Variant::of("Necron's Leggings ✪✪✪✪"), "mine", now), None);
+        assert_eq!(of("MYTHIC", &want, "mine", now + 4 * 86_400), None);
+    }
+
+    #[test]
+    fn clearly_better_sales_never_raise_the_median() {
+        let now = unix("2026-12-21T01:30:00");
+        let want = Variant::of("Necron's Leggings ✪✪✪✪✪");
+        let ours: Upgrades = [("rarity_upgrades".to_string(), 1)].into();
+        // Ours is bare: legion, last stand, gems and full potatoes don't count.
+        let sales = parse_sales(&necron_sales(), 0);
+        let (m, _) = median_of_sales(&sales, now, "MYTHIC", &want, Some("mine"), &ours, None).unwrap();
+        assert_eq!(m, 25_000_000);
+        assert_eq!(sold_median_price(34_300_000, 34_300_000, m, false, None, None), 34_300_000);
+        // Dropping cheap but better copies must not raise it either.
+        let rows = serde_json::Value::Array(vec![
+            sold(40_000_000, "2026-12-20T20:00:00", &[], &[]),
+            sold(41_000_000, "2026-12-20T20:01:00", &[], &[]),
+            sold(42_000_000, "2026-12-20T20:02:00", &[], &[]),
+            sold(43_000_000, "2026-12-20T20:03:00", &[], &[]),
+            sold(20_000_000, "2026-12-20T20:04:00", &[("hpc", "15")], &[]),
+            sold(20_000_000, "2026-12-20T20:05:00", &[("hpc", "15")], &[]),
+            sold(20_000_000, "2026-12-20T20:06:00", &[("hpc", "15")], &[]),
+        ]);
+        let sales = parse_sales(&rows, 0);
+        let got = median_of_sales(&sales, now, "MYTHIC", &want, Some("mine"), &ours, None);
+        assert_eq!(got, Some((20_000_000, 4)));
+        // Too few comparable sales left.
+        let sales = parse_sales(&serde_json::json!(rows.as_array().unwrap()[1..]), 0);
+        assert_eq!(median_of_sales(&sales, now, "MYTHIC", &want, Some("mine"), &ours, None), None);
+    }
+
+    #[test]
+    fn better_means_an_upgrade_more_and_none_less() {
+        let u = |v: &[(&str, u32)]| -> Upgrades { v.iter().map(|(k, l)| (k.to_string(), *l)).collect() };
+        let ours = u(&[("ultimate_legion", 3), ("rarity_upgrades", 1)]);
+        assert!(clearly_better(&u(&[("ultimate_legion", 5), ("rarity_upgrades", 1)]), &ours));
+        assert!(!clearly_better(&ours, &ours));
+        assert!(!clearly_better(&u(&[("rarity_upgrades", 1)]), &ours));
+        // Swapped upgrades: neither is clearly better.
+        assert!(!clearly_better(&u(&[("ultimate_wisdom", 5), ("rarity_upgrades", 1)]), &ours));
+    }
+
+    #[test]
+    fn dyes_priced_over_the_market_go_down_to_the_loss_floor_at_most() {
+        // Snowflake Dyes of 2026-12-20: Coflnet 29.4M, last sales 23.0M,
+        // bought at 20M. It took 10 listings to sell one at 20.5M.
+        assert_eq!(
+            sold_median_price(29_399_999, 29_399_999, 23_000_000, true, Some(20_000_000), None),
+            22_540_000
+        );
+        // Coflnet 37.6M, bought at 26M: the 5% loss floor holds ...
+        let floor = max_loss_floor(26_000_000);
+        assert!(floor > 25_000_000 && floor < 26_000_000, "{floor}");
+        let price = |lbin| sold_median_price(37_600_000, 37_600_000, 23_000_000, true, Some(26_000_000), lbin);
+        assert_eq!(price(None), floor);
+        assert_eq!(price(Some(22_900_000)), floor);
+        // ... unless the lowest BIN is over 20% under the buy price.
+        assert_eq!(price(Some(20_000_000)), 22_540_000);
+        // Buy price unknown: not lowered.
+        assert_eq!(sold_median_price(37_600_000, 38_000_000, 23_000_000, true, None, None), 38_000_000);
+        // Within 1.1x the median, and gear above it: never lowered.
+        assert_eq!(sold_median_price(25_000_000, 25_000_000, 23_000_000, true, Some(20_000_000), None), 25_000_000);
+        assert_eq!(sold_median_price(37_600_000, 37_600_000, 23_000_000, false, Some(20_000_000), None), 37_600_000);
+        assert!(is_identical_good("DYE_SNOWFLAKE") && !is_identical_good("REAPER_SCYTHE"));
+    }
+
+    #[test]
+    fn the_sales_rule_keeps_the_higher_price_and_stops_at_100m() {
+        // Reaper Scythe: Coflnet 26.1M, median 32.5M, capped at +15%.
+        assert_eq!(sold_median_price(26_100_000, 26_100_000, 32_500_000, false, None, None), 30_015_000);
+        // Wolf Talisman: 7.6M against 9.0M, also capped.
+        assert_eq!(sold_median_price(7_600_000, 7_600_000, 9_000_000, false, None, None), 8_740_000);
+        // The lowest-BIN rule already went higher.
+        assert_eq!(sold_median_price(30_000_000, 33_000_000, 32_000_000, false, None, None), 33_000_000);
+        // The Hyperion with missing scrolls keeps its 948M.
+        assert_eq!(sold_median_price(948_000_000, 948_000_000, 1_105_000_000, false, None, None), 948_000_000);
+        assert_eq!(sold_median_price(100_000_000, 100_000_000, 120_000_000, false, None, None), 100_000_000);
+    }
+
+    #[test]
+    fn stacks_bids_and_broken_sales_are_left_out() {
+        let good = sold(30_000_000, "2026-12-21T01:07:35", &[], &[]);
+        let with = |key: &str, value: serde_json::Value| {
+            let mut row = good.clone();
+            row[key] = value;
+            row
+        };
+        let rows = serde_json::json!([
+            good,
+            with("count", 4.into()),
+            with("bin", false.into()),
+            with("highestBidAmount", 0.into()),
+            with("end", "yesterday".into()),
+            with("end", "2026-12-01T00:00:00".into()),
+            with("tier", serde_json::Value::Null),
+            7
+        ]);
+        assert_eq!(parse_sales(&rows, unix("2026-12-18T00:00:00")).len(), 1);
+        assert!(parse_sales(&serde_json::json!({"error": "x"}), 0).is_empty());
+    }
+
+    #[test]
+    fn own_purchase_without_uuid_is_dropped_once() {
+        let mut row = sold(25_000_000, "2026-12-20T11:21:39", &[], &[]);
+        row["itemName"] = "Snowflake Dye".into();
+        let mut rows = vec![row.clone(), row.clone()];
+        for (price, minute) in [(23_000_000u64, 1), (23_800_000, 2), (22_500_000, 3)] {
+            row["highestBidAmount"] = price.into();
+            row["end"] = format!("2026-12-20T11:0{}:00", minute).into();
+            rows.push(row.clone());
+        }
+        let sales = parse_sales(&serde_json::Value::Array(rows), 0);
+        let now = unix("2026-12-20T12:00:00");
+        let want = Variant::of("Snowflake Dye");
+        let none = Upgrades::new();
+        let ours = &sales[0].upgrades;
+        let get = |buy| median_of_sales(&sales, now, "MYTHIC", &want, None, ours, buy);
+        assert_eq!(get(Some(25_000_000)).map(|(_, n)| n), Some(4));
+        assert_eq!(get(None).map(|(_, n)| n), Some(5));
+        assert!(!clearly_better(&none, ours));
+    }
+
+    #[test]
+    fn own_upgrades_are_read_from_the_inventory() {
+        let data = serde_json::json!({
+            "id": "POWER_WITHER_LEGGINGS", "uuid": "ac14beca-6473-45cc-a3d1-88f3a2a5726b",
+            "rarity_upgrades": 1, "hot_potato_count": 15, "upgrade_level": 5,
+            "enchantments": {"growth": 5, "protection": 6, "ultimate_last_stand": 5, "ferocious_mana": 8},
+            "gems": {
+                "COMBAT_0": {"quality": "FLAWLESS", "uuid": "x"}, "COMBAT_0_gem": "JASPER",
+                "JASPER_0": "FINE", "unlocked_slots": ["JASPER_0"]
+            },
+            "ability_scroll": ["IMPLOSION_SCROLL", "WITHER_SHIELD_SCROLL"],
+            "hook": {"part": "hotspot_hook", "uuid": "y"}
+        });
+        let want: Vec<(String, u32)> = [
+            ("IMPLOSION_SCROLL", 1), ("WITHER_SHIELD_SCROLL", 1), ("ferocious_mana", 8),
+            ("gem COMBAT_0", 1), ("hook.part", 1), ("hpc", 1), ("rarity_upgrades", 1),
+            ("ultimate_last_stand", 5),
+        ]
+        .map(|(k, v)| (k.to_string(), v))
+        .into();
+        // All three places the custom data can be in.
+        for custom in [
+            serde_json::json!({"nbt": {"ExtraAttributes": data}}),
+            serde_json::json!({"nbt": data}),
+            data.clone(),
+        ] {
+            let inv = serde_json::json!({"slots": [null, {"nbt": {"minecraft:custom_data": custom}}]}).to_string();
+            let (uuid, upgrades) = own_item(&inv, 1).unwrap();
+            assert_eq!(uuid.as_deref(), Some("ac14beca-6473-45cc-a3d1-88f3a2a5726b"));
+            assert_eq!(upgrades.into_iter().collect::<Vec<_>>(), want);
+            assert_eq!(own_item(&inv, 0), None);
+        }
+        let pet = serde_json::json!({"slots": [{"nbt": {"minecraft:custom_data": {
+            "id": "PET", "petInfo": "{\"type\":\"BABY_YETI\",\"heldItem\":\"PET_ITEM_TIER_BOOST\"}"
+        }}}]});
+        let (uuid, upgrades) = own_item(&pet.to_string(), 0).unwrap();
+        assert_eq!(uuid, None);
+        assert!(upgrades.contains_key("heldItem"));
     }
 
     #[test]

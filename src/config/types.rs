@@ -291,6 +291,14 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub comparable_lbin_pricing: bool,
 
+    /// Before listing, also look at the last 72 hours of sales of the same
+    /// item on Coflnet's public API and list at least 2% under their median,
+    /// at most 15% above Coflnet's price. Dyes Coflnet prices over 1.1x the
+    /// median are listed 2% under it. Off from 100M up; a failed lookup
+    /// changes nothing.
+    #[serde(default = "default_true")]
+    pub sold_median_pricing: bool,
+
     /// When the AH is full and a fresh flip with at least this estimated
     /// profit waits in the inventory, cancel the worst active listing
     /// (relisted twice, at the loss floor, or a slow category unsold 12 h)
@@ -849,6 +857,7 @@ impl Default for Config {
             new_item_max_age_days: default_new_item_max_age_days(),
             new_item_lbin_undercut_percent: default_new_item_lbin_undercut_percent(),
             comparable_lbin_pricing: true,
+            sold_median_pricing: true,
             ah_slot_swap_flip_profit: default_ah_slot_swap_flip_profit(),
             startup_bazaar_cleanup: true,
             startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
