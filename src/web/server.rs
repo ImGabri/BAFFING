@@ -1491,6 +1491,9 @@ async fn cancel_auction(
         payload.item_name, payload.starting_bid
     );
 
+    // Coflnet must not list the returned item before the panel does.
+    crate::listing_guard::note_panel_cancel(&payload.item_name);
+
     let msg = format!("[BAF Web] Cancelling auction: {}...", payload.item_name);
     print_mc_chat(&msg);
     let _ = s.chat_tx.send(msg);
@@ -1527,6 +1530,32 @@ async fn list_item(
         payload.item_name, payload.item_slot, payload.starting_bid, duration
     );
 
+    // Pin the request to the item now in that slot: its uuid and full name
+    // still find it if it moves before the listing. Not that item any more:
+    // the lister looks for the exact name and lists nothing if there is none.
+    let held = s
+        .bot_client
+        .get_cached_inventory_json()
+        .map(|inv| crate::listing_guard::held_items(&inv))
+        .unwrap_or_default();
+    let (item_name, item_id) =
+        match crate::listing_guard::panel_item(&held, &payload.item_name, payload.item_slot) {
+            Some(item) => (
+                crate::utils::remove_minecraft_colors(
+                    item.name.as_deref().unwrap_or(&payload.item_name),
+                ),
+                item.uuid.clone(),
+            ),
+            None => {
+                warn!(
+                    "[WebGUI] Slot {} doesn't hold '{}' — listing it by name only",
+                    payload.item_slot, payload.item_name
+                );
+                (payload.item_name.clone(), None)
+            }
+        };
+    crate::listing_guard::note_panel_listing(&item_name, item_id.as_deref());
+
     let msg = format!(
         "[BAF Web] Listing '{}' on AH for {} coins...",
         payload.item_name, payload.starting_bid
@@ -1536,11 +1565,11 @@ async fn list_item(
 
     s.command_queue.enqueue(
         CommandType::SellToAuction {
-            item_name: payload.item_name,
+            item_name,
             starting_bid: payload.starting_bid,
             duration_hours: duration,
             item_slot: Some(payload.item_slot),
-            item_id: None,
+            item_id,
             // Total for the whole stack when the panel says so, else ONE item.
             priced_count: payload.priced_count.unwrap_or(1).max(1),
         },

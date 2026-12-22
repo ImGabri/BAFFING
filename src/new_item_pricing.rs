@@ -136,17 +136,24 @@ pub fn max_loss_floor(buy_price: u64) -> u64 {
     proceeds_at_least(buy_price - buy_price * MAX_LOSS_PERCENT / 100)
 }
 
-/// Whether the lowest BIN is more than [`CRASH_PERCENT`] under the buy price.
+/// Whether a price is more than [`CRASH_PERCENT`] under the buy price.
 pub fn crashed(lbin: u64, buy_price: u64) -> bool {
     (lbin as u128) * 100 < (buy_price as u128) * (100 - CRASH_PERCENT) as u128
 }
 
-/// Listing price for a flip whose original target no longer covered the buy
-/// price and fees (it used to be kept unlisted in the inventory): Coflnet's
-/// `price`, raised to [`max_loss_floor`], except when `lbin` (if known)
-/// shows the item [`crashed`]; then Coflnet's price as it is.
+/// Whether an item lost its value since the buy: both the lowest comparable
+/// BIN and Coflnet's price are [`crashed`]. The BIN alone can be a copy
+/// without the enchants and upgrades this one was bought for; Coflnet's price
+/// knows those.
+pub fn crash_confirmed(price: u64, buy_price: u64, lbin: Option<u64>) -> bool {
+    lbin.is_some_and(|l| crashed(l, buy_price)) && crashed(price, buy_price)
+}
+
+/// Listing price under the user's loss cap: Coflnet's `price`, raised to
+/// [`max_loss_floor`], except when `lbin` (if known) shows the item crashed
+/// ([`crash_confirmed`]); then Coflnet's price as it is.
 pub fn unprofitable_flip_price(price: u64, buy_price: u64, lbin: Option<u64>) -> u64 {
-    if lbin.is_some_and(|l| crashed(l, buy_price)) {
+    if crash_confirmed(price, buy_price, lbin) {
         price
     } else {
         price.max(max_loss_floor(buy_price))
@@ -432,6 +439,36 @@ pub async fn raise_to_market(
     raised
 }
 
+/// `price`, held to the user's loss cap when it is under `buy_price`'s
+/// [`max_loss_floor`]: see [`unprofitable_flip_price`]. `None` = no usable
+/// buy price, keep `price`.
+pub async fn loss_capped_price(
+    price: u64,
+    buy_price: Option<u64>,
+    comparable: Option<&(String, String)>,
+    item_name: &str,
+    ingame_name: &str,
+) -> u64 {
+    let Some(buy_price) = buy_price.filter(|b| price < max_loss_floor(*b)) else {
+        return price;
+    };
+    let lbin = match comparable {
+        Some((tag, rarity)) => comparable_lbin(tag, item_name, rarity, ingame_name).await,
+        None => None,
+    };
+    let capped = unprofitable_flip_price(price, buy_price, lbin);
+    tracing::info!(
+        "[createAuction] Loss cap: {} listed at {} instead of {} (bought {}, lowest comparable BIN {:?}{})",
+        item_name,
+        capped,
+        price,
+        buy_price,
+        lbin,
+        if capped == price { ", crashed: no floor" } else { "" }
+    );
+    capped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +511,8 @@ mod tests {
         assert!(crashed(7_900_000, 10_000_000));
         assert!(!crashed(8_000_000, 10_000_000));
         assert_eq!(unprofitable_flip_price(7_500_000, 10_000_000, Some(7_900_000)), 7_500_000);
+        // Only the (maybe bare) lowest BIN is that low: the floor stays.
+        assert_eq!(unprofitable_flip_price(8_500_000, 10_000_000, Some(7_900_000)), floor);
     }
 
     #[test]

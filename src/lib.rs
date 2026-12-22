@@ -23,6 +23,7 @@ pub mod handlers;
 pub mod hypixel_ping;
 pub mod hypixel_status;
 pub mod inventory;
+pub mod listing_guard;
 pub mod logging;
 pub mod login_pacing;
 pub mod new_item_pricing;

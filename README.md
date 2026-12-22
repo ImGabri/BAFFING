@@ -52,7 +52,7 @@ AH buys always come first. When Coflnet announces the next flip burst (about 10 
 - Every command still goes out at least one server tick (50 ms) after the bot's last window close.
 - `/tip` and plain chat count as done 75 ms after they were sent, instead of 250 ms, while a buy is waiting.
 - A claim whose auction window doesn't open within 5 seconds gives way and is retried later, instead of blocking buys for up to a minute. So does a claim Hypixel answers with "This auction has expired!", "wasn't found" or "can't use this when the server is about to restart".
-- Listings and claims (several seconds of GUI a buy can't interrupt) also wait out the 5 seconds after any AH flip, since flips come in clusters, and the 20 seconds after Coflnet's countdown even with bazaar flipping off.
+- Listings and claims (several seconds of GUI a buy can't interrupt) also wait out the 5 seconds after any AH flip, since flips come in clusters, and the 20 seconds after Coflnet's countdown even with bazaar flipping off. A listing (7.5-9 s, never cut off) also doesn't start in the last 9 seconds before the next countdown.
 - Every kind of Manage Orders visit (the collect pass, the login cleanup's targeted cancels) gives way to a buy, but never between an order click (or its `/bz`) and the window that click opens: the buy waits for that window, at most 0.5 s.
 - Queued buys run most profitable first.
 - A buy may take 10 seconds plus the time left until its bed lifts (up to 25 seconds more), so a bed flip far ahead is no longer given up before it can be bought.
@@ -69,7 +69,13 @@ AH buys always come first. When Coflnet announces the next flip burst (about 10 
 ### 💰 Automatic Selling & Relisting
 When your inventory is full the bot enters selling mode — it lists items to the auction house, claims sold auctions, and relist items automatically. An idle failsafe triggers every 30 minutes if no auctions have been listed, forcing a sell cycle so nothing sits idle.
 
-**Originally unprofitable flips are listed too.** When Coflnet's target for a bought flip no longer covers the buy price and fees, the item used to stay unlisted in the inventory. It is now listed at Coflnet's price, but never more than 5% under the buy price after the listing fee and claim tax, unless its lowest BIN is more than 20% under the buy price (the item crashed, e.g. after an update); then it goes up at Coflnet's price so it can still sell.
+**Originally unprofitable flips are listed too.** When Coflnet's target for a bought flip no longer covers the buy price and fees, the item used to stay unlisted in the inventory. It is now listed at Coflnet's price, but never more than 5% under the buy price after the listing fee and claim tax, unless it crashed (e.g. after an update); then it goes up at Coflnet's price so it can still sell. Crashed means the lowest comparable BIN (same rarity, stars, pet level and skin) and Coflnet's own price are both more than 20% under the buy price: the BIN alone may be a copy without this item's enchants and upgrades. The same 5% cap covers flips whose price fell after the buy, when the bot has one single copy of the item (with several, the recorded buy price may be another copy's).
+
+**Only the intended item is listed.** Before the click, the bot looks the item up by its uuid (items without one: by exact name) and lists it from wherever it lies in the inventory. If it isn't there, the log says `[Auction] NOT LISTING` and nothing is clicked. Before, the bot listed whatever was in the slot Coflnet had named, and once a 29M helmet went up at another item's 47M.
+
+**Panel listings go before Coflnet's.** After a cancel or a listing in the web panel (or by a script using its API), Coflnet's own listing of the same item waits 90 seconds, then goes up if the item is still in the inventory.
+
+**A claimed flip is listed soon.** If Coflnet hasn't asked to list a claimed item after 15 seconds, the bot uploads the inventory and asks for `/cofl sellinventory` once. Otherwise the next inventory read could be 3-7 minutes away.
 
 **New items** (first recorded sale at most `new_item_max_age_days` ago, 30 by default) are listed `new_item_lbin_undercut_percent` (5%) under the current lowest BIN from other sellers, instead of at Coflnet's median-based price. Prices of fresh items fall for weeks as players unlock them, so the median runs ahead of what anyone pays. The price never goes below what the bot paid plus the listing fee and claim tax. Levelled pets and starred items keep Coflnet's price, because their lowest BIN is usually a cheaper variant. The data comes from Coflnet's public API; if a lookup fails, Coflnet's price is used.
 
