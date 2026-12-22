@@ -99,7 +99,10 @@ pub(crate) async fn take_rest_break_and_restart(
     // a crash, deploy or watchdog restart in that time must still take the
     // break. The caller has just begun the new day when this is the night, so
     // without the marker the bot would log straight back in on a fresh budget.
-    write_rest_break_marker(ign, unix_now() + break_secs, maintenance);
+    // Flushes to disk while a buy may still be finishing: off the worker.
+    tokio::task::block_in_place(|| {
+        write_rest_break_marker(ign, unix_now() + break_secs, maintenance)
+    });
     // Last look at the bazaar orders (collect fills, keep the web panel's
     // order list current during the break). Not before maintenance: the
     // server may already be going down.

@@ -167,7 +167,8 @@ impl ConfigLoader {
     /// A failure here is logged and ignored, because refusing to start the bot
     /// over an un-writable backup would be a worse outcome than no backup.
     fn backup_before_migration(&self, contents: &str, generated_password: bool) {
-        let has_removed_keys = Self::REMOVED_KEYS.iter().any(|k| contents.contains(k));
+        let has_removed_keys = toml::from_str::<toml::Table>(contents)
+            .is_ok_and(|table| Self::REMOVED_KEYS.iter().any(|k| table.contains_key(*k)));
         if !generated_password && !has_removed_keys {
             return;
         }
@@ -311,7 +312,9 @@ impl ConfigLoader {
         let (tables, values): (toml::Table, toml::Table) =
             unknown.into_iter().partition(|(_, value)| match value {
                 toml::Value::Table(_) => true,
-                toml::Value::Array(items) => items.iter().any(|item| item.is_table()),
+                toml::Value::Array(items) => {
+                    !items.is_empty() && items.iter().all(|item| item.is_table())
+                }
                 _ => false,
             });
         let text = format!(
