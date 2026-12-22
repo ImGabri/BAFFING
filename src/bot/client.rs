@@ -10993,7 +10993,10 @@ async fn wait_for_collect_confirmation_inner(
 /// and return the bot to Idle so the command queue isn't blocked for the full 60-second
 /// external timeout.  Returns `true` when the deadline was hit (caller should `return`).
 fn check_manage_orders_deadline(bot: &Client, state: &BotClientState, window_id: u8) -> bool {
-    if let Some(deadline) = *state.manage_orders_deadline.read() {
+    // Copied out first: a guard in the `if let` would still be held at the
+    // write() below and freeze the bot (see refuse_claim).
+    let deadline = *state.manage_orders_deadline.read();
+    if let Some(deadline) = deadline {
         if tokio::time::Instant::now() >= deadline {
             warn!("[ManageOrders] Internal deadline exceeded — closing window and going Idle");
             send_raw_close(bot, window_id, &state.handlers);
