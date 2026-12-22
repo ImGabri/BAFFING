@@ -481,6 +481,18 @@ pub fn oldest_lot_unix(item_name: &str) -> Option<u64> {
     ledger.oldest_lot_unix(item_name)
 }
 
+/// Names of the items with unsold units.
+pub fn held_names() -> Vec<String> {
+    let mut ledger = LEDGER.lock();
+    ledger.prune(now_unix());
+    ledger
+        .items
+        .values()
+        .filter(|b| b.lots.iter().any(|l| l.count > 0))
+        .map(|b| b.name.clone())
+        .collect()
+}
+
 /// Cost of everything the ledger says is held.
 pub fn held_cost() -> f64 {
     LEDGER.lock().held_cost()

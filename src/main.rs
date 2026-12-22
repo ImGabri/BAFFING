@@ -425,6 +425,7 @@ fn gate_bazaar_buy(
         None
     };
     let median = resolved_tag.as_deref().and_then(market::median_mid_24h);
+    let median_spread = resolved_tag.as_deref().and_then(market::median_spread_24h);
     let max_units = if unstackable {
         // Each unstackable unit takes a slot; keep 2 free for AH work.
         (empty_slots as u64).saturating_sub(2)
@@ -435,7 +436,7 @@ fn gate_bazaar_buy(
         info!("[BzGate] Not buying {}: no inventory room for unstackable units", name.trim());
         return None;
     }
-    match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, exposure, max_units, cfg) {
+    match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, cfg) {
         BuyDecision::Buy { price_per_unit, amount: a } => {
             if a != amount || (price_per_unit - price).abs() > 0.01 {
                 info!(
@@ -450,6 +451,14 @@ fn gate_bazaar_buy(
             None
         }
     }
+}
+
+/// Whether bazaar lots should leave the inventory rather than wait for the
+/// rest of their buy order: the stack cap is reached or few slots are free.
+fn bazaar_sells_need_room(bot: &frikadellen_baf::bot::BotClient) -> bool {
+    bot.empty_slot_count() < frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_FREE_SLOTS
+        || frikadellen_baf::bazaar_cleanup::at_stack_cap(bot.get_cached_inventory_json().as_deref())
+            .is_some()
 }
 
 /// Commands that still run during a short in-session pause: AH buys (top
@@ -2669,9 +2678,11 @@ async fn main() -> Result<()> {
                                 },
                                 move || bot_win.bazaar_flips_paused.load(Ordering::Relaxed),
                                 move || {
-                                    frikadellen_baf::bazaar_tracker::BAZAAR_ORDER_LIMIT
+                                    let tracked = frikadellen_baf::bazaar_tracker::BAZAAR_ORDER_LIMIT
                                         .load(Ordering::Relaxed)
-                                        .saturating_sub(tracker.order_count())
+                                        .saturating_sub(tracker.order_count());
+                                    frikadellen_baf::bazaar_sell_hold::free_slots()
+                                        .map_or(tracked, |f| f.min(tracked))
                                 },
                             ));
                         } else if frikadellen_baf::bazaar_cleanup::INSTASELL_LEFTOVERS.load(Ordering::Relaxed)
@@ -2687,6 +2698,30 @@ async fn main() -> Result<()> {
                                     bot_idle.state().allows_commands()
                                         && !bot_idle.is_startup_in_progress()
                                 },
+                            ));
+                        }
+                    }
+                    // Sell offers that wait for a free order slot or for the
+                    // rest of their lot (spawned once).
+                    {
+                        static HOLD_STARTED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !HOLD_STARTED.swap(true, Ordering::Relaxed) {
+                            let bot_inv = bot_client_clone.clone();
+                            let bot_off = bot_client_clone.clone();
+                            let bot_room = bot_client_clone.clone();
+                            tokio::spawn(frikadellen_baf::bazaar_sell_hold::release_loop(
+                                command_queue_clone.clone(),
+                                bazaar_tracker_events.clone(),
+                                move || bot_inv.get_cached_inventory_json(),
+                                move || {
+                                    bot_off.bazaar_flips_paused.load(Ordering::Relaxed)
+                                        || !bot_off.state().allows_commands()
+                                        || bot_off.is_startup_in_progress()
+                                        || bot_off.is_bazaar_daily_limit()
+                                        || frikadellen_baf::stealth::micro_pause_active()
+                                },
+                                move || bazaar_sells_need_room(&bot_room),
                             ));
                         }
                     }
@@ -3332,6 +3367,7 @@ async fn main() -> Result<()> {
                         None,
                         true,
                     );
+                    frikadellen_baf::bazaar_sell_hold::note_placed(&item_name, is_buy_order);
                     // Track the order for the web panel and profit calculation on collect.
                     bazaar_tracker_events.add_order(
                         item_name.clone(),
@@ -3480,11 +3516,15 @@ async fn main() -> Result<()> {
                         true,
                     );
                     // Remove from tracker (best match by amount, not the newest).
+                    let tracked_before = bazaar_tracker_events.order_count();
                     let order_data = bazaar_tracker_events.remove_collected_order(
                         &item_name,
                         is_buy_order,
                         claimed_amount,
                     );
+                    if bazaar_tracker_events.order_count() < tracked_before {
+                        frikadellen_baf::bazaar_sell_hold::note_freed();
+                    }
                     // Determine the actual quantity collected.  `claimed_amount` is
                     // parsed from the "Filled: X/Y" lore in the Manage Orders window.
                     // Fall back to the tracker's original order amount when unavailable.
@@ -3683,6 +3723,7 @@ async fn main() -> Result<()> {
                     is_buy_order,
                     already_collected,
                 } => {
+                    frikadellen_baf::bazaar_sell_hold::note_freed();
                     // Also after a partial collect of the same order
                     // (already_collected): the tracker keeps a partly claimed
                     // order until its rest is cancelled. Its full amount is not
@@ -3819,8 +3860,10 @@ async fn main() -> Result<()> {
                 frikadellen_baf::bot::BotEvent::BazaarOrdersSnapshot {
                     ingame_orders,
                     claimable,
+                    shown,
                 } => {
                     bazaar_tracker_events.note_scan(claimable);
+                    frikadellen_baf::bazaar_sell_hold::note_window(shown);
                     frikadellen_baf::bazaar_cleanup::note_snapshot(&ingame_orders, claimable);
                     let open_buys = ingame_orders.iter().filter(|o| o.1).count();
                     frikadellen_baf::webhook::digest_order_status(
@@ -3871,8 +3914,20 @@ async fn main() -> Result<()> {
         volume_share: config.bazaar_buy_volume_share_percent / 100.0,
         max_order_value: config.bazaar_buy_max_order_value as f64,
         min_order_value: frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE,
+        min_order_profit: config.bazaar_min_order_profit as f64,
         skip_items: config.bazaar_buy_skip_items.clone(),
     });
+    // Own bazaar picks, on paper only (src/bazaar_picker.rs).
+    {
+        let tracker = bazaar_tracker.clone();
+        let bot = bot_client.clone();
+        frikadellen_baf::bazaar_picker::start(
+            &config.bazaar_own_picks,
+            (*bz_gate_cfg).clone(),
+            bazaar_tracker.clone(),
+            move || tracker.buy_block_reason(bot.empty_slot_count()),
+        );
+    }
     // Accumulator for `/cofl bz l` output: (total_profit, flip_count, last_update).
     // Reset when "Last Completed Bazaar Flips" header is seen; each parsed flip
     // line adds to the total.  A debounce task displays the summary after 2s idle.
@@ -5695,6 +5750,7 @@ async fn main() -> Result<()> {
     let command_queue_processor = command_queue.clone();
     let bot_client_clone = bot_client.clone();
     let bazaar_flips_paused_proc = bazaar_flips_paused.clone();
+    let bazaar_tracker_proc = bazaar_tracker.clone();
     let macro_paused_proc = macro_paused.clone();
     let command_delay_ms = config.command_delay_ms;
     let auction_listing_delay_ms = config.auction_listing_delay_ms;
@@ -6028,11 +6084,31 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                // A SELL order without a free order slot, or for a small part of
+                // a lot that is still filling, waits in bazaar_sell_hold instead
+                // of walking the whole GUI for a refusal or a tiny offer.
+                if let frikadellen_baf::types::CommandType::BazaarSellOrder {
+                    item_name,
+                    item_tag,
+                    price_per_unit,
+                    ..
+                } = &cmd.command_type
+                {
+                    if frikadellen_baf::bazaar_sell_hold::intercept(
+                        item_name,
+                        item_tag.as_deref(),
+                        *price_per_unit,
+                        bot_client_clone.get_cached_inventory_json().as_deref(),
+                        &bazaar_tracker_proc,
+                        bazaar_sells_need_room(&bot_client_clone),
+                    ) {
+                        command_queue_processor.complete_current();
+                        rest_unless_critical(&command_queue_processor, 50).await;
+                        continue;
+                    }
+                }
+
                 // Skip BUY bazaar orders when the bazaar order limit is reached.
-                // SELL orders are NOT skipped — they are critical for emptying
-                // inventory.  The send_command handler will attempt them anyway;
-                // if the server rejects them the at_limit flag stays set and
-                // a ManageOrders run (already queued at intake) will free a slot.
                 if matches!(
                     cmd.command_type,
                     frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }

@@ -4,7 +4,8 @@
 //!
 //! Refreshed once a minute, and never inside the AH flip window (parsing the
 //! 3.6 MB response costs CPU the buy path would otherwise get). Everything here
-//! is read-only for callers: `quote_by_name` / `quote_by_tag` / `median_mid_24h`.
+//! is read-only for callers: `quote_by_name` / `quote_by_tag` /
+//! `median_mid_24h` / `median_spread_24h`.
 //! See research-speed.md and /root/backtest/bazaar/strategy-research.md.
 
 use std::collections::{HashMap, HashSet};
@@ -45,6 +46,13 @@ impl MarketQuote {
     pub fn turnover_per_hour(&self) -> f64 {
         self.instasells_per_hour().min(self.instabuys_per_hour()) * self.best_bid.max(0.0)
     }
+    /// What a sell offer 0.1 under the lowest one brings over what a buy order
+    /// 0.1 over the highest one pays, before tax (1.05 = 5% apart). None
+    /// without bids or offers.
+    pub fn spread_ratio(&self) -> Option<f64> {
+        (self.best_bid > 0.0 && self.best_ask > 0.1)
+            .then(|| (self.best_ask - 0.1) / (self.best_bid + 0.1))
+    }
     /// Mid price, or the bid when nobody sells.
     pub fn mid(&self) -> f64 {
         if self.best_ask > 0.0 && self.best_bid > 0.0 {
@@ -65,12 +73,16 @@ struct Market {
 
 static MARKET: Lazy<RwLock<Market>> = Lazy::new(|| RwLock::new(Market::default()));
 
-/// Mid-price samples, one per product every `HISTORY_STEP_SECS`, for the last
-/// 24 h. Persisted next to the executable so a rest-break restart keeps it.
+/// Mid-price and spread samples, one per product every `HISTORY_STEP_SECS`,
+/// for the last 24 h. Persisted next to the executable so a rest-break restart
+/// keeps it.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct History {
     /// product id -> [(unix secs, mid)]
     mids: HashMap<String, Vec<(u64, f64)>>,
+    /// product id -> [(unix secs, [`MarketQuote::spread_ratio`])]
+    #[serde(default)]
+    spreads: HashMap<String, Vec<(u64, f64)>>,
 }
 static HISTORY: Lazy<RwLock<History>> = Lazy::new(|| RwLock::new(History::default()));
 const HISTORY_STEP_SECS: u64 = 600;
@@ -135,8 +147,16 @@ pub fn age() -> Option<Duration> {
 /// Median mid price of the last 24 h (None with fewer than 6 samples, i.e.
 /// under an hour of history).
 pub fn median_mid_24h(tag: &str) -> Option<f64> {
-    let h = HISTORY.read();
-    let v = h.mids.get(tag)?;
+    median_of_samples(HISTORY.read().mids.get(tag)?)
+}
+
+/// Median [`MarketQuote::spread_ratio`] of the last 24 h, None like
+/// [`median_mid_24h`].
+pub fn median_spread_24h(tag: &str) -> Option<f64> {
+    median_of_samples(HISTORY.read().spreads.get(tag)?)
+}
+
+fn median_of_samples(v: &[(u64, f64)]) -> Option<f64> {
     if v.len() < 6 {
         return None;
     }
@@ -146,6 +166,18 @@ pub fn median_mid_24h(tag: &str) -> Option<f64> {
     }
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     Some(xs[xs.len() / 2])
+}
+
+/// Every product's quote and when they were fetched (for the own-pick
+/// selector, once per refresh).
+pub fn all_quotes() -> Option<(Instant, HashMap<String, MarketQuote>)> {
+    let m = MARKET.read();
+    m.fetched_at.map(|t| (t, m.by_tag.clone()))
+}
+
+/// When the quotes were last refreshed.
+pub fn fetched_at() -> Option<Instant> {
+    MARKET.read().fetched_at
 }
 
 fn now_secs() -> u64 {
@@ -248,24 +280,44 @@ async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>
 }
 
 fn record_history(quotes: &HashMap<String, MarketQuote>) {
-    let now = now_secs();
     let mut h = HISTORY.write();
+    // The file is several MB: only written when a sample was added.
+    if !add_samples(&mut h, quotes, now_secs()) {
+        return;
+    }
+    if let Ok(s) = serde_json::to_string(&*h) {
+        let _ = crate::utils::write_atomic(&history_path(), s.as_bytes(), false);
+    }
+}
+
+/// Add the samples that are due and drop those over 24 h old. True when one
+/// was added.
+fn add_samples(h: &mut History, quotes: &HashMap<String, MarketQuote>, now: u64) -> bool {
+    let mut added = false;
+    let mut push = |v: &mut Vec<(u64, f64)>, x: f64| {
+        if v.last().is_some_and(|(t, _)| now.saturating_sub(*t) < HISTORY_STEP_SECS) {
+            return;
+        }
+        v.push((now, x));
+        v.retain(|(t, _)| now.saturating_sub(*t) <= HISTORY_SPAN_SECS);
+        added = true;
+    };
     for (tag, q) in quotes {
         // Only products that trade: keeps the file small.
         if q.turnover_per_hour() < 1_000_000.0 {
             continue;
         }
-        let v = h.mids.entry(tag.clone()).or_default();
-        if v.last().is_some_and(|(t, _)| now.saturating_sub(*t) < HISTORY_STEP_SECS) {
-            continue;
+        push(h.mids.entry(tag.clone()).or_default(), q.mid());
+        if let Some(r) = q.spread_ratio() {
+            push(h.spreads.entry(tag.clone()).or_default(), (r * 1e5).round() / 1e5);
         }
-        v.push((now, q.mid()));
-        v.retain(|(t, _)| now.saturating_sub(*t) <= HISTORY_SPAN_SECS);
     }
-    h.mids.retain(|_, v| v.last().is_some_and(|(t, _)| now.saturating_sub(*t) <= HISTORY_SPAN_SECS));
-    if let Ok(s) = serde_json::to_string(&*h) {
-        let _ = crate::utils::write_atomic(&history_path(), s.as_bytes(), false);
-    }
+    let live = |v: &Vec<(u64, f64)>| {
+        v.last().is_some_and(|(t, _)| now.saturating_sub(*t) <= HISTORY_SPAN_SECS)
+    };
+    h.mids.retain(|_, v| live(v));
+    h.spreads.retain(|_, v| live(v));
+    added
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -345,6 +397,27 @@ mod tests {
         assert_eq!(q.best_ask, 17600.0);
         assert_eq!(q.instasells_per_hour(), 1000.0);
         assert_eq!(q.turnover_per_hour(), 1000.0 * 17000.0);
+    }
+
+    #[test]
+    fn history_keeps_spreads_next_to_mids() {
+        // A file written before the spreads existed still loads.
+        let mut h: History = serde_json::from_str(r#"{"mids":{"A":[[1000,5.0]]}}"#).unwrap();
+        assert!(h.spreads.is_empty());
+        let q = MarketQuote { best_bid: 99_999.9, best_ask: 110_000.1, sell_moving_week: 1e6, buy_moving_week: 1e6 };
+        let quotes: HashMap<String, MarketQuote> = [("A".to_string(), q)].into_iter().collect();
+        assert!(add_samples(&mut h, &quotes, 1_100), "first spread sample");
+        assert_eq!((h.mids["A"].len(), h.spreads["A"].len()), (1, 1));
+        assert!(!add_samples(&mut h, &quotes, 1_160), "nothing due, nothing written");
+        for i in 1..=5 {
+            assert!(add_samples(&mut h, &quotes, 1_100 + i * HISTORY_STEP_SECS));
+        }
+        assert_eq!(median_of_samples(&h.spreads["A"]), Some(1.1));
+        assert_eq!(median_of_samples(&h.spreads["A"][..5]), None, "under an hour");
+        // A day later only the new sample is left.
+        assert!(add_samples(&mut h, &quotes, 200_000));
+        assert_eq!(h.spreads["A"].len(), 1);
+        assert_eq!(MarketQuote { best_bid: 5.0, ..Default::default() }.spread_ratio(), None);
     }
 
     #[test]

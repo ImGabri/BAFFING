@@ -356,6 +356,16 @@ pub struct Config {
     /// shards and essences are always skipped.
     #[serde(default = "frikadellen_default_bz_skip_items")]
     pub bazaar_buy_skip_items: Vec<String>,
+    /// Smallest expected profit of one buy order after tax: its final value
+    /// times the lower of the net margin now and the 24 h median margin.
+    /// Unknown without live market data; then the order is placed. 0 = off.
+    #[serde(default = "default_bz_min_order_profit")]
+    pub bazaar_min_order_profit: u64,
+    /// The bot's own bazaar picks (src/bazaar_picker.rs): "log" = only log
+    /// what it would order and how that would have gone, "off" = nothing.
+    /// "on" is refused for now and logs only.
+    #[serde(default = "default_bz_own_picks")]
+    pub bazaar_own_picks: String,
 
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
@@ -756,6 +766,12 @@ fn default_bz_volume_share() -> f64 {
 fn default_bz_max_order_value() -> u64 {
     15_000_000
 }
+fn default_bz_min_order_profit() -> u64 {
+    500_000
+}
+fn default_bz_own_picks() -> String {
+    "log".to_string()
+}
 fn frikadellen_default_bz_skip_items() -> Vec<String> {
     crate::bazaar_gates::default_skip_items()
 }
@@ -870,6 +886,8 @@ impl Default for Config {
             bazaar_buy_volume_share_percent: default_bz_volume_share(),
             bazaar_buy_max_order_value: default_bz_max_order_value(),
             bazaar_buy_skip_items: frikadellen_default_bz_skip_items(),
+            bazaar_min_order_profit: default_bz_min_order_profit(),
+            bazaar_own_picks: default_bz_own_picks(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             auto_cookie: 0,
@@ -1680,6 +1698,17 @@ proxy_credentials = "myuser:mypassword"
             toml.lines().any(|l| l.trim() == "bed_skip = false"),
             "bed_skip should appear in default config"
         );
+    }
+
+    #[test]
+    fn bazaar_pick_and_profit_keys_have_defaults() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.bazaar_min_order_profit, 500_000);
+        assert_eq!(config.bazaar_own_picks, "log");
+        let config: Config =
+            toml::from_str("bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"").unwrap();
+        assert_eq!(config.bazaar_min_order_profit, 0);
+        assert_eq!(config.bazaar_own_picks, "off");
     }
 
     #[test]

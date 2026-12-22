@@ -80,6 +80,7 @@ pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
 }
 /// The last order pass before a rest break is running: flip intake is off and
 /// the process restarts right after it, so this is never cleared.
+/// Held sell offers go up at its end (`bazaar_sell_hold`).
 pub static PRE_BREAK: AtomicBool = AtomicBool::new(false);
 /// Cancels Hypixel confirmed in chat ("[Bazaar] Cancelled! ...") so far.
 pub static CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
@@ -537,11 +538,16 @@ pub fn bot_stack_count(
 
 // ── Before a break ──────────────────────────────────────────────────────────
 
+/// Longest time for offering held lots before a break (about 4 s each).
+const SETTLE_HELD: Duration = Duration::from_secs(30);
+
 /// One last look at the orders window before a rest break: collects what has
 /// filled and refreshes the order list the web panel shows during the break.
 /// Before a break of 15 min or more it also cancels the BUY orders and looks
-/// again whether they are gone. At most about 25 + 60 s; skipped when bazaar
-/// flips are off (the bot then never touches the orders window on its own).
+/// again whether they are gone. Last, the bazaar lots waiting for a sell offer
+/// go up as far as slots allow. At most about 25 + 60 + 30 s; skipped when
+/// bazaar flips are off (the bot then never touches the orders window on its
+/// own).
 pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || !IN_GAME.load(Ordering::Relaxed) {
         return;
@@ -560,7 +566,9 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     // across an offline gap (pnl-forensics.md). Sell offers stay up, they
     // keep filling offline. At most 60 s.
     if break_secs < 15 * 60 {
-        return; // short pause: keep the buy orders
+        // Short pause: keep the buy orders.
+        crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
+        return;
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     let left = || deadline.saturating_duration_since(Instant::now());
@@ -605,6 +613,7 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if open > 0 {
         warn!("[BzCleanup] {} buy order(s) still open going into the break", open);
     }
+    crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
 }
 
 /// The BUY orders of an orders-window read.
@@ -702,7 +711,8 @@ const LIST_AFTER_AT_CAP: Duration = Duration::from_secs(120);
 /// per minute, every 20 s at the cap, while the bot is idle and outside the
 /// AH flip window. An item that waited the full 10 minutes had no exit
 /// through Coflnet, so its BUYs are blocked for 24 h
-/// (`bazaar_gates::block_no_exit`).
+/// (`bazaar_gates::block_no_exit`). Lots `bazaar_sell_hold` keeps back are its
+/// business; their clock here starts once it lets go of them.
 ///
 /// Only items the bot bought are listed ([`lister_may_list`]): the ledger
 /// must hold the item, and hold at least as many units as the inventory has
@@ -764,7 +774,11 @@ pub async fn inventory_lister(
         first_seen.retain(|tag, _| items.iter().any(|i| &i.tag == tag));
         let now = Instant::now();
         for it in &items {
-            first_seen.entry(it.tag.clone()).or_insert(now);
+            if crate::bazaar_sell_hold::holds(&it.name) {
+                first_seen.insert(it.tag.clone(), now);
+            } else {
+                first_seen.entry(it.tag.clone()).or_insert(now);
+            }
         }
         let at_cap = at_stack_cap(Some(&inv)).is_some();
         if !at_cap && last_listed.elapsed() < Duration::from_secs(60) {

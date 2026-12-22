@@ -25,6 +25,9 @@ pub struct BuyGateConfig {
     pub volume_share: f64,
     pub max_order_value: f64,
     pub min_order_value: f64,
+    /// Smallest expected profit of one order, see [`expected_profit`]
+    /// (`bazaar_min_order_profit`). 0 = off.
+    pub min_order_profit: f64,
     /// Lower-case item names or upper-case product ids never bought.
     pub skip_items: Vec<String>,
 }
@@ -40,6 +43,7 @@ impl Default for BuyGateConfig {
             volume_share: 0.05,
             max_order_value: 15_000_000.0,
             min_order_value: 250_000.0,
+            min_order_profit: 500_000.0,
             skip_items: default_skip_items(),
         }
     }
@@ -154,10 +158,27 @@ pub fn is_attribute_shard(name: &str, tag: Option<&str>) -> bool {
 /// Recommendations are at most a minute old.
 const MAX_BID_OVER_RECOMMENDATION: f64 = 1.3;
 
+/// Net margin after tax (0.05 = 5%) at a spread, see
+/// [`MarketQuote::spread_ratio`].
+pub fn net_margin(spread_ratio: f64, tax_percent: f64) -> f64 {
+    spread_ratio * (1.0 - tax_percent / 100.0) - 1.0
+}
+
+/// What an order is expected to earn after tax: its value times the lower of
+/// the margin now and the 24 h median margin, so a spread that is only wide
+/// this minute doesn't count. Of 487 real orders since 12-18, the fifth with
+/// the lowest such value made 126k per slot-hour, the others 180-250k
+/// (/root/backtest/profit3/bzown.md). Without a median yet the margin now
+/// decides alone: the real figure can only be lower.
+pub fn expected_profit(price: f64, amount: u64, net_now: f64, net_median: Option<f64>) -> f64 {
+    price * amount as f64 * net_median.map_or(net_now, |m| m.min(net_now))
+}
+
 /// Decide a buy. `coflnet_price`/`coflnet_amount` are the recommendation;
 /// `market` the live quote (None = no data yet: only the static rules apply
 /// and Coflnet's price/amount are kept); `median_24h` the item's 24 h median
-/// mid; `max_units` the stack/slot cap for this item.
+/// mid, `median_spread_24h` its median [`MarketQuote::spread_ratio`];
+/// `max_units` the stack/slot cap for this item.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_buy(
     name: &str,
@@ -166,6 +187,7 @@ pub fn decide_buy(
     coflnet_amount: u64,
     market: Option<MarketQuote>,
     median_24h: Option<f64>,
+    median_spread_24h: Option<f64>,
     exposure: Exposure,
     max_units: u64,
     cfg: &BuyGateConfig,
@@ -270,6 +292,19 @@ pub fn decide_buy(
     if price * amount as f64 + 1e-6 < cfg.min_order_value {
         return BuyDecision::Skip(format!("order worth {:.0}k < {:.0}k", price * amount as f64 / 1e3, cfg.min_order_value / 1e3));
     }
+    let net_median = median_spread_24h.map(|r| net_margin(r, cfg.tax_percent));
+    let profit = expected_profit(price, amount, net, net_median);
+    if profit < cfg.min_order_profit {
+        return BuyDecision::Skip(format!(
+            "expected profit {:.0}k < {:.0}k (x{} @ {:.1}, net margin {:.1}% now, {} in 24 h)",
+            profit / 1e3,
+            cfg.min_order_profit / 1e3,
+            amount,
+            price,
+            net * 100.0,
+            net_median.map_or("unknown".to_string(), |m| format!("{:.1}%", m * 100.0))
+        ));
+    }
     BuyDecision::Buy {
         price_per_unit: (price * 10.0).round() / 10.0,
         amount,
@@ -289,32 +324,55 @@ mod tests {
         }
     }
     fn cfg() -> BuyGateConfig {
-        BuyGateConfig::default()
+        // The profit minimum has its own test.
+        BuyGateConfig { min_order_profit: 0.0, ..BuyGateConfig::default() }
     }
 
     #[test]
     fn upsizes_to_five_percent_of_hourly_volume_capped_at_15m() {
         // 168k units/week = 1000/h; 5% = 50 units; 50 x 100k = 5M < 15M.
-        let d = decide_buy("Glacite Jewel", Some("GLACITE_JEWEL"), 100_000.0, 10, Some(q(99_999.9, 110_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg());
+        let d = decide_buy("Glacite Jewel", Some("GLACITE_JEWEL"), 100_000.0, 10, Some(q(99_999.9, 110_000.0, 168_000.0)), None, None, Exposure::default(), 128, &cfg());
         assert_eq!(d, BuyDecision::Buy { price_per_unit: 100_000.0, amount: 50 });
         // Expensive item: value cap 15M / 1M = 15 units.
-        let d = decide_buy("Precursor Gear", None, 1_000_000.0, 1, Some(q(999_999.9, 1_100_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg());
+        let d = decide_buy("Precursor Gear", None, 1_000_000.0, 1, Some(q(999_999.9, 1_100_000.0, 168_000.0)), None, None, Exposure::default(), 128, &cfg());
         assert_eq!(d, BuyDecision::Buy { price_per_unit: 1_000_000.0, amount: 15 });
     }
 
     #[test]
     fn thin_margin_and_low_turnover_and_spikes_are_skipped() {
         // ask 101k: net = 100.9k*0.98875/100k - 1 = -0.2%.
-        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 101_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 101_000.0, 168_000.0)), None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
         // 168 units/week = 1/h * 100k = 0.1M/h turnover.
-        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 110_000.0, 168.0)), None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 110_000.0, 168.0)), None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
         // mid 104.5k vs median 90k = +16%.
-        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 110_000.0, 168_000.0)), Some(90_000.0), Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, Some(q(99_000.0, 110_000.0, 168_000.0)), Some(90_000.0), None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+    }
+
+    #[test]
+    fn orders_under_the_profit_minimum_are_skipped() {
+        let cfg = BuyGateConfig::default();
+        assert_eq!(cfg.min_order_profit, 500_000.0);
+        let buy = |units_per_week: f64, ask: f64, spread: Option<f64>, cfg: &BuyGateConfig| {
+            decide_buy("X", None, 100_000.0, 10, Some(q(99_999.9, ask, units_per_week)), None, spread, Exposure::default(), 128, cfg)
+        };
+        let skipped = |d: BuyDecision| matches!(d, BuyDecision::Skip(why) if why.contains("expected profit"));
+        // 50 units = 5M at 8.8% net: 438k. Twice the volume: 100 units, 875k.
+        assert!(skipped(buy(168_000.0, 110_000.0, None, &cfg)));
+        assert_eq!(buy(336_000.0, 110_000.0, None, &cfg), BuyDecision::Buy { price_per_unit: 100_000.0, amount: 100 });
+        // The spread is usually 5% (3.8% net): 382k, however wide it is now.
+        assert!(skipped(buy(336_000.0, 110_000.0, Some(1.05), &cfg)));
+        // Usually wider than now: the margin now counts.
+        assert!(matches!(buy(336_000.0, 110_000.0, Some(1.3), &cfg), BuyDecision::Buy { .. }));
+        assert!(skipped(buy(168_000.0, 110_000.0, Some(1.3), &cfg)));
+        // No market data, so no expected profit: placed as before. 0 = off.
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, None, None, None, Exposure::default(), 128, &cfg), BuyDecision::Buy { .. }));
+        let off = BuyGateConfig { min_order_profit: 0.0, ..cfg };
+        assert!(matches!(buy(168_000.0, 110_000.0, Some(1.05), &off), BuyDecision::Buy { .. }));
     }
 
     #[test]
     fn outbid_recommendation_joins_the_top_bid() {
-        let d = decide_buy("X", None, 100_000.0, 10, Some(q(100_500.0, 110_000.0, 168_000.0)), None, Exposure::default(), 128, &cfg());
+        let d = decide_buy("X", None, 100_000.0, 10, Some(q(100_500.0, 110_000.0, 168_000.0)), None, None, Exposure::default(), 128, &cfg());
         assert_eq!(d, BuyDecision::Buy { price_per_unit: 100_500.1, amount: 50 });
     }
 
@@ -322,17 +380,17 @@ mod tests {
     fn skip_list_shards_essences_and_exposure() {
         let m = Some(q(99_000.0, 110_000.0, 168_000.0));
         for (name, tag) in [("Refined Tungsten", Some("REFINED_TUNGSTEN")), ("Packmaster Shard", None), ("Wither Essence", Some("ESSENCE_WITHER"))] {
-            assert!(matches!(decide_buy(name, tag, 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)), "{name}");
+            assert!(matches!(decide_buy(name, tag, 100_000.0, 10, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)), "{name}");
         }
         // Dragon shards are normal bazaar items, by name and by id.
-        assert!(matches!(decide_buy("Power Dragon Shard", None, 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
-        assert!(matches!(decide_buy("Power Dragon Shard", Some("SHARD_POWER_DRAGON"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Power Dragon Shard", None, 100_000.0, 10, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Power Dragon Shard", Some("SHARD_POWER_DRAGON"), 100_000.0, 10, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
         let held = Exposure { held_units: 4, avg_cost: Some(120_000.0), ..Default::default() };
-        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, held, 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, None, held, 128, &cfg()), BuyDecision::Skip(_)));
         let held_same_price = Exposure { held_units: 4, avg_cost: Some(100_500.0), ..Default::default() };
-        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, held_same_price, 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, None, held_same_price, 128, &cfg()), BuyDecision::Buy { .. }));
         let open = Exposure { open_buy: true, ..Default::default() };
-        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, open, 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("X", None, 100_000.0, 10, m, None, None, open, 128, &cfg()), BuyDecision::Skip(_)));
     }
 
     #[test]
@@ -356,28 +414,28 @@ mod tests {
         assert!(!is_attribute_shard("Enchanted Diamond", None));
         // Through decide_buy with the id the live path resolves.
         let m = Some(q(99_000.0, 110_000.0, 168_000.0));
-        assert!(matches!(decide_buy("Apex Dragon Shard", Some("SHARD_APEX_DRAGON"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
-        assert!(matches!(decide_buy("Glacite Shard", Some("GLACITE_SHARD"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
-        assert!(matches!(decide_buy("Packmaster Shard", Some("SHARD_PACKMASTER"), 100_000.0, 10, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("Apex Dragon Shard", Some("SHARD_APEX_DRAGON"), 100_000.0, 10, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Glacite Shard", Some("GLACITE_SHARD"), 100_000.0, 10, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Buy { .. }));
+        assert!(matches!(decide_buy("Packmaster Shard", Some("SHARD_PACKMASTER"), 100_000.0, 10, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
     }
 
     #[test]
     fn one_unit_over_the_order_cap_is_not_bought() {
         let m = Some(q(15_700_000.0, 17_000_000.0, 168_000.0));
-        assert!(matches!(decide_buy("First Master Star", None, 15_730_000.0, 1, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
-        assert!(matches!(decide_buy("First Master Star", None, 15_730_000.0, 1, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("First Master Star", None, 15_730_000.0, 1, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("First Master Star", None, 15_730_000.0, 1, None, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
         // Outbid to just over the cap: skipped too.
         let m = Some(q(15_000_000.0, 17_000_000.0, 168_000.0));
-        assert!(matches!(decide_buy("X", None, 14_900_000.0, 1, m, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("X", None, 14_900_000.0, 1, m, None, None, Exposure::default(), 128, &cfg()), BuyDecision::Skip(_)));
         // Just under it: one unit.
         let m = Some(q(14_000_000.0, 15_500_000.0, 168_000.0));
         assert_eq!(
-            decide_buy("X", None, 14_000_000.0, 1, m, None, Exposure::default(), 128, &cfg()),
+            decide_buy("X", None, 14_000_000.0, 1, m, None, None, Exposure::default(), 128, &cfg()),
             BuyDecision::Buy { price_per_unit: 14_000_000.0, amount: 1 }
         );
         // No market data: Coflnet's amount, cut to the cap.
         assert_eq!(
-            decide_buy("X", None, 4_000_000.0, 10, None, None, Exposure::default(), 128, &cfg()),
+            decide_buy("X", None, 4_000_000.0, 10, None, None, None, Exposure::default(), 128, &cfg()),
             BuyDecision::Buy { price_per_unit: 4_000_000.0, amount: 3 }
         );
     }
@@ -386,12 +444,12 @@ mod tests {
     fn a_book_that_does_not_fit_the_recommendation_is_not_followed() {
         // 2M recommended, but the quote is another product's at 10M.
         let m = Some(q(10_000_000.0, 11_000_000.0, 168_000.0));
-        assert!(matches!(decide_buy("Legion I", None, 2_000_000.0, 1, m, None, Exposure::default(), 30, &cfg()), BuyDecision::Skip(_)));
+        assert!(matches!(decide_buy("Legion I", None, 2_000_000.0, 1, m, None, None, Exposure::default(), 30, &cfg()), BuyDecision::Skip(_)));
     }
 
     #[test]
     fn without_market_data_coflnet_price_and_amount_are_kept() {
-        let d = decide_buy("X", None, 100_000.0, 10, None, None, Exposure::default(), 128, &cfg());
+        let d = decide_buy("X", None, 100_000.0, 10, None, None, None, Exposure::default(), 128, &cfg());
         assert_eq!(d, BuyDecision::Buy { price_per_unit: 100_000.0, amount: 10 });
     }
 }

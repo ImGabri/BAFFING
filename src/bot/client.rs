@@ -1498,6 +1498,9 @@ pub enum BotEvent {
         ingame_orders: Vec<(String, bool, u64, f64)>,
         /// Orders in the window that were waiting to be claimed.
         claimable: usize,
+        /// All orders the window showed; `ingame_orders` leaves out one that
+        /// was clicked earlier in the same visit.
+        shown: usize,
     },
     /// "You cannot view this auction!" was received — no active booster cookie.
     /// The bot cannot function; the user must manually buy a cookie.
@@ -3605,6 +3608,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             {
                 warn!("[Bazaar] Order limit reached — pausing bazaar flips until a slot frees up");
                 crate::bazaar_tracker::note_order_limit_message(&clean_message);
+                crate::bazaar_sell_hold::note_refused();
                 state.bazaar_at_limit.store(true, Ordering::Relaxed);
             } else if clean_message.contains("[Bazaar]")
                 && (clean_message.contains("coins from selling")
@@ -6497,6 +6501,11 @@ async fn handle_window_interaction(
                 if !bazaar_pause(state, window_id, BAZAAR_CONFIRM_PAUSE_MS, true).await {
                     return;
                 }
+                if !is_buy_order {
+                    // Left over from an earlier refusal, it would make this
+                    // offer look refused too; Hypixel says so again if it is.
+                    state.bazaar_at_limit.store(false, Ordering::Relaxed);
+                }
                 info!("[Bazaar] Confirm screen: clicking slot {}", CONFIRM_SLOT);
                 click_window_slot(bot, &state.last_window_id, window_id, CONFIRM_SLOT as i16).await;
 
@@ -6510,6 +6519,11 @@ async fn handle_window_interaction(
 
                 if state.bazaar_at_limit.load(Ordering::Relaxed) {
                     warn!("[Bazaar] Order rejected (at limit) — not emitting BazaarOrderPlaced");
+                    if !is_buy_order {
+                        let amount = *state.bazaar_amount.read();
+                        let price_per_unit = *state.bazaar_price_per_unit.read();
+                        crate::bazaar_sell_hold::hold_refused(&item_name, amount, price_per_unit);
+                    }
                 } else if state.bazaar_order_rejected.load(Ordering::Relaxed) {
                     warn!("[Bazaar] Order rejected (price not competitive) — not emitting BazaarOrderPlaced");
                 } else {
@@ -7570,6 +7584,7 @@ async fn handle_window_interaction(
                     let _ = state.event_tx.send(BotEvent::BazaarOrdersSnapshot {
                         ingame_orders,
                         claimable: claimable_seen,
+                        shown: orders_seen,
                     });
                 }
 

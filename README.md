@@ -110,13 +110,17 @@ Bazaar runs in the gaps between AH flip bursts and is built not to get stuck:
 
 AH flips are not held back during the cleanup: its clicks give way to every buy, and the cleanup carries on afterwards. Setting `startup_cleanup_huge_flip_profit` above 0 holds back AH flips below that expected profit instead. Coflnet's bazaar recommendations wait until it is done. It ends after 3 minutes at the latest; a typical run takes about a minute. On the logs of Dec 14-21 (64 logins), holding normal flips for the first 2 minutes after login would have cost about 7M a week, against bazaar orders that sat undercut for hours.
 
-**Before each break** the bot reads the orders window once more (at most 25 seconds), collecting fills, so the web panel shows the current orders while it is offline.
+**Before each break** the bot reads the orders window once more (at most 25 seconds), collecting fills, so the web panel shows the current orders while it is offline. Bazaar lots still waiting for a sell offer are then offered as far as order slots allow (at most 30 seconds), so they sell during the break.
 
 **At most 6 bazaar stacks in the inventory** (`bazaar_max_inventory_stacks`). While 6 or more inventory slots hold bazaar items the bot bought, it places no new buy orders and puts those stacks up for sale after 2 minutes instead of 10, one every 20 seconds. Sell offers already placed and buy orders already open carry on as normal. Only the bot's own purchases count, from the bazaar ledger (the claim lines in chat): your own items and AH flips that happen to be bazaar products don't, and next to a bought lot only as many slots count as the ledger holds units.
 
 With `bazaar_instasell_leftovers = true`, stacks above the cap are instasold with "Sell Inventory Now" instead. That button sells every bazaar-sellable item in the inventory, not only the counted stacks: on 2026-12-21 it also sold 15 Packmaster Shards bought for 45.1M for 34.5M. That is why it is off by default.
 
 **Leftovers get sell offers, not instasells.** A bazaar stack the bot bought that sits in the inventory for 10 minutes without a sell offer (Coflnet normally recommends the sell within a minute) is offered at the lowest offer − 0.1, one item per minute, while the bot is idle and outside the AH flip window. Items the bot didn't buy are never listed. Neither is an item of which the inventory holds more units than the bot bought: a sell offer takes every unit in the inventory, yours too. Never below the item's floor: break-even after tax while the lot is under 2 hours old, then at most 5% under cost. If the market is below the floor, the offer goes up at the floor and waits there, instead of the stack waiting in the inventory.
+
+**Sell offers wait for a slot instead of being refused** (`src/bazaar_sell_hold.rs`). While all 21 order slots are taken, sell offers are held back; when a slot frees, the most valuable waiting lot goes first. A lot worth under 1M whose buy order is still filling waits up to 10 minutes for the rest, so it takes one slot and one offer. That wait is skipped when inventory room is short (6 bazaar stacks, or fewer than 10 free slots), in the login cleanup and before a break, where held lots go up as far as slots allow. Log lines start with `[BzHold]`.
+
+**Own picks, on paper only** (`src/bazaar_picker.rs`, `bazaar_own_picks`). Every 5 minutes the bot logs which item it would buy on its own under the buy rules below (size, price, expected profit), then follows that order against the minute-by-minute market data and logs whether it would have filled and sold, and at what margin (`[BzPicker]` lines). It places no orders. The log starts once an hour of price history is there.
 
 **Crashed items are sold anyway.** When the lowest offer on the market (a price under 3 minutes old) is more than 20% under what the bot paid, for example after an update made the item worthless, the floor is lifted: the offer goes at the lowest offer − 0.1 like any other, and the log says `[BzPricing] <item> crashed N% under cost — 5% loss limit lifted`. This is the user's override of the 5% rule (2026-12-21). An item that needed this had no exit through Coflnet, so the bot doesn't buy it again for 24 hours (Packmaster Shard was bought 17 times over 4 days and never got a sell recommendation).
 
@@ -127,6 +131,7 @@ With `bazaar_instasell_leftovers = true`, stacks above the cap are instasold wit
 - **Outbid recommendations:** if someone already bids above Coflnet's price, the order joins the top bid (+0.1) instead of queueing behind it.
 - **One lot per item:** no new buy while a buy order for the same item is open, or while unsold units are still held, unless the new price is within 2% of what they cost.
 - **Skipped items:** weak or volatile items (`bazaar_buy_skip_items`: Refined Tungsten/Umber/Diamond/Mithril, Tungsten and Umber Keys, Summoning Eye, Booster Cookie, Recombobulator, Wet Sponge, Ultimate Wise V), plus attribute shards (product ids `SHARD_*`) and essences. Dragon shards (Power, Apex and Komodo Dragon) are bought like other items, and so are plain items such as Glacite or Prismarine Shard.
+- **Expected profit:** order value × the lower of the net margin now and its 24-hour median, at least 500k (`bazaar_min_order_profit`). Smaller orders take one of the 21 order slots for little. Without live market data the check is skipped.
 - **Order size:** 5% of the item's hourly volume, at least Coflnet's amount, at most 15M and 2 stacks.
 
   This is the biggest lever in the backtest (2026-12-21, 10 days, 232 items, calibrated against 1,007 real orders). Orders had been about 1.5% of hourly volume, so a whole buy/claim/sell/claim cycle earned 0.1–0.15M. The model went from 2.5M to 6.4M per online hour at 5% / 15M, and to 12M at 10% / 30M, which the bot hasn't validated yet.
@@ -505,6 +510,8 @@ The bot rewrites the file only when a setting changes (that drops comments). A s
 | `bazaar_buy_max_spike_percent` | float | `10.0` | Skip items more than this % above their 24-hour median price |
 | `bazaar_buy_volume_share_percent` | float | `5.0` | Buy-order size as % of the item's hourly instasell volume (at least Coflnet's amount) |
 | `bazaar_buy_max_order_value` | integer | `15000000` | Largest single buy order; an item that costs more per unit is not bought |
+| `bazaar_min_order_profit` | integer | `500000` | Smallest expected profit of one buy order after tax: order value × the lower of the net margin now and its 24-hour median. `0` = off |
+| `bazaar_own_picks` | string | `"log"` | The bot's own bazaar picks: `"log"` logs what it would buy and how that would have gone, `"off"` nothing. `"on"` is refused for now and only logs |
 | `bazaar_buy_skip_items` | list | see `src/bazaar_gates.rs` | Product ids or names never bought; attribute shards (`SHARD_*`, except the dragon shards) and essences are always skipped |
 
 ### Webhooks
