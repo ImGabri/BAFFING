@@ -66,7 +66,8 @@ def read(logs):
     for path in files + [os.path.join(logs, "latest.log")]:
         with open(path, errors="replace") as fh:
             for line in fh:
-                if not ("[HypixelChat]" in line or "chatBatch" in line
+                # Batches over 300 bytes are cut off in the log, before "chatBatch".
+                if not ("[HypixelChat]" in line or '[COFL ->] {"data":"[' in line
                         or '"type":"flip"' in line or "Chat confirmed listing" in line):
                     continue
                 try:
@@ -106,6 +107,13 @@ def find(lots, k, pred):
     return next((lot for lot in lots if key(lot["name"]) == k and pred(lot)), None)
 
 
+def unlisted(lots, k, price):
+    """The copy in the inventory that `price` fits best (its last list price,
+    else Coflnet's target); the oldest one on a tie. See Ledger::list."""
+    free = [lot for lot in lots if lot["listed_price"] is None and key(lot["name"]) == k]
+    return min(free, key=lambda l: abs((l["target"] or price * 2) - price), default=None)
+
+
 def replay(events, since):
     lots = []
     session = dict(realised_profit=0, sales=0, wins=0, losses=0,
@@ -117,15 +125,15 @@ def replay(events, since):
             lots.append(dict(name=name.strip(), cost=coins, target=extra, fees=0,
                              listed_price=None, touched_unix=t))
         elif kind == "list":
-            lot = find(lots, k, lambda l: l["listed_price"] is None) or find(lots, k, lambda l: True)
+            lot = unlisted(lots, k, coins) or find(lots, k, lambda l: True)
             if lot is None:
-                lot = dict(name=name.strip(), cost=None, target=None, fees=0)
+                lot = dict(name=name.strip(), cost=None, target=None, fees=0, listed_price=None)
                 lots.append(lot)
             lot["fees"] += fee(coins)
             lot["listed_price"], lot["touched_unix"] = coins, t
         elif kind == "back":
             if lot := find(lots, k, lambda l: l["listed_price"] is not None):
-                lot["listed_price"] = None
+                lot["target"], lot["listed_price"] = lot["listed_price"], None
         elif kind == "collect":
             slack = coins // 1000 + 2
             lot = (find(lots, k, lambda l: l["listed_price"] is not None

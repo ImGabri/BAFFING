@@ -136,7 +136,8 @@ pub struct AhLot {
     /// Buy price. None when the bot never saw the purchase.
     #[serde(default)]
     pub cost: Option<u64>,
-    /// Coflnet's target at purchase, the expected price until it is listed.
+    /// Expected price while it is not listed: Coflnet's target, after a cancel
+    /// the last list price.
     #[serde(default)]
     pub target: Option<u64>,
     /// Listing fees paid so far, relists included.
@@ -222,12 +223,23 @@ impl Ledger {
             .position(|l| pred(l) && item_key(&l.name) == key)
     }
 
-    /// Add one listing's fee. It belongs to the oldest copy in the inventory;
-    /// when every copy looks listed, the oldest one came back unnoticed.
+    /// The copy in the inventory whose expected price is closest to `price`, the
+    /// oldest on a tie. Copies of one item can differ a lot in value (enchants).
+    fn unlisted_lot(&self, key: &str, price: u64) -> Option<usize> {
+        self.lots
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.listed_price.is_none() && item_key(&l.name) == key)
+            .min_by_key(|(_, l)| l.target.map_or(price, |t| t.abs_diff(price)))
+            .map(|(i, _)| i)
+    }
+
+    /// Add one listing's fee. It belongs to the best fitting copy in the
+    /// inventory; when every copy looks listed, the oldest came back unnoticed.
     fn list(&mut self, name: &str, price: u64, now: u64) {
         let key = item_key(name);
         let found = self
-            .find(&key, |l| l.listed_price.is_none())
+            .unlisted_lot(&key, price)
             .or_else(|| self.find(&key, |_| true));
         let i = match found {
             Some(i) => i,
@@ -250,7 +262,8 @@ impl Ledger {
         let key = item_key(name);
         match self.find(&key, |l| l.listed_price.is_some()) {
             Some(i) => {
-                self.lots[i].listed_price = None;
+                let lot = &mut self.lots[i];
+                lot.target = lot.listed_price.take();
                 true
             }
             None => false,
@@ -606,6 +619,24 @@ mod tests {
         assert_eq!(l.session.sales, 2);
         // A third sale has no lot left.
         assert_eq!(l.collect("Snowflake Dye", 1_000_000).profit, None);
+    }
+
+    #[test]
+    fn a_listing_goes_to_the_copy_it_fits() {
+        // Real case, 2026-12-19: Moonglade Helix Chopper ✪✪✪✪✪.
+        let mut l = Ledger::default();
+        l.buy("Chopper", 20_000_000, Some(30_351_212), NOW);
+        l.buy("Chopper", 35_000_000, Some(56_853_036), NOW + 1);
+        l.buy("Chopper", 15_700_000, Some(21_347_057), NOW + 2);
+        l.list("Chopper", 56_199_999, NOW + 3);
+        l.list("Chopper", 21_100_000, NOW + 4);
+        let r = l.collect("Chopper", after_claim_tax(21_100_000));
+        assert_eq!(r.cost, Some(15_700_000));
+        // The cancelled copy is found again by its last price.
+        assert!(l.unlist("Chopper"));
+        l.list("Chopper", 53_380_000, NOW + 5);
+        let r = l.collect("Chopper", after_claim_tax(53_380_000));
+        assert_eq!(r.cost, Some(35_000_000));
     }
 
     #[test]

@@ -1842,6 +1842,9 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Set once this run goes online, after any rest break.
+    let online_since: Arc<std::sync::OnceLock<Instant>> = Arc::new(std::sync::OnceLock::new());
+
     // Start web control panel server BEFORE bot connect so the chat GUI
     // is available to show login links during Microsoft/Coflnet auth.
     {
@@ -1865,7 +1868,7 @@ async fn main() -> Result<()> {
             web_tls_cert_path: config.web_tls_cert_path.clone(),
             web_tls_key_path: config.web_tls_key_path.clone(),
             player_uuid: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
-            started_at: std::time::Instant::now(),
+            started_at: online_since.clone(),
             previous_session_secs,
             hypixel_api_key: config.hypixel_api_key.clone(),
             detected_cofl_license: detected_cofl_license.clone(),
@@ -1909,6 +1912,8 @@ async fn main() -> Result<()> {
             frikadellen_baf::webhook::send_webhook_rest_break_end(&ingame_name, url).await;
         }
     }
+
+    let _ = online_since.set(Instant::now());
 
     // The break has been served in full: only now may the marker go.
     if pending_break_secs.is_some() {

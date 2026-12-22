@@ -2028,6 +2028,7 @@ pub fn should_notify_ban(ingame_name: &str, reason: &str) -> bool {
 /// own time window. `None` means Coflnet has not answered yet this session (or
 /// the bot is finder-primary and there is no Coflnet to ask), and the field is
 /// omitted.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_webhook_profit_summary(
     ingame_name: &str,
     ah_profit: i64,

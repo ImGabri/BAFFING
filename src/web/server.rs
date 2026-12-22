@@ -69,10 +69,11 @@ pub struct WebSharedState {
     /// Cached Minecraft UUID for the current account (dashes format).
     /// Resolved lazily from the Mojang API on first `/api/auctions` request.
     pub player_uuid: Arc<tokio::sync::RwLock<Option<String>>>,
-    /// Timestamp when the bot process started (for uptime tracking).
-    pub started_at: std::time::Instant,
+    /// When this run went online (for uptime tracking). Unset while it waits out
+    /// a rest break: the panel is already up then, but the time is not online.
+    pub started_at: Arc<std::sync::OnceLock<std::time::Instant>>,
     /// Accumulated running time from previous sessions (seconds).
-    /// Added to `started_at.elapsed()` to get total uptime across restarts.
+    /// Added to the time since `started_at` to get total uptime across restarts.
     pub previous_session_secs: u64,
     /// Hypixel API key for fetching active auctions (optional).
     pub hypixel_api_key: Option<String>,
@@ -253,6 +254,11 @@ struct AuctionEntry {
 }
 
 impl WebSharedState {
+    /// Online seconds of this session, earlier runs included, breaks not.
+    fn uptime_secs(&self) -> u64 {
+        self.previous_session_secs + self.started_at.get().map_or(0, |t| t.elapsed().as_secs())
+    }
+
     /// The panel password as it is RIGHT NOW, not as it was at startup.
     pub fn panel_password(&self) -> Option<String> {
         self.web_gui_password.read().ok().and_then(|p| p.clone())
@@ -945,7 +951,7 @@ fn format_og_uptime(secs: u64) -> String {
 async fn index_page(State(s): State<WebSharedState>) -> Html<String> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
-    let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let uptime = s.uptime_secs();
     let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
 
     let og_title = "Frikadellen BAF — Control Panel";
@@ -1075,7 +1081,7 @@ async fn get_status(State(s): State<WebSharedState>) -> Json<StatusResponse> {
         current_account_index: s.current_account_index,
         accounts,
         purse: s.bot_client.get_purse(),
-        uptime_seconds: s.previous_session_secs + s.started_at.elapsed().as_secs(),
+        uptime_seconds: s.uptime_secs(),
         bazaar_at_limit: s.bot_client.is_bazaar_at_limit(),
         auction_at_limit: s.bot_client.is_auction_at_limit(),
         inventory_full: s.bot_client.is_inventory_full(),
@@ -1720,7 +1726,7 @@ async fn kill_session(State(s): State<WebSharedState>) -> impl IntoResponse {
         .cloned()
         .unwrap_or_else(|| "unknown".to_string());
     let purse = s.bot_client.get_purse();
-    let uptime_secs = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let uptime_secs = s.uptime_secs();
 
     // Spawn so the HTTP response is sent before exit
     tokio::spawn(async move {
@@ -2639,7 +2645,7 @@ async fn download_latest_log() -> impl IntoResponse {
 
 async fn get_profit(State(s): State<WebSharedState>) -> Json<ProfitResponse> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
-    let uptime_seconds = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let uptime_seconds = s.uptime_secs();
     let profit_seconds = s.profit_tracker.profit_seconds(uptime_seconds);
     let ah_held = crate::ah_ledger::held_summary();
     Json(ProfitResponse {
@@ -2666,7 +2672,7 @@ async fn get_profit(State(s): State<WebSharedState>) -> Json<ProfitResponse> {
 async fn get_profit_public(State(s): State<WebSharedState>) -> Json<PublicProfitResponse> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
-    let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let uptime = s.uptime_secs();
     let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
     Json(PublicProfitResponse {
         ah_total,
@@ -2685,7 +2691,7 @@ async fn get_profit_public(State(s): State<WebSharedState>) -> Json<PublicProfit
 async fn get_og_image(State(s): State<WebSharedState>) -> impl IntoResponse {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
-    let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let uptime = s.uptime_secs();
     let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
 
     let ah_pts = s.profit_tracker.ah_points();
