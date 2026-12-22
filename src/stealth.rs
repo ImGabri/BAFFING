@@ -395,6 +395,25 @@ pub fn ah_flip_likely_now() -> bool {
     )
 }
 
+/// A listing takes 7.5-9.3 s of GUI and is never cut off: one that would start
+/// this close to the next countdown would run into the flips it announces.
+pub const LISTING_LEAD_BEFORE_COUNTDOWN_MS: u64 = 9_000;
+
+/// Whether Coflnet's next countdown is due within
+/// [`LISTING_LEAD_BEFORE_COUNTDOWN_MS`]. It comes once a minute; after 5
+/// minutes without one nothing is predicted. `0` = never.
+pub fn countdown_due(now_ms: u64, last_countdown_ms: u64) -> bool {
+    let age = now_ms.saturating_sub(last_countdown_ms);
+    last_countdown_ms > 0
+        && age < 5 * 60_000
+        && age % 60_000 >= 60_000 - LISTING_LEAD_BEFORE_COUNTDOWN_MS
+}
+
+/// [`countdown_due`] now.
+pub fn countdown_due_now() -> bool {
+    countdown_due(now_unix_ms(), LAST_AH_COUNTDOWN_MS.load(Ordering::Relaxed))
+}
+
 // ── Jitter helpers ───────────────────────────────────────────────────────────
 
 /// Standard normal draw (Box–Muller).
@@ -946,6 +965,21 @@ mod tests {
         assert!(!ah_flip_likely(now, now - GUI_QUIET_AFTER_FLIP_MS, 0));
         assert!(ah_flip_likely(now, 0, now - 15_000));
         assert!(!ah_flip_likely(now, now - 60_000, now - GUI_QUIET_AFTER_COUNTDOWN_MS));
+    }
+
+    #[test]
+    fn listings_do_not_start_right_before_the_countdown() {
+        let at = 1_000_000;
+        assert!(!countdown_due(at, 0));
+        assert!(!countdown_due(at + 30_000, at));
+        assert!(!countdown_due(at + 50_999, at));
+        assert!(countdown_due(at + 51_000, at));
+        assert!(countdown_due(at + 59_999, at));
+        // One countdown was missed: the next minute still counts.
+        assert!(!countdown_due(at + 90_000, at));
+        assert!(countdown_due(at + 115_000, at));
+        // No countdown for 5 minutes: nothing to wait for.
+        assert!(!countdown_due(at + 355_000, at));
     }
 
     #[test]

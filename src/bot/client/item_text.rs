@@ -336,50 +336,34 @@ pub(super) fn find_slot_by_name(
     None
 }
 
-/// Like [`find_slot_by_name`] but restricted to the player-inventory portion of
-/// an open container (`inv_start`..end) and to non-empty slots.
-///
-/// The auction "select item" flow uses this for its name fallback so it can only
-/// ever resolve to a real item the player is holding — never a GUI/display slot
-/// (clicking one to "sell" a non-item is an impossible action Watchdog flags),
-/// and never an empty slot. Returns the absolute slot index.
-pub(super) fn find_inventory_slot_by_name(
+/// SkyBlock item uuid of a stack, if it has one.
+fn item_uuid_from_slot(item: &azalea_inventory::ItemStack) -> Option<String> {
+    use azalea_inventory::components::CustomData;
+    let item_data = item.as_present()?;
+    let custom_data = item_data.component_patch.get::<CustomData>()?;
+    let nbt = serde_json::to_value(&custom_data.nbt).ok()?;
+    crate::listing_guard::uuid_in_custom_data(&nbt)
+}
+
+/// The player's items in an open container whose player inventory starts at
+/// `inv_start`, numbered as mineflayer slots (9-44).
+pub(super) fn held_items_in_window(
     slots: &[azalea_inventory::ItemStack],
     inv_start: usize,
-    name: &str,
-) -> Option<usize> {
-    if inv_start >= slots.len() {
-        return None;
-    }
-    let name_lower = name.to_lowercase();
-    let name_norm = normalize_for_matching(name);
-    let tokens: Vec<&str> = name_norm.split_whitespace().collect();
-    // Phase 0: exact contains; 1: normalized contains; 2: all-tokens-present.
-    for phase in 0..3u8 {
-        for (i, slot) in slots.iter().enumerate().skip(inv_start) {
-            if slot.is_empty() {
-                continue;
-            }
-            let display = match get_item_display_name_from_slot(slot) {
-                Some(d) => d,
-                None => continue,
-            };
-            let hit = match phase {
-                0 => display.to_lowercase().contains(&name_lower),
-                1 => normalize_for_matching(&display).contains(&name_norm),
-                _ => {
-                    tokens.len() > 1 && {
-                        let dn = normalize_for_matching(&display);
-                        tokens.iter().all(|t| dn.contains(t))
-                    }
-                }
-            };
-            if hit {
-                return Some(i);
-            }
-        }
-    }
-    None
+) -> Vec<crate::listing_guard::HeldItem> {
+    slots
+        .iter()
+        .skip(inv_start)
+        .take(36)
+        .enumerate()
+        .filter(|(_, item)| !item.is_empty())
+        .map(|(i, item)| crate::listing_guard::HeldItem {
+            slot: i + 9,
+            name: get_item_display_name_from_slot(item),
+            uuid: item_uuid_from_slot(item),
+            count: item.count() as i64,
+        })
+        .collect()
 }
 
 pub(super) fn lore_contains_phrase(lore: &[String], needle: &str) -> bool {

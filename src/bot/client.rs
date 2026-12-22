@@ -3232,16 +3232,18 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 // timeout, and COFL re-requests it forever. Abort now and remember it.
                 state.auction_sell_aborted.store(true, Ordering::Relaxed);
                 let item = state.auction_item_name.read().clone();
-                match state.auction_item_id.read().as_deref() {
-                    Some(id) => {
+                let item_id = state.auction_item_id.read().clone();
+                match item_id.as_deref() {
+                    // A bare tag ("RUNE") would block every item of that kind.
+                    Some(id) if crate::listing_guard::is_item_uuid(id) => {
                         mark_unauctionable(id);
                         warn!(
                             "[Auction] ABORTING: Hypixel won't auction \"{}\" ({}) — skipping it until restart",
                             item, id
                         );
                     }
-                    None => warn!(
-                        "[Auction] ABORTING: Hypixel won't auction \"{}\" (no item id to remember)",
+                    _ => warn!(
+                        "[Auction] ABORTING: Hypixel won't auction \"{}\" (no item uuid to remember)",
                         item
                     ),
                 }
@@ -6904,60 +6906,16 @@ async fn handle_window_interaction(
                         // Run the SelectBIN logic inline.
                         info!("[Auction] Co-op AH: jumped straight to Create BIN Auction, handling as SelectBIN");
                         clear_auction_preview_slot(bot, state, window_id, &slots).await;
-                        let player_start = *menu.player_slots_range().start();
-                        let target_slot = if let Some(mj_slot) = item_slot_opt {
-                            if (9..=44).contains(&mj_slot) {
-                                let offset = (mj_slot as usize) - 9;
-                                let ws = player_start + offset;
-                                if ws < slots.len() && !slots[ws].is_empty() {
-                                    Some(ws)
-                                } else {
-                                    find_slot_by_name(&slots, &item_name)
-                                }
-                            } else {
-                                find_slot_by_name(&slots, &item_name)
-                            }
-                        } else {
-                            find_slot_by_name(&slots, &item_name)
-                        };
-                        // Safety: only ever click a real, non-empty PLAYER-inventory slot.
-                        // A name-search fallback can otherwise resolve to a GUI/control slot
-                        // or an emptied slot; clicking that to "sell" a non-item is an
-                        // impossible action Hypixel Watchdog flags. Invalid → fall through to
-                        // the abort branch below instead of clicking garbage.
-                        let target_slot = target_slot.filter(|&i| {
-                            i >= player_start && i < slots.len() && !slots[i].is_empty()
-                        });
-                        if let Some(i) = target_slot {
-                            if stack_price_mismatch(
-                                slots[i].count(),
-                                *state.auction_priced_count.read(),
-                            ) && !rescale_stacked_listing(state, &item_name, slots[i].count().max(0) as u32) {
-                                refuse_stacked_listing(
-                                    bot,
-                                    state,
-                                    window_id,
-                                    &item_name,
-                                    slots[i].count().max(0) as u32,
-                                );
-                                return;
-                            }
-                            info!("[Auction] Co-op AH: clicking item at slot {}", i);
-                            tokio::time::sleep(human_pause(200)).await;
-                            click_window_slot(bot, &state.last_window_id, window_id, i as i16)
-                                .await;
-                            tokio::time::sleep(human_pause(300)).await;
-                            info!("[Auction] Co-op AH: clicking slot 31 (price setter)");
-                            *state.auction_step.write() = AuctionStep::PriceSign;
-                            click_window_slot(bot, &state.last_window_id, window_id, 31).await;
-                        } else {
-                            warn!(
-                                "[Auction] Co-op AH: item \"{}\" not found, going idle",
-                                item_name
-                            );
-                            send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                        if !place_listing_item(bot, state, window_id, &item_name, item_slot_opt)
+                            .await
+                        {
+                            return;
                         }
+                        // Click slot 31 (price setter) — sign will open, handled in OpenSignEditor
+                        tokio::time::sleep(human_pause(300)).await;
+                        info!("[Auction] Co-op AH: clicking slot 31 (price setter)");
+                        *state.auction_step.write() = AuctionStep::PriceSign;
+                        click_window_slot(bot, &state.last_window_id, window_id, 31).await;
                     }
                 }
                 AuctionStep::ClickCreate => {
@@ -6974,67 +6932,16 @@ async fn handle_window_interaction(
                         info!("[Auction] ClickCreate: jumped straight to Create BIN Auction, handling as SelectBIN");
                         // Clear a stuck item in the auction preview slot (same guard as SelectBIN).
                         clear_auction_preview_slot(bot, state, window_id, &slots).await;
-                        let player_start = *menu.player_slots_range().start();
-                        let target_slot = if let Some(mj_slot) = item_slot_opt {
-                            if (9..=44).contains(&mj_slot) {
-                                let offset = (mj_slot as usize) - 9;
-                                let ws = player_start + offset;
-                                if ws < slots.len() && !slots[ws].is_empty() {
-                                    Some(ws)
-                                } else {
-                                    find_slot_by_name(&slots, &item_name)
-                                }
-                            } else {
-                                find_slot_by_name(&slots, &item_name)
-                            }
-                        } else {
-                            find_slot_by_name(&slots, &item_name)
-                        };
-                        // Safety: only ever click a real, non-empty PLAYER-inventory slot —
-                        // never a GUI/display slot or an empty slot (selling a non-item is an
-                        // impossible action Watchdog flags). But if the resolved slot is
-                        // rejected (e.g. a whole-window name search matched a GUI display
-                        // slot), fall back to searching ONLY the player inventory so a
-                        // legitimately-held item is still listed instead of aborting the sale.
-                        let target_slot = target_slot
-                            .filter(|&i| {
-                                i >= player_start && i < slots.len() && !slots[i].is_empty()
-                            })
-                            .or_else(|| {
-                                find_inventory_slot_by_name(&slots, player_start, &item_name)
-                            });
-                        if let Some(i) = target_slot {
-                            if stack_price_mismatch(
-                                slots[i].count(),
-                                *state.auction_priced_count.read(),
-                            ) && !rescale_stacked_listing(state, &item_name, slots[i].count().max(0) as u32) {
-                                refuse_stacked_listing(
-                                    bot,
-                                    state,
-                                    window_id,
-                                    &item_name,
-                                    slots[i].count().max(0) as u32,
-                                );
-                                return;
-                            }
-                            info!(
-                                "[Auction] ClickCreate→SelectBIN: clicking item at slot {}",
-                                i
-                            );
-                            tokio::time::sleep(human_pause(200)).await;
-                            click_window_slot(bot, &state.last_window_id, window_id, i as i16)
-                                .await;
-                            tokio::time::sleep(human_pause(300)).await;
-                            info!(
-                                "[Auction] ClickCreate→SelectBIN: clicking slot 31 (price setter)"
-                            );
-                            *state.auction_step.write() = AuctionStep::PriceSign;
-                            click_window_slot(bot, &state.last_window_id, window_id, 31).await;
-                        } else {
-                            warn!("[Auction] ClickCreate→SelectBIN: item \"{}\" not found, going idle", item_name);
-                            send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                        if !place_listing_item(bot, state, window_id, &item_name, item_slot_opt)
+                            .await
+                        {
+                            return;
                         }
+                        // Click slot 31 (price setter) — sign will open, handled in OpenSignEditor
+                        tokio::time::sleep(human_pause(300)).await;
+                        info!("[Auction] ClickCreate→SelectBIN: clicking slot 31 (price setter)");
+                        *state.auction_step.write() = AuctionStep::PriceSign;
+                        click_window_slot(bot, &state.last_window_id, window_id, 31).await;
                     }
                 }
                 AuctionStep::SelectBIN => {
@@ -7048,73 +6955,16 @@ async fn handle_window_interaction(
                         // have an item in the auction slot!".
                         clear_auction_preview_slot(bot, state, window_id, &slots).await;
 
-                        // Calculate inventory slot: mineflayer_slot - 9 + window_player_start
-                        let player_start = *menu.player_slots_range().start();
-                        let target_slot = if let Some(mj_slot) = item_slot_opt {
-                            // TypeScript: itemSlot = data.slot - bot.inventory.inventoryStart + sellWindow.inventoryStart
-                            // mineflayer inventoryStart = 9; slots 9-44 are player inventory (36 slots)
-                            if (9..=44).contains(&mj_slot) {
-                                let offset = (mj_slot as usize) - 9;
-                                let ws = player_start + offset;
-                                if ws < slots.len() && !slots[ws].is_empty() {
-                                    info!(
-                                        "[Auction] Using computed slot {} for item (mj_slot={})",
-                                        ws, mj_slot
-                                    );
-                                    Some(ws)
-                                } else {
-                                    info!("[Auction] Computed slot {} empty/invalid, falling back to name search", ws);
-                                    find_slot_by_name(&slots, &item_name)
-                                }
-                            } else {
-                                info!("[Auction] mj_slot {} out of expected range 9-44, falling back to name search", mj_slot);
-                                find_slot_by_name(&slots, &item_name)
-                            }
-                        } else {
-                            find_slot_by_name(&slots, &item_name)
-                        };
-
-                        // Safety: only ever click a real, non-empty PLAYER-inventory slot —
-                        // never a GUI/display slot or an empty slot (selling a non-item is an
-                        // impossible action Watchdog flags). But if the resolved slot is
-                        // rejected (e.g. a whole-window name search matched a GUI display
-                        // slot), fall back to searching ONLY the player inventory so a
-                        // legitimately-held item is still listed instead of aborting the sale.
-                        let target_slot = target_slot
-                            .filter(|&i| {
-                                i >= player_start && i < slots.len() && !slots[i].is_empty()
-                            })
-                            .or_else(|| {
-                                find_inventory_slot_by_name(&slots, player_start, &item_name)
-                            });
-                        if let Some(i) = target_slot {
-                            if stack_price_mismatch(
-                                slots[i].count(),
-                                *state.auction_priced_count.read(),
-                            ) && !rescale_stacked_listing(state, &item_name, slots[i].count().max(0) as u32) {
-                                refuse_stacked_listing(
-                                    bot,
-                                    state,
-                                    window_id,
-                                    &item_name,
-                                    slots[i].count().max(0) as u32,
-                                );
-                                return;
-                            }
-                            info!("[Auction] Clicking item at slot {}", i);
-                            tokio::time::sleep(human_pause(200)).await;
-                            click_window_slot(bot, &state.last_window_id, window_id, i as i16)
-                                .await;
-                            // Click slot 31 (price setter) — sign will open, handled in OpenSignEditor
-                            tokio::time::sleep(human_pause(300)).await;
-                            info!("[Auction] Clicking slot 31 (price setter)");
-                            *state.auction_step.write() = AuctionStep::PriceSign;
-                            click_window_slot(bot, &state.last_window_id, window_id, 31).await;
-                        } else {
-                            warn!("[Auction] Item \"{}\" not found in Create BIN Auction window, going idle", item_name);
-                            send_raw_close(bot, window_id, &state.handlers);
-                            *state.bot_state.write() = BotState::Idle;
+                        if !place_listing_item(bot, state, window_id, &item_name, item_slot_opt)
+                            .await
+                        {
+                            return;
                         }
+                        // Click slot 31 (price setter) — sign will open, handled in OpenSignEditor
+                        tokio::time::sleep(human_pause(300)).await;
+                        info!("[Auction] Clicking slot 31 (price setter)");
+                        *state.auction_step.write() = AuctionStep::PriceSign;
+                        click_window_slot(bot, &state.last_window_id, window_id, 31).await;
                     }
                 }
                 AuctionStep::SetDuration => {
@@ -11132,6 +10982,78 @@ async fn clear_auction_preview_slot(
     }
 }
 
+/// Click the item to list in a "Create BIN Auction" window, wherever it lies
+/// in the inventory now (`listing_guard::resolve_listing`). Returns false when
+/// nothing was clicked: the item isn't there for certain (window closed, bot
+/// idle), its stack can't be priced, or another window has opened meanwhile.
+async fn place_listing_item(
+    bot: &Client,
+    state: &BotClientState,
+    window_id: u8,
+    item_name: &str,
+    item_slot: Option<u64>,
+) -> bool {
+    let item_id = state.auction_item_id.read().clone();
+    tokio::time::sleep(human_pause(200)).await;
+    // Read the slots now, not when the window opened: an item just returned
+    // from the preview slot is only in the inventory now, sometimes a moment
+    // later still.
+    let mut found: Option<(usize, usize, i32)> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+        }
+        let current_window = *state.last_window_id.read();
+        if current_window != window_id {
+            warn!(
+                "[Auction] Window {} was replaced by {} before \"{}\" was placed — not clicking",
+                window_id, current_window, item_name
+            );
+            return false;
+        }
+        let Ok(menu) = bot.menu() else {
+            continue;
+        };
+        let player_start = *menu.player_slots_range().start();
+        let held = held_items_in_window(&menu.slots(), player_start);
+        found = crate::listing_guard::resolve_listing(
+            &held,
+            item_name,
+            item_slot,
+            item_id.as_deref(),
+        )
+        .map(|h| (h.slot, player_start + h.slot - 9, h.count as i32));
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((held_slot, window_slot, count)) = found else {
+        warn!(
+            "[Auction] NOT LISTING \"{}\": it isn't in the inventory (id {:?}, expected slot {:?}) — nothing clicked, going idle",
+            item_name, item_id, item_slot
+        );
+        send_raw_close(bot, window_id, &state.handlers);
+        *state.bot_state.write() = BotState::Idle;
+        return false;
+    };
+    if item_slot.is_some_and(|s| s != held_slot as u64) {
+        info!(
+            "[Auction] \"{}\" moved from slot {:?} to {} — listing it from there",
+            item_name, item_slot, held_slot
+        );
+    }
+    let priced_count = *state.auction_priced_count.read();
+    if stack_price_mismatch(count, priced_count)
+        && !rescale_stacked_listing(state, item_name, count.max(0) as u32)
+    {
+        refuse_stacked_listing(bot, state, window_id, item_name, count.max(0) as u32);
+        return false;
+    }
+    info!("[Auction] Clicking item at slot {}", window_slot);
+    click_window_slot(bot, &state.last_window_id, window_id, window_slot as i16).await;
+    true
+}
+
 /// Shared startup workflow: cancel old orders, claim sold items, then emit StartupComplete.
 /// Called from both the chat-based detection path and the 30-second watchdog.
 /// Matches TypeScript BAF.ts `runStartupWorkflow` all 4 steps.
@@ -11365,6 +11287,7 @@ fn emit_auction_cancelled(
         }
         *last = Some((key, std::time::Instant::now()));
     }
+    crate::listing_guard::note_cancelled(&item_name);
     info!(
         "[CancelAuction] Auction cancelled ({}): '{}' @ {} coins",
         source, item_name, starting_bid
