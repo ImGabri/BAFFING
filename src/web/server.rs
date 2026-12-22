@@ -182,11 +182,25 @@ struct LoginResponse {
 struct ProfitResponse {
     ah_points: Vec<(u64, i64)>,
     bz_points: Vec<(u64, i64)>,
+    /// Session AH profit, realised: collected coins (after the claim tax) minus
+    /// buy price and every listing fee.
     ah_total: i64,
     /// Session bazaar profit: the bazaar ledger's realised profit per sale
     /// (Hypixel's claim / instasell lines against the FIFO buy cost).
     bz_total: i64,
     uptime_seconds: u64,
+    /// Online seconds `ah_total` and `bz_total` cover. Less than
+    /// `uptime_seconds` when they started later; the rates use this.
+    profit_seconds: u64,
+    ah_per_hour: f64,
+    bz_per_hour: f64,
+    per_hour: f64,
+    /// Expected profit of AH items not sold yet. Not in `ah_total`.
+    ah_unrealised: i64,
+    /// Those items: count, cost, listing fees already paid.
+    ah_held: crate::ah_ledger::HeldSummary,
+    /// AH sales of this session, unknown-cost ones counted apart.
+    ah_ledger: crate::ah_ledger::SessionStats,
     /// Bazaar ledger counts since the bot process started.
     bz_ledger: crate::bazaar_ledger::SessionStats,
     /// Cost of the bazaar goods the ledger says are held (inventory + offers).
@@ -207,6 +221,8 @@ struct PublicProfitResponse {
     total: i64,
     per_hour: f64,
     uptime_seconds: u64,
+    /// Online seconds the totals cover (see `ProfitResponse`).
+    profit_seconds: u64,
     ah_points: Vec<(u64, i64)>,
     bz_points: Vec<(u64, i64)>,
 }
@@ -930,12 +946,7 @@ async fn index_page(State(s): State<WebSharedState>) -> Html<String> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
     let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
-    let hours = uptime as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
 
     let og_title = "Frikadellen BAF — Control Panel";
     let og_description = format!(
@@ -2599,12 +2610,22 @@ async fn download_latest_log() -> impl IntoResponse {
 
 async fn get_profit(State(s): State<WebSharedState>) -> Json<ProfitResponse> {
     let (ah_total, bz_total) = s.profit_tracker.totals();
+    let uptime_seconds = s.previous_session_secs + s.started_at.elapsed().as_secs();
+    let profit_seconds = s.profit_tracker.profit_seconds(uptime_seconds);
+    let ah_held = crate::ah_ledger::held_summary();
     Json(ProfitResponse {
         ah_points: s.profit_tracker.ah_points(),
         bz_points: s.profit_tracker.bz_points(),
         ah_total,
         bz_total,
-        uptime_seconds: s.previous_session_secs + s.started_at.elapsed().as_secs(),
+        uptime_seconds,
+        profit_seconds,
+        ah_per_hour: crate::profit::per_hour(ah_total, profit_seconds),
+        bz_per_hour: crate::profit::per_hour(bz_total, profit_seconds),
+        per_hour: crate::profit::per_hour(ah_total + bz_total, profit_seconds),
+        ah_unrealised: ah_held.expected_profit,
+        ah_held,
+        ah_ledger: crate::ah_ledger::session_stats(),
         bz_ledger: crate::bazaar_ledger::session_stats(),
         bz_held_cost: crate::bazaar_ledger::held_cost(),
     })
@@ -2617,18 +2638,14 @@ async fn get_profit_public(State(s): State<WebSharedState>) -> Json<PublicProfit
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
     let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
-    let hours = uptime as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
     Json(PublicProfitResponse {
         ah_total,
         bz_total,
         total,
         per_hour,
         uptime_seconds: uptime,
+        profit_seconds: s.profit_tracker.profit_seconds(uptime),
         ah_points: s.profit_tracker.ah_points(),
         bz_points: s.profit_tracker.bz_points(),
     })
@@ -2640,12 +2657,7 @@ async fn get_og_image(State(s): State<WebSharedState>) -> impl IntoResponse {
     let (ah_total, bz_total) = s.profit_tracker.totals();
     let total = ah_total + bz_total;
     let uptime = s.previous_session_secs + s.started_at.elapsed().as_secs();
-    let hours = uptime as f64 / 3600.0;
-    let per_hour = if hours > 0.0 {
-        total as f64 / hours
-    } else {
-        0.0
-    };
+    let per_hour = crate::profit::per_hour(total, s.profit_tracker.profit_seconds(uptime));
 
     let ah_pts = s.profit_tracker.ah_points();
     let bz_pts = s.profit_tracker.bz_points();

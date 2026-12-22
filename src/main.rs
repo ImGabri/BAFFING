@@ -1646,9 +1646,12 @@ async fn main() -> Result<()> {
         // "profit resets every ~30 min") over-corrected into profit that never
         // resets at all. `saved_at == 0` is a pre-`saved_at` file: carry it
         // rather than wipe totals on upgrade.
+        // A file from before the AH ledger holds the profit expected at purchase
+        // and a BZ total that started at an unknown uptime: both start at 0.
         let carry_profit = !switched_account
             && saved
                 .get(&ingame_name)
+                .filter(|e| e.ah_from_ledger)
                 .map(|e| {
                     e.saved_at == 0
                         || after_rest_break
@@ -1665,14 +1668,27 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        // Unsold items are kept in any case; their sales count for the session
+        // they are collected in.
+        let ah_realised = frikadellen_baf::ah_ledger::begin_session(carry_profit);
+        if ah_realised != 0 {
+            tracker.set_ah_total(ah_realised);
+            info!(
+                "[Profit] Restored AH profit from disk: {} coins",
+                ah_realised
+            );
+        }
+        // Uptime can be carried over without the profit: rates then count from
+        // here, not from the start of the uptime.
+        tracker.set_period_start(
+            saved
+                .get(&ingame_name)
+                .filter(|_| carry_profit)
+                .map_or(previous_session_secs, |e| {
+                    e.period_start_secs.min(previous_session_secs)
+                }),
+        );
         if let Some(entry) = saved.get(&ingame_name).filter(|_| carry_profit) {
-            if entry.ah_total != 0 {
-                tracker.set_ah_total(entry.ah_total);
-                info!(
-                    "[Profit] Restored AH profit from disk: {} coins",
-                    entry.ah_total
-                );
-            }
             if entry.bz_total != 0 && entry.bz_from_ledger {
                 tracker.set_bz_total(entry.bz_total);
                 info!(
@@ -2158,6 +2174,11 @@ async fn main() -> Result<()> {
                         );
                     }
 
+                    // AH ledger: realised profit when a sale is collected.
+                    if let Some(sale) = frikadellen_baf::ah_ledger::observe_chat_line(&clean) {
+                        report_ah_collect(&sale, &profit_tracker_events, &chat_tx_events);
+                    }
+
                     // Ban / security notice that arrived as a chat line (not a
                     // disconnect). Terminate the process exactly like the
                     // Disconnected ban path so a banned account stops immediately
@@ -2250,10 +2271,9 @@ async fn main() -> Result<()> {
                     }
 
                     if let Some(profit) = parse_cofl_profit_response(&clean) {
-                        // `/cofl profit` is the REALIZED total. The panel shows
-                        // THEORETICAL AH profit (accumulated at purchase), so this
-                        // must NOT overwrite the theoretical total. It is kept
-                        // alongside it and reported as its own figure in the
+                        // Coflnet's own total, for its own time window. The
+                        // session total is the AH ledger's realised profit, so
+                        // this is kept alongside it as a cross-check in the
                         // periodic profit summary webhook.
                         profit_tracker_events.set_realized_ah_total(profit);
                         tracing::info!(
@@ -2844,14 +2864,9 @@ async fn main() -> Result<()> {
                         // the public cool-flips channel — both are public feeds.
                         config_for_events.share_legendary_flips,
                     );
-                    // Accumulate THEORETICAL AH profit at purchase time (target −
-                    // price − AH fee), i.e. what you'd net if it sold at the COFL
-                    // target. The panel/terminal/webhook show this instead of the
-                    // realized `/cofl profit` figure, matching the backend's
-                    // theoretical profit definition.
-                    if let Some(p) = opt_profit {
-                        profit_tracker_events.record_ah_profit(p);
-                    }
+                    // Keep the buy price for the realised profit, booked when the
+                    // sale is collected. Nothing is added to the total here.
+                    frikadellen_baf::ah_ledger::record_buy(&item_name, price, opt_target);
                     // Print colorful purchase announcement (item rarity shown via color code)
                     let profit_str = opt_profit
                         .map(|p| {
@@ -3063,9 +3078,14 @@ async fn main() -> Result<()> {
                             }
                         }
                     };
-                    // NOTE: AH profit is now accumulated as THEORETICAL at purchase
-                    // time (see ItemPurchased), so we no longer add realized profit
-                    // here — doing so would double-count each flip.
+                    // The AH ledger knows the claim tax and relist fees too. This is
+                    // the figure for the messages below; the session total gets it
+                    // once the coins are collected (see report_ah_collect).
+                    let (opt_profit, opt_buy_price) =
+                        match frikadellen_baf::ah_ledger::preview_sale(&item_name, price) {
+                            Some((profit, cost)) => (Some(profit), Some(cost)),
+                            None => (opt_profit, opt_buy_price),
+                        };
                     backend_handle_events.report_event(
                         "sell",
                         &ingame_name_for_events,
@@ -3236,6 +3256,8 @@ async fn main() -> Result<()> {
                         None,
                         false,
                     );
+                    // Listing fee, relists included.
+                    frikadellen_baf::ah_ledger::record_listing(&item_name, starting_bid);
                     // Reset the idle-inventory timer so the 30-minute failsafe doesn't fire
                     // while items are being actively listed.
                     *last_auction_listed_at_events.lock().unwrap() = Instant::now();
@@ -7239,7 +7261,7 @@ async fn main() -> Result<()> {
 
                 // Refresh Coflnet's REALIZED total before reporting. It is
                 // otherwise only requested after a sale, so a quiet half-hour
-                // would report a stale number next to live theoretical totals.
+                // would report a stale number next to live totals.
                 // Finder-primary setups have no Coflnet to ask, so the realized
                 // field is simply omitted there.
                 if !ws_client_summary.is_finder() {
@@ -7269,6 +7291,7 @@ async fn main() -> Result<()> {
                     bz,
                     realized,
                     uptime,
+                    profit_tracker_webhook.profit_seconds(uptime),
                     &webhook_url,
                 )
                 .await;
