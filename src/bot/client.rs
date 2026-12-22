@@ -2807,7 +2807,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
         tokio::spawn(async move {
             let run = std::panic::AssertUnwindSafe(command_processor(command_bot, command_state));
             if let Err(e) = futures::FutureExt::catch_unwind(run).await {
-                error!("[CommandProcessor] Died: {}", crate::utils::panic_text(&*e));
+                error!("[CommandProcessor] Task panicked: {}", crate::utils::panic_text(&*e));
                 drop(e);
                 crate::utils::exit_after_panic(std::time::Duration::from_millis(mono_ms())).await;
             }
@@ -4424,7 +4424,7 @@ async fn command_processor(bot: Client, state: BotClientState) {
                 let outcome = futures::FutureExt::catch_unwind(run).await;
                 if let Err(e) = outcome {
                     error!(
-                        "[CommandProcessor] Panic in {:?}, command dropped: {}",
+                        "[CommandProcessor] {:?} panicked, command dropped: {}",
                         cmd.command_type,
                         crate::utils::panic_text(&*e)
                     );
@@ -4436,6 +4436,7 @@ async fn command_processor(bot: Client, state: BotClientState) {
                     state
                         .grace_period_spam_active
                         .store(false, Ordering::Relaxed);
+                    state.bed_timing_active.store(false, Ordering::Relaxed);
                     order_click_done();
                     *state.manage_orders_deadline.write() = None;
                     *state.bot_state.write() = BotState::Idle;
