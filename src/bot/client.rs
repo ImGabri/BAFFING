@@ -505,6 +505,22 @@ pub fn mark_unauctionable(item_id: &str) -> bool {
     UNAUCTIONABLE_ITEM_IDS.lock().insert(item_id.to_string())
 }
 
+/// Item UUIDs whose listing once showed another price than ours.
+static WRONG_PRICE_ITEM_IDS: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+/// A listing of this item was stopped over a wrong price: the first time it may
+/// be tried again (a slow window), the second time it is skipped like a refused
+/// item. True when it is skipped from now on.
+fn note_wrong_price(item_id: &str) -> bool {
+    let first = WRONG_PRICE_ITEM_IDS.lock().insert(item_id.to_string());
+    if !first {
+        mark_unauctionable(item_id);
+    }
+    !first
+}
+
 /// True when Hypixel already refused to auction this item UUID.
 pub fn is_unauctionable(item_id: &str) -> bool {
     UNAUCTIONABLE_ITEM_IDS.lock().contains(item_id)
@@ -7347,17 +7363,31 @@ async fn handle_window_interaction(
                             // Stay in Selling state so the retry task can re-open /ah
                             return;
                         }
-                        // Log only for now: the wording is not confirmed yet, and a
-                        // misread price must not stop every listing.
+                        // 39 of 39 listings were read right (2026-12-23), so another
+                        // price stops the listing. A price that can't be read does not.
                         let wanted = *state.auction_starting_bid.read();
                         match shown_listing_price(&slots) {
                             Some(shown) if shown == wanted => {
                                 info!("[Auction] Price check: window shows {} coins, as wanted", shown)
                             }
-                            Some(shown) => warn!(
-                                "[Auction] PRICE CHECK MISMATCH: \"{}\" shows {} coins, wanted {}",
-                                item_name, shown, wanted
-                            ),
+                            Some(shown) => {
+                                let id = state.auction_item_id.read().clone();
+                                let skipped = id
+                                    .as_deref()
+                                    .filter(|id| crate::listing_guard::is_item_uuid(id))
+                                    .is_some_and(note_wrong_price);
+                                warn!(
+                                    "[Auction] PRICE CHECK MISMATCH: \"{}\" shows {} coins, wanted {} — not listing it{}",
+                                    item_name,
+                                    shown,
+                                    wanted,
+                                    if skipped { ", skipping it until restart" } else { "" }
+                                );
+                                state.auction_sell_aborted.store(true, Ordering::Relaxed);
+                                send_raw_close(bot, window_id, &state.handlers);
+                                *state.bot_state.write() = BotState::Idle;
+                                return;
+                            }
                             None => info!(
                                 "[Auction] Price check: no price found; slot 31 {:?} / slot 29 {:?}",
                                 slots.get(31).map(|i| (get_item_display_name_from_slot(i), get_item_lore_from_slot(i))),
@@ -11815,6 +11845,15 @@ mod unauctionable_tests {
         assert!(!refuses_listing(
             "You may only use this command after 4s on the server!"
         ));
+    }
+
+    #[test]
+    fn a_second_wrong_price_skips_the_item() {
+        let id = "test-wrong-price-5a6b7c8d";
+        assert!(!super::note_wrong_price(id), "first time: may be tried again");
+        assert!(!is_unauctionable(id));
+        assert!(super::note_wrong_price(id));
+        assert!(is_unauctionable(id));
     }
 
     #[test]
