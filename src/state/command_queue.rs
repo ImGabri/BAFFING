@@ -122,7 +122,7 @@ impl CommandQueue {
 
         // Enforce maximum queue size by removing low-priority droppable
         // commands from the back.  Important commands (sell offers, AH
-        // listings, ManageOrders) are never dropped.
+        // listings and cancels, purchase claims, ManageOrders) are never dropped.
         while queue.len() > MAX_QUEUE_SIZE {
             // Find the last droppable (non-essential) command
             if let Some(drop_idx) = queue.iter().rposition(|c| {
@@ -132,6 +132,11 @@ impl CommandQueue {
                         | CommandType::SellToAuction { .. }
                         | CommandType::ManageOrders { .. }
                         | CommandType::PurchaseAuction { .. }
+                        // The panel has already answered "queued" for a cancel,
+                        // and an unclaimed purchase is stock that isn't listed
+                        // (both were dropped on 12-24).
+                        | CommandType::CancelAuction { .. }
+                        | CommandType::ClaimPurchasedItem
                 )
             }) {
                 let dropped = queue.remove(drop_idx).unwrap();
@@ -529,6 +534,26 @@ mod tests {
         assert!(q.contains_command_id(&id));
         assert_eq!(names(&q), vec!["flip", "claiming sold item"]);
         assert!(q.critical_queued());
+    }
+
+    #[test]
+    fn a_full_queue_keeps_cancels_and_purchase_claims() {
+        let q = CommandQueue::new();
+        q.enqueue(
+            CommandType::CancelAuction { item_name: "Squid".into(), starting_bid: 34_300_000 },
+            CommandPriority::Critical,
+            false,
+        );
+        q.enqueue(CommandType::ClaimPurchasedItem, CommandPriority::Normal, false);
+        for _ in 0..MAX_QUEUE_SIZE {
+            q.enqueue(dummy_manage_orders(), CommandPriority::High, false);
+        }
+        // Over the limit only a droppable command goes.
+        q.enqueue(dummy_bazaar_buy(), CommandPriority::Normal, true);
+        let left = q.queue.read();
+        assert!(left.iter().any(|c| matches!(c.command_type, CommandType::CancelAuction { .. })));
+        assert!(left.iter().any(|c| matches!(c.command_type, CommandType::ClaimPurchasedItem)));
+        assert!(!left.iter().any(|c| matches!(c.command_type, CommandType::BazaarBuyOrder { .. })));
     }
 
     #[test]
