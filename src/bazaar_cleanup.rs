@@ -48,6 +48,9 @@ const EPS: f64 = 0.05;
 /// [`INSTASELL_GUARD_LOSS`] coins doing so (thin or manipulated books).
 const INSTASELL_GUARD_RATIO: f64 = 0.5;
 const INSTASELL_GUARD_LOSS: f64 = 2_000_000.0;
+/// The same for the forced instasell of a full inventory ([`forced_instasell_ok`]).
+const FORCED_INSTASELL_RATIO: f64 = 0.75;
+const FORCED_INSTASELL_LOSS: f64 = 300_000.0;
 
 /// Set from the config (`startup_bazaar_cleanup`) at startup and on reload.
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -383,33 +386,38 @@ pub fn bazaar_items_in_inventory(
     };
     let mut merged: Vec<InvItem> = Vec::new();
     for slot in slots.iter().skip(9).take(36) {
-        let (Some(tag), Some(count)) = (
-            slot.get("tag").and_then(|t| t.as_str()),
+        let (Some((tag, name)), Some(count)) = (
+            good_in_slot(slot, crate::bazaar_market::display_name),
             slot.get("count").and_then(|c| c.as_u64()),
         ) else {
             continue;
         };
-        if !quotes.contains_key(tag) {
-            continue;
-        }
-        let name = slot
-            .get("displayName")
-            .and_then(|n| n.as_str())
-            .map(|n| norm_display(n))
-            .unwrap_or_default();
-        if crate::bazaar_pricing::never_sell(&name, Some(tag)) {
+        if !quotes.contains_key(&tag) || crate::bazaar_pricing::never_sell(&name, Some(&tag)) {
             continue;
         }
         match merged.iter_mut().find(|i| i.tag == tag) {
             Some(i) => i.count += count,
-            None => merged.push(InvItem {
-                tag: tag.to_string(),
-                name,
-                count,
-            }),
+            None => merged.push(InvItem { tag, name, count }),
         }
     }
     merged
+}
+
+/// Bazaar ID and bazaar name of the goods in an inventory slot. Every book is
+/// called "Enchanted Book" there; `book_name` knows the bazaar's name by ID
+/// (until 2026-12-26 books were skipped here, and one without a sell tip from
+/// Coflnet stayed in the inventory).
+fn good_in_slot(
+    slot: &serde_json::Value,
+    book_name: impl Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    let id = bazaar_id_of_slot(slot)?;
+    let name = if id.starts_with("ENCHANTMENT_") {
+        book_name(&id)?
+    } else {
+        norm_display(slot.get("displayName").and_then(|n| n.as_str()).unwrap_or_default())
+    };
+    Some((id, name))
 }
 
 /// Display name without colour codes, original case (for the /bz search).
@@ -495,6 +503,127 @@ pub fn bazaar_stack_count(inventory_json: &str, is_product: impl Fn(&str) -> boo
         .unwrap_or(0)
 }
 
+/// Free inventory slots (9..=44) in the inventory JSON, None when unreadable.
+pub fn free_inventory_slots(inventory_json: &str) -> Option<usize> {
+    let v: serde_json::Value = serde_json::from_str(inventory_json).ok()?;
+    let slots = v.get("slots")?.as_array()?;
+    Some(slots.iter().skip(9).take(36).filter(|s| s.is_null()).count())
+}
+
+/// Goods lying in two or more slots with one unit each don't stack (the game
+/// tops stacks up first). Hypixel's item list doesn't mark most of them.
+fn learn_unstackable(inventory_json: &str, is_product: impl Fn(&str) -> bool) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(inventory_json) else { return };
+    let Some(slots) = v.get("slots").and_then(|s| s.as_array()) else { return };
+    // tag -> slots it lies in, most units in one of them
+    let mut seen: HashMap<&str, (usize, u64)> = HashMap::new();
+    for slot in slots.iter().skip(9).take(36) {
+        let Some(tag) = slot.get("tag").and_then(|t| t.as_str()) else { continue };
+        let count = slot.get("count").and_then(|c| c.as_u64()).unwrap_or(1);
+        let e = seen.entry(tag).or_default();
+        *e = (e.0 + 1, e.1.max(count));
+    }
+    for (tag, (slots, most)) in seen {
+        if slots >= 2 && most == 1 && is_product(tag) && crate::utils::note_unstackable(tag) {
+            info!("[BzInventory] {} doesn't stack: its buy orders are capped to the free slots", tag);
+        }
+    }
+}
+
+/// Slots that stay free when a sell offer is cancelled and its goods come back.
+const REFUND_RESERVE: u64 = 3;
+
+/// Free slots a sell offer's goods need to come back when it is cancelled.
+pub fn refund_needs(name: &str, tag: Option<&str>, units: u64) -> u64 {
+    let slots = if crate::utils::is_unstackable_item(name, tag) {
+        units
+    } else {
+        units.div_ceil(64)
+    };
+    slots + REFUND_RESERVE
+}
+
+/// Whether the goods of a cancelled sell offer fit back into the inventory.
+/// What doesn't fit goes to the game's stash: on 2026-12-25 13:14 the login
+/// cleanup cancelled nine offers in a row, and 317 units ended up there.
+fn refund_fits(inventory_json: &str, name: &str, tag: &str, units: u64) -> bool {
+    free_inventory_slots(inventory_json)
+        .is_none_or(|free| refund_needs(name, Some(tag), units) <= free as u64)
+}
+
+fn book_enchantments(slot: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    let data = slot.get("nbt")?.get("minecraft:custom_data")?;
+    data.get("ExtraAttributes").unwrap_or(data).get("enchantments")?.as_object()
+}
+
+/// The bazaar ID of the goods in an inventory slot. An enchanted book carries
+/// only its enchantment in the item data; None for a book with several.
+fn bazaar_id_of_slot(slot: &serde_json::Value) -> Option<String> {
+    let tag = slot.get("tag")?.as_str()?;
+    if tag != "ENCHANTED_BOOK" {
+        return Some(tag.to_string());
+    }
+    let enchants = book_enchantments(slot)?;
+    let (name, level) = enchants.iter().next()?;
+    (enchants.len() == 1)
+        .then(|| format!("ENCHANTMENT_{}_{}", name.to_uppercase(), level.as_u64().unwrap_or(0)))
+}
+
+/// [`forced_instasell_ok`] at the live prices; refused while there are none.
+pub fn forced_instasell_ok_now(inventory_json: &str) -> Result<(), String> {
+    use crate::bazaar_market::{age, quote_by_tag};
+    if age().is_none_or(|a| a > Duration::from_secs(300)) {
+        return Err("no current bazaar prices".into());
+    }
+    forced_instasell_ok(inventory_json, |tag| {
+        quote_by_tag(tag).map(|q| Quote { best_bid: q.best_bid, best_ask: q.best_ask })
+    })
+}
+
+/// Whether the last resort against a full inventory, "Sell Inventory Now", may
+/// go out. The button sells every bazaar good in the inventory to the best buy
+/// order, so a single good far below its offers, or a book that can't be read,
+/// forbids it. `quote` knows every product of the bazaar: what it doesn't know,
+/// and a book with several enchantments, the button leaves alone.
+fn forced_instasell_ok(
+    inventory_json: &str,
+    quote: impl Fn(&str) -> Option<Quote>,
+) -> Result<(), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(inventory_json).map_err(|e| format!("inventory unreadable: {e}"))?;
+    let slots = v
+        .get("slots")
+        .and_then(|s| s.as_array())
+        .ok_or("inventory unreadable")?;
+    let mut units: HashMap<String, u64> = HashMap::new();
+    for slot in slots.iter().skip(9).take(36).filter(|s| !s.is_null()) {
+        let count = slot.get("count").and_then(|c| c.as_u64()).unwrap_or(1).max(1);
+        match bazaar_id_of_slot(slot) {
+            Some(id) => *units.entry(id).or_default() += count,
+            None if slot.get("tag").is_some_and(|t| t == "ENCHANTED_BOOK")
+                && book_enchantments(slot).is_none_or(|e| e.is_empty()) =>
+            {
+                return Err("an enchanted book that can't be read".into());
+            }
+            None => {}
+        }
+    }
+    if !units.keys().any(|id| quote(id).is_some()) {
+        return Err("it holds no bazaar goods".into());
+    }
+    for (id, count) in units {
+        let Some(q) = quote(&id) else { continue };
+        let loss = (q.best_ask - q.best_bid).max(0.0) * count as f64;
+        if q.best_bid < FORCED_INSTASELL_RATIO * q.best_ask && loss > FORCED_INSTASELL_LOSS {
+            return Err(format!(
+                "{id} x{count} would go at {:.1} against offers at {:.1}",
+                q.best_bid, q.best_ask
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Inventory slots (9..=44) holding bazaar products the bot bought: a slot
 /// counts only while the units of its item counted so far are below what the
 /// ledger holds (`held_units`, by display name; bought by the bot and not yet
@@ -515,20 +644,17 @@ pub fn bot_stack_count(
     let mut left: HashMap<String, u64> = HashMap::new();
     let mut stacks = 0;
     for slot in slots.iter().skip(9).take(36) {
-        let (Some(tag), Some(name)) = (
-            slot.get("tag").and_then(|t| t.as_str()),
-            slot.get("displayName").and_then(|n| n.as_str()),
-        ) else {
+        let Some((tag, name)) = good_in_slot(slot, crate::bazaar_market::display_name) else {
             continue;
         };
-        if !is_product(tag) {
+        if !is_product(&tag) {
             continue;
         }
-        let key = crate::bazaar_ledger::item_key(name);
+        let key = crate::bazaar_ledger::item_key(&name);
         if key.is_empty() {
             continue;
         }
-        let units = left.entry(key).or_insert_with(|| held_units(name));
+        let units = left.entry(key).or_insert_with(|| held_units(&name));
         if *units == 0 {
             continue;
         }
@@ -710,6 +836,10 @@ const SELLS_ITSELF_TURNOVER: f64 = 10_000_000.0;
 /// The same at the stack cap ([`MAX_INVENTORY_STACKS`]): Coflnet normally
 /// recommends the sell within a minute, so 2 minutes still leaves it first go.
 const LIST_AFTER_AT_CAP: Duration = Duration::from_secs(120);
+/// The same with too little room for new bazaar buys: 31 Fuming Potato Books,
+/// claimed in one go, fill the inventory. Coflnet's recommendation came 12-40 s
+/// after the claim (2026-12-25).
+const LIST_AFTER_NO_ROOM: Duration = Duration::from_secs(45);
 
 /// Keep bazaar leftovers out of the inventory without instaselling: a bazaar
 /// stack that has sat in the inventory for 4 minutes (2 at the stack cap)
@@ -742,6 +872,7 @@ pub async fn inventory_lister(
             continue;
         }
         let Some(inv) = inventory() else { continue };
+        learn_unstackable(&inv, |t| crate::bazaar_market::quote_by_tag(t).is_some());
         let quotes: HashMap<String, Quote> = {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&inv) else { continue };
             let tags: Vec<String> = v
@@ -751,7 +882,7 @@ pub async fn inventory_lister(
                     a.iter()
                         .enumerate()
                         .filter(|(i, _)| (9..=44).contains(i))
-                        .filter_map(|(_, x)| x.get("tag").and_then(|t| t.as_str()).map(str::to_string))
+                        .filter_map(|(_, x)| bazaar_id_of_slot(x))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -789,13 +920,21 @@ pub async fn inventory_lister(
             }
         }
         let at_cap = at_stack_cap(Some(&inv)).is_some();
-        if !at_cap && last_listed.elapsed() < Duration::from_secs(60) {
+        let no_room = free_inventory_slots(&inv)
+            .is_some_and(|f| f < usize::from(crate::bazaar_tracker::BAZAAR_BUY_MIN_FREE_SLOTS));
+        if !at_cap && !no_room && last_listed.elapsed() < Duration::from_secs(60) {
             continue;
         }
         if in_ah_window() || !idle() || !queue.is_empty() || free_order_slots() == 0 {
             continue;
         }
-        let wait = if at_cap { LIST_AFTER_AT_CAP } else { LIST_AFTER };
+        let wait = if no_room {
+            LIST_AFTER_NO_ROOM
+        } else if at_cap {
+            LIST_AFTER_AT_CAP
+        } else {
+            LIST_AFTER
+        };
         let due = items
             .iter()
             .filter(|i| first_seen.get(&i.tag).is_some_and(|t| t.elapsed() >= wait))
@@ -821,7 +960,11 @@ pub async fn inventory_lister(
             it.name.trim(),
             it.count,
             first_seen.get(&it.tag).map(|t| t.elapsed().as_secs() / 60).unwrap_or(0),
-            if at_cap { " (bazaar stack cap reached)" } else { "" },
+            match (no_room, at_cap) {
+                (true, _) => " (little room left)",
+                (_, true) => " (bazaar stack cap reached)",
+                _ => "",
+            },
             price,
             note,
             if no_exit { " (BUYs of it blocked 24 h)" } else { "" }
@@ -1049,6 +1192,13 @@ async fn run_inner(
             debug!("[BzCleanup] {} is undercut but already at its floor — keeping it", name);
             continue;
         }
+        if !is_buy && inventory().is_some_and(|inv| !refund_fits(&inv, name, &tag, *amount)) {
+            info!(
+                "[BzCleanup] Keeping the undercut sell offer {} x{}: no room in the inventory to take it back",
+                name, amount
+            );
+            continue;
+        }
         let best = if *is_buy { q.best_bid } else { q.best_ask };
         info!(
             "[BzCleanup] Cancelling {} {} x{} @ {:.1} — best is now {:.1}",
@@ -1070,6 +1220,11 @@ async fn run_inner(
         }
         if ok {
             cancelled += 1;
+            if !is_buy {
+                // The goods arrive up to a moment after the chat line; the room
+                // check of the next offer must count them.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         } else {
             warn!("[BzCleanup] {} was not cancelled (no confirmation from Hypixel)", name);
         }
@@ -1196,6 +1351,113 @@ mod tests {
         assert_eq!(buys.len(), 1);
         assert_eq!(buys[0].0, "Kismet Feather");
         assert!(open_buys(&None).is_empty());
+    }
+
+    /// An inventory with `(slot, tag, count)` in it; 36 slots, 9..=44.
+    fn inventory_of(slots: &[(usize, &str, u64)]) -> String {
+        let mut v = vec![serde_json::Value::Null; 46];
+        for (i, tag, count) in slots {
+            v[*i] = serde_json::json!({"tag": tag, "displayName": tag, "count": count});
+        }
+        serde_json::json!({ "slots": v }).to_string()
+    }
+
+    #[test]
+    fn a_cancelled_offer_must_fit_back() {
+        let books: Vec<_> = (9..40).map(|i| (i, "FUMING_POTATO_BOOK", 1)).collect();
+        let full = inventory_of(&books); // 31 of 36 slots
+        assert_eq!(free_inventory_slots(&full), Some(5));
+        assert!(refund_fits(&full, "Glacite Jewel", "GLACITE_JEWEL", 128));
+        assert!(!refund_fits(&full, "Glacite Jewel", "GLACITE_JEWEL", 129));
+        // One slot per book.
+        assert!(refund_fits(&full, "Fuming Potato Book", "FUMING_POTATO_BOOK", 2));
+        assert!(!refund_fits(&full, "Fuming Potato Book", "FUMING_POTATO_BOOK", 3));
+        assert!(!refund_fits(&full, "Swarm I", "ENCHANTMENT_SWARM_1", 13));
+        // An unreadable inventory changes nothing.
+        assert!(refund_fits("", "Glacite Jewel", "GLACITE_JEWEL", 640));
+    }
+
+    #[test]
+    fn goods_lying_one_per_slot_do_not_stack() {
+        let tag = "TEST_GOOD_ONE_PER_SLOT";
+        assert!(!crate::utils::is_unstackable_item("x", Some(tag)));
+        let stacked = "TEST_GOOD_STACKED";
+        let product = |t: &str| t != "TEST_TALISMAN";
+        learn_unstackable(&inventory_of(&[(9, tag, 1), (12, stacked, 64)]), product);
+        assert!(!crate::utils::is_unstackable_item("x", Some(tag)), "one unit says nothing");
+        let inv = inventory_of(&[
+            (9, tag, 1),
+            (10, tag, 1),
+            (12, stacked, 64),
+            (13, stacked, 1),
+            (14, "TEST_TALISMAN", 1),
+            (15, "TEST_TALISMAN", 1),
+        ]);
+        learn_unstackable(&inv, product);
+        assert!(crate::utils::is_unstackable_item("x", Some(tag)));
+        assert!(!crate::utils::is_unstackable_item("x", Some(stacked)));
+        assert!(!crate::utils::is_unstackable_item("x", Some("TEST_TALISMAN")), "not a bazaar good");
+    }
+
+    #[test]
+    fn a_book_goes_by_its_bazaar_name() {
+        let book = serde_json::json!({
+            "tag": "ENCHANTED_BOOK", "displayName": "§fEnchanted Book", "count": 1,
+            "nbt": {"minecraft:custom_data": {"id": "ENCHANTED_BOOK", "enchantments": {"ultimate_swarm": 1}}}
+        });
+        let names = |id: &str| (id == "ENCHANTMENT_ULTIMATE_SWARM_1").then(|| "Swarm I".to_string());
+        assert_eq!(
+            good_in_slot(&book, names),
+            Some(("ENCHANTMENT_ULTIMATE_SWARM_1".into(), "Swarm I".into()))
+        );
+        assert_eq!(good_in_slot(&book, |_| None), None, "no name, no offer");
+        let gem = serde_json::json!({"tag": "FINE_RUBY_GEM", "displayName": "§9Fine Ruby Gemstone", "count": 5});
+        assert_eq!(
+            good_in_slot(&gem, names),
+            Some(("FINE_RUBY_GEM".into(), "Fine Ruby Gemstone".into()))
+        );
+        assert_eq!(good_in_slot(&serde_json::Value::Null, names), None);
+    }
+
+    #[test]
+    fn a_full_inventory_is_not_dumped_at_any_price() {
+        let quote = |id: &str| {
+            let (best_bid, best_ask) = match id {
+                "FUMING_POTATO_BOOK" => (1_338_967.0, 1_377_496.0),
+                "THIN_GOOD" => (400_000.0, 1_000_000.0),
+                "ENCHANTMENT_BLAST_PROTECTION_6" => (0.1, 87.5),
+                "ENCHANTMENT_FEATHER_FALLING_10" => (900_000.0, 2_500_000.0),
+                _ => return None,
+            };
+            Some(Quote { best_bid, best_ask })
+        };
+        let books: Vec<_> = (9..40).map(|i| (i, "FUMING_POTATO_BOOK", 1)).collect();
+        assert_eq!(forced_instasell_ok(&inventory_of(&books), quote), Ok(()));
+        // Not on the bazaar: the button leaves it alone, and alone it is no use.
+        assert_eq!(
+            forced_instasell_ok(&inventory_of(&[(9, "HYPERION", 1), (10, "FUMING_POTATO_BOOK", 1)]), quote),
+            Ok(())
+        );
+        assert!(forced_instasell_ok(&inventory_of(&[(9, "HYPERION", 1)]), quote).is_err());
+        assert!(forced_instasell_ok(&inventory_of(&[(9, "THIN_GOOD", 1)]), quote).is_err());
+        assert!(forced_instasell_ok("", quote).is_err());
+
+        let book = |enchants: serde_json::Value| {
+            let mut v = vec![serde_json::Value::Null; 46];
+            v[19] = serde_json::json!({"tag": "FUMING_POTATO_BOOK", "displayName": "x", "count": 1});
+            v[20] = serde_json::json!({
+                "tag": "ENCHANTED_BOOK", "displayName": "Enchanted Book", "count": 1,
+                "nbt": {"minecraft:custom_data": {"id": "ENCHANTED_BOOK", "enchantments": enchants}}
+            });
+            serde_json::json!({ "slots": v }).to_string()
+        };
+        // Junk may go, a good book not. What the bazaar doesn't trade stays anyway.
+        let check = |e| forced_instasell_ok(&book(e), quote);
+        assert_eq!(check(serde_json::json!({"blast_protection": 6})), Ok(()));
+        assert!(check(serde_json::json!({"feather_falling": 10})).unwrap_err().contains("FEATHER_FALLING_10"));
+        assert_eq!(check(serde_json::json!({"sharpness": 7})), Ok(()));
+        assert_eq!(check(serde_json::json!({"sharpness": 5, "smite": 5})), Ok(()));
+        assert!(check(serde_json::json!({})).unwrap_err().contains("can't be read"));
     }
 
     #[test]

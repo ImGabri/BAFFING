@@ -369,11 +369,20 @@ fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) 
     )
 }
 
+/// Most units of a good that doesn't stack in one order. A lot of 31 filled the
+/// inventory, could not be taken back to lower its price, and was too big to
+/// come out of the stash again.
+const MAX_UNSTACKABLE_LOT: u64 = 24;
+
 /// Most units a bazaar buy may have. Each unstackable unit takes a slot, and 2
 /// stay free for AH work. The gate raises Coflnet's amounts to a share of the
 /// volume; an own pick was sized on both sides of the book and is never raised.
 fn buy_unit_cap(unstackable: bool, empty_slots: u8, own_pick: Option<u64>) -> u64 {
-    let room = if unstackable { u64::from(empty_slots).saturating_sub(2) } else { 128 };
+    let room = if unstackable {
+        u64::from(empty_slots).saturating_sub(2).min(MAX_UNSTACKABLE_LOT)
+    } else {
+        128
+    };
     own_pick.map_or(room, |amount| room.min(amount))
 }
 
@@ -383,7 +392,6 @@ fn gate_bazaar_buy(
     rec: &frikadellen_baf::types::BazaarFlipRecommendation,
     tracker: &frikadellen_baf::bazaar_tracker::BazaarOrderTracker,
     empty_slots: u8,
-    unstackable: bool,
     inventory_json: Option<String>,
     cfg: &frikadellen_baf::bazaar_gates::BuyGateConfig,
 ) -> Option<(f64, u64)> {
@@ -432,6 +440,7 @@ fn gate_bazaar_buy(
     };
     let median = resolved_tag.as_deref().and_then(market::median_mid_24h);
     let median_spread = resolved_tag.as_deref().and_then(market::median_spread_24h);
+    let unstackable = frikadellen_baf::utils::is_unstackable_item(name, resolved_tag.as_deref());
     let max_units = buy_unit_cap(unstackable, empty_slots, rec.own_pick.then_some(amount));
     if max_units == 0 {
         info!("[BzGate] Not buying {}: no inventory room for unstackable units", name.trim());
@@ -2706,6 +2715,26 @@ async fn main() -> Result<()> {
                             ));
                         }
                     }
+                    // Goods the game put into the stash come back once they fit
+                    // (spawned once).
+                    {
+                        static STASH_STARTED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !STASH_STARTED.swap(true, Ordering::Relaxed) {
+                            let bot_inv = bot_client_clone.clone();
+                            let bot_idle = bot_client_clone.clone();
+                            let bot_win = bot_client_clone.clone();
+                            tokio::spawn(frikadellen_baf::stash::collector(
+                                command_queue_clone.clone(),
+                                move || bot_inv.get_cached_inventory_json(),
+                                move || {
+                                    bot_idle.state().allows_commands()
+                                        && !bot_idle.is_startup_in_progress()
+                                },
+                                move || bot_win.bazaar_flips_paused.load(Ordering::Relaxed),
+                            ));
+                        }
+                    }
                     // Sell offers that wait for a free order slot or for the
                     // rest of their lot (spawned once).
                     {
@@ -4129,14 +4158,8 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
-                    // Skip AH flips when inventory is full — selling mode
-                    if bot_client_for_ws.is_inventory_full() {
-                        flip_diag_ws.record_drop(
-                            frikadellen_baf::state::FlipDropReason::InventoryFull,
-                            &flip.item_name,
-                        );
-                        continue;
-                    }
+                    // A full inventory is no reason to skip a flip: what it buys
+                    // waits in the AH collect bin until there is room.
 
                     // Queue the buy FIRST. The console/panel announcement and the
                     // tracker insert below used to run before this, and console
@@ -4333,10 +4356,6 @@ async fn main() -> Result<()> {
                             &bazaar_flip,
                             &bazaar_tracker_ws,
                             bot_client_for_ws.empty_slot_count(),
-                            frikadellen_baf::utils::is_unstackable_item(
-                                &bazaar_flip.item_name,
-                                bazaar_flip.item_tag.as_deref(),
-                            ),
                             bot_client_for_ws.get_cached_inventory_json(),
                             &bz_gate_cfg,
                         ) {
@@ -4731,10 +4750,6 @@ async fn main() -> Result<()> {
                                             &rec,
                                             &bazaar_tracker_ws,
                                             bot_client_for_ws.empty_slot_count(),
-                                            frikadellen_baf::utils::is_unstackable_item(
-                                                &rec.item_name,
-                                                rec.item_tag.as_deref(),
-                                            ),
                                             bot_client_for_ws.get_cached_inventory_json(),
                                             &bz_gate_cfg,
                                         ) {
@@ -5791,6 +5806,12 @@ async fn main() -> Result<()> {
         // space, breaking the full-inventory deadlock.
         let mut last_instasell_clear = Instant::now() - Duration::from_secs(300);
         const FORCE_INSTASELL_SECS: u64 = 90;
+        // Since when the inventory has had no room. A claim of 31 books fills it
+        // until their sell offer is up a minute later: on 2026-12-25 the
+        // instasell went out within a second and sold 108 of them at cost.
+        // Five minutes: with every order slot taken the offer has to wait for one.
+        let mut no_room_since: Option<Instant> = None;
+        const INSTASELL_AFTER_FULL_SECS: u64 = 300;
         // Track how long the bot has been continuously in selling mode so we can
         // periodically force-clear the inventory_full flag (it may be stale if no
         // ContainerSetContent packets arrive while the bot is idle).
@@ -5801,6 +5822,46 @@ async fn main() -> Result<()> {
             if macro_paused_proc.load(Ordering::Relaxed) {
                 sleep(Duration::from_millis(500)).await;
                 continue;
+            }
+            // Only while playing: after a login the bazaar cleanup sells first.
+            if bot_client_clone.empty_slot_count() < 2
+                && !bot_client_clone.is_startup_in_progress()
+                && !bot_client_clone.in_limbo()
+                && frikadellen_baf::bazaar_cleanup::IN_GAME.load(Ordering::Relaxed)
+                && !frikadellen_baf::bazaar_cleanup::is_active()
+            {
+                no_room_since.get_or_insert_with(Instant::now);
+            } else {
+                no_room_since = None;
+            }
+            // Last resort against an inventory that stays full: "Sell Inventory
+            // Now" on the bazaar sells everything it can to the best buy orders.
+            if no_room_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(INSTASELL_AFTER_FULL_SECS))
+                && last_instasell_clear.elapsed() > Duration::from_secs(FORCE_INSTASELL_SECS)
+            {
+                last_instasell_clear = Instant::now();
+                match bot_client_clone
+                    .get_cached_inventory_json()
+                    .ok_or("no inventory".to_string())
+                    .and_then(|inv| frikadellen_baf::bazaar_cleanup::forced_instasell_ok_now(&inv))
+                {
+                    Ok(()) => {
+                        warn!("[SellingMode] Inventory still full — forcing bazaar Sell-Inventory-Now to free space");
+                        let baf_msg = "§f[§4BAF§f]: §e📦 Inventory full — instantly selling inventory on bazaar to free space".to_string();
+                        print_mc_chat(&baf_msg);
+                        let _ = chat_tx_proc.send(baf_msg);
+                        command_queue_processor.enqueue(
+                            frikadellen_baf::types::CommandType::SellInventoryBz,
+                            frikadellen_baf::types::CommandPriority::High,
+                            false,
+                        );
+                    }
+                    Err(why) => warn!(
+                        "[SellingMode] Inventory still full, but not instaselling it: {}",
+                        why
+                    ),
+                }
             }
 
             // Register for notification BEFORE checking the queue.  This
@@ -6014,6 +6075,8 @@ async fn main() -> Result<()> {
                             | frikadellen_baf::types::CommandType::ClaimSoldItem
                             | frikadellen_baf::types::CommandType::SellInventoryBz
                             | frikadellen_baf::types::CommandType::CancelAuction { .. }
+                            // Adds nothing to the inventory: see the flip handler.
+                            | frikadellen_baf::types::CommandType::PurchaseAuction { .. }
                     );
                     if !is_selling_cmd {
                         debug!(
@@ -6065,25 +6128,6 @@ async fn main() -> Result<()> {
                                     cancel_open: false,
                                     target_item: None,
                                 },
-                                frikadellen_baf::types::CommandPriority::High,
-                                false,
-                            );
-                        }
-                        // Last-resort space recovery: if the inventory has stayed
-                        // full (the COFL sellinventory / sell-order route isn't
-                        // clearing it — common with bazaar-bought items the bot
-                        // can't re-list), force a bazaar "Sell Inventory Now" to
-                        // instantly sell everything sellable and free space.
-                        if last_instasell_clear.elapsed()
-                            > Duration::from_secs(FORCE_INSTASELL_SECS)
-                        {
-                            last_instasell_clear = Instant::now();
-                            warn!("[SellingMode] Inventory still full — forcing bazaar Sell-Inventory-Now to free space");
-                            let baf_msg = "§f[§4BAF§f]: §e📦 Inventory full — instantly selling inventory on bazaar to free space".to_string();
-                            print_mc_chat(&baf_msg);
-                            let _ = chat_tx_proc.send(baf_msg);
-                            command_queue_processor.enqueue(
-                                frikadellen_baf::types::CommandType::SellInventoryBz,
                                 frikadellen_baf::types::CommandPriority::High,
                                 false,
                             );
@@ -6324,9 +6368,10 @@ async fn main() -> Result<()> {
                     // Every ManageOrders type (collect-only, the login cleanup's
                     // targeted cancels, cancel_open) gives way to AH buys, and
                     // only to those: yielding to bazaar sells or listings would
-                    // starve the claims. It yields only at a settled point, never
+                    // starve the claims. Both yield only at a settled point, never
                     // between an order click (or its /bz) and the window that
-                    // click asks for; that wait is bounded (ORDER_CLICK_SETTLE_MAX_MS).
+                    // click asks for, nor with a sign open; that wait is bounded
+                    // (ORDER_CLICK_SETTLE_MAX_MS, SIGN_SETTLE_MAX_MS).
                     let manage_orders = matches!(
                         cmd.command_type,
                         frikadellen_baf::types::CommandType::ManageOrders { .. }
@@ -6349,6 +6394,10 @@ async fn main() -> Result<()> {
                                 if manage_orders {
                                     // Not settled yet: look again in 2 ms.
                                     if !bot_client_clone.try_yield_manage_orders() {
+                                        continue;
+                                    }
+                                } else if bazaar_order {
+                                    if !bot_client_clone.try_yield_bazaar_order() {
                                         continue;
                                     }
                                 } else {
@@ -8672,6 +8721,8 @@ mod tests {
 
     #[test]
     fn name_mention_ignores_midsentence_and_noise() {
+        // The game handing back stashed goods is no whisper.
+        assert_eq!(parse_name_mention("From stash:  Flawless Amber Gemstone", "BafBot"), None);
         // Name mid-sentence in public/guild chat is NOT a mention.
         assert_eq!(
             parse_name_mention("Guild > [MVP+] Steve: i think BafBot is afk", "BafBot"),
@@ -8892,6 +8943,7 @@ mod tests {
         assert_eq!(super::buy_unit_cap(false, 20, None), 128);
         assert_eq!(super::buy_unit_cap(true, 20, None), 18);
         assert_eq!(super::buy_unit_cap(true, 1, None), 0);
+        assert_eq!(super::buy_unit_cap(true, 33, None), 24);
         // An own pick stops at its own size, and still needs the room.
         assert_eq!(super::buy_unit_cap(false, 20, Some(72)), 72);
         assert_eq!(super::buy_unit_cap(true, 20, Some(2)), 2);

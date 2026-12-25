@@ -2,6 +2,7 @@ mod bed_skip_clock;
 mod client;
 mod handlers;
 mod human_timing;
+mod menu_guard;
 pub mod packet_dump;
 mod resource_packs;
 mod sign_text;

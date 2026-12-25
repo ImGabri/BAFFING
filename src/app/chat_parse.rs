@@ -142,8 +142,9 @@ pub(crate) fn parse_name_mention(clean: &str, own_name: &str) -> Option<String> 
         return None;
     }
     let htrim = header.trim();
-    // Our own outgoing DMs ("To <player>: ...") are never a mention of us.
-    if htrim.starts_with("To ") {
+    // Our own outgoing DMs ("To <player>: ...") are never a mention of us, and
+    // "From stash: <item>" is the game handing stashed goods back.
+    if htrim.starts_with("To ") || htrim == "From stash" {
         return None;
     }
     // An incoming whisper straight to the bot.

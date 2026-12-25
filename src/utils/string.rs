@@ -1,5 +1,10 @@
 //! String utility functions
 
+use std::collections::HashSet;
+
+use once_cell::sync::Lazy;
+use parking_lot::RwLock;
+
 /// Items that cannot stack in Minecraft/Hypixel SkyBlock (max stack size = 1).
 /// When buying these items, the order amount must be capped to available
 /// inventory slots since each unit occupies one slot.
@@ -8,6 +13,45 @@ const UNSTACKABLE_ITEM_NAMES: &[&str] = &["enchanted book"];
 /// Item tag prefixes that indicate unstackable items.
 const UNSTACKABLE_TAG_PREFIXES: &[&str] = &["ENCHANTMENT_"];
 
+/// Bazaar goods seen lying one per slot in the bot's own inventory.
+const UNSTACKABLE_TAGS: &[&str] =
+    &["FUMING_POTATO_BOOK", "JADERALD", "PRECURSOR_GEAR", "SCORCHED_POWER_CRYSTAL"];
+
+/// More of them, found while running (`note_unstackable`) and kept in
+/// `bazaar_unstackable.json` next to the program. Tests never touch the file.
+static LEARNED_UNSTACKABLE: Lazy<RwLock<HashSet<String>>> = Lazy::new(|| {
+    let saved = (!cfg!(test))
+        .then(|| std::fs::read(learned_unstackable_path()).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    RwLock::new(saved.unwrap_or_default())
+});
+
+fn learned_unstackable_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("bazaar_unstackable.json")))
+        .unwrap_or_else(|| std::path::PathBuf::from("bazaar_unstackable.json"))
+}
+
+/// Remember that a good doesn't stack; true when that is new.
+pub fn note_unstackable(item_tag: &str) -> bool {
+    if is_unstackable_item("", Some(item_tag)) {
+        return false;
+    }
+    let mut learned = LEARNED_UNSTACKABLE.write();
+    let new = learned.insert(item_tag.to_string());
+    if new && !cfg!(test) {
+        let saved = serde_json::to_vec(&*learned)
+            .map_err(std::io::Error::other)
+            .and_then(|json| crate::utils::write_atomic(&learned_unstackable_path(), &json, false));
+        if let Err(e) = saved {
+            tracing::warn!("[BzInventory] Could not save bazaar_unstackable.json: {}", e);
+        }
+    }
+    new
+}
+
 /// Returns true if the given bazaar item is unstackable (max stack size = 1).
 /// Checks both the item name and the optional item tag.
 pub fn is_unstackable_item(item_name: &str, item_tag: Option<&str>) -> bool {
@@ -15,15 +59,13 @@ pub fn is_unstackable_item(item_name: &str, item_tag: Option<&str>) -> bool {
     if UNSTACKABLE_ITEM_NAMES.iter().any(|&n| lower.contains(n)) {
         return true;
     }
-    if let Some(tag) = item_tag {
-        if UNSTACKABLE_TAG_PREFIXES
-            .iter()
-            .any(|&prefix| tag.starts_with(prefix))
-        {
-            return true;
-        }
-    }
-    false
+    item_tag.is_some_and(|tag| {
+        UNSTACKABLE_TAG_PREFIXES.iter().any(|&prefix| tag.starts_with(prefix))
+            || UNSTACKABLE_TAGS.contains(&tag)
+            || (tag.ends_with("_GEM")
+                && (tag.starts_with("FLAWLESS_") || tag.starts_with("PERFECT_")))
+            || LEARNED_UNSTACKABLE.read().contains(tag)
+    })
 }
 
 /// Format a number with thousands separators
@@ -190,6 +232,20 @@ mod tests {
             "Some Item",
             Some("ENCHANTMENT_SHARPNESS_6")
         ));
+    }
+
+    #[test]
+    fn goods_seen_one_per_slot_are_unstackable() {
+        for tag in ["FUMING_POTATO_BOOK", "FLAWLESS_AMBER_GEM", "PERFECT_RUBY_GEM", "PRECURSOR_GEAR"] {
+            assert!(is_unstackable_item("x", Some(tag)), "{tag}");
+        }
+        for tag in ["FINE_RUBY_GEM", "GLACITE_JEWEL", "FLAWLESS_THING"] {
+            assert!(!is_unstackable_item("x", Some(tag)), "{tag}");
+        }
+        // New only once.
+        assert!(note_unstackable("TEST_NOTED_ONCE"));
+        assert!(!note_unstackable("TEST_NOTED_ONCE"));
+        assert!(!note_unstackable("JADERALD"));
     }
 
     #[test]
