@@ -28,6 +28,9 @@ pub struct BuyGateConfig {
     /// Smallest expected profit of one order, see [`expected_profit`]
     /// (`bazaar_min_order_profit`). 0 = off.
     pub min_order_profit: f64,
+    /// The same while fewer than [`BUSY_FREE_SLOTS`] order slots are free
+    /// (`bazaar_min_order_profit_busy`); the higher of the two counts then.
+    pub min_order_profit_busy: f64,
     /// Lower-case item names or upper-case product ids never bought.
     pub skip_items: Vec<String>,
 }
@@ -44,8 +47,26 @@ impl Default for BuyGateConfig {
             max_order_value: 15_000_000.0,
             min_order_value: 250_000.0,
             min_order_profit: 250_000.0,
+            min_order_profit_busy: 500_000.0,
             skip_items: default_skip_items(),
         }
+    }
+}
+
+/// With fewer free order slots than this a small order takes one from a better
+/// one. 972 real orders (2026-12-22 to 12-25): under 6 free slots, those with
+/// less than 500k expected made 183k less per slot-hour than the others; with
+/// more free slots they cost nothing.
+pub const BUSY_FREE_SLOTS: usize = 6;
+
+impl BuyGateConfig {
+    /// The gates for a book with this many free order slots.
+    pub fn for_free_slots(&self, free_slots: usize) -> Self {
+        let mut cfg = self.clone();
+        if free_slots < BUSY_FREE_SLOTS {
+            cfg.min_order_profit = cfg.min_order_profit.max(cfg.min_order_profit_busy);
+        }
+        cfg
     }
 }
 
@@ -368,6 +389,18 @@ mod tests {
         assert!(matches!(decide_buy("X", None, 100_000.0, 10, None, None, None, Exposure::default(), 128, &cfg), BuyDecision::Buy { .. }));
         let off = BuyGateConfig { min_order_profit: 0.0, ..cfg };
         assert!(matches!(buy(168_000.0, 110_000.0, Some(1.05), &off), BuyDecision::Buy { .. }));
+    }
+
+    #[test]
+    fn small_orders_need_free_slots() {
+        let cfg = BuyGateConfig::default();
+        assert_eq!(cfg.for_free_slots(6).min_order_profit, 250_000.0);
+        assert_eq!(cfg.for_free_slots(5).min_order_profit, 500_000.0);
+        // The busy minimum never lowers the normal one; 0 = no extra minimum.
+        let strict = BuyGateConfig { min_order_profit: 800_000.0, ..cfg.clone() };
+        assert_eq!(strict.for_free_slots(0).min_order_profit, 800_000.0);
+        let off = BuyGateConfig { min_order_profit_busy: 0.0, ..cfg };
+        assert_eq!(off.for_free_slots(0).min_order_profit, 250_000.0);
     }
 
     #[test]

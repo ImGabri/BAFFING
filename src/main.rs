@@ -353,8 +353,12 @@ fn should_drop_bazaar_command_during_ah_pause(
     }
 }
 
+/// A bought auction waits in the Auction House because the inventory had no
+/// room for it. The command loop fetches it once there is room.
+static CLAIM_WAITING: AtomicBool = AtomicBool::new(false);
+
 /// Longest a listing/claim is held for the AH flip window (it normally ends
-/// about 20 s after the countdown; a listing's hold starts up to 9 s before).
+/// 20-30 s after the countdown; a listing's hold starts up to 9 s before).
 const AH_WINDOW_HOLD_MAX_SECS: u64 = 40;
 
 /// Auction House GUI work that can wait until the AH flip window is over:
@@ -446,7 +450,9 @@ fn gate_bazaar_buy(
         info!("[BzGate] Not buying {}: no inventory room for unstackable units", name.trim());
         return None;
     }
-    match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, cfg) {
+    let limit = frikadellen_baf::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
+    let cfg = cfg.for_free_slots(limit.saturating_sub(tracker.order_count()));
+    match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, &cfg) {
         BuyDecision::Buy { price_per_unit, amount: a } => {
             if a != amount || (price_per_unit - price).abs() > 0.01 {
                 info!(
@@ -2896,8 +2902,9 @@ async fn main() -> Result<()> {
                     // purchases run before we open the AH windows to collect.
                     // Skip claiming when inventory is near full to keep space for selling.
                     if bot_client_clone.is_inventory_near_full() {
-                        warn!("[ItemPurchased] Skipping claim — inventory near full, prioritizing selling");
-                        let baf_msg = "§f[§4BAF§f]: §e⚠ Inventory near full — skipping claim to keep space for selling".to_string();
+                        CLAIM_WAITING.store(true, Ordering::Relaxed);
+                        warn!("[ItemPurchased] Inventory near full — claiming it once there is room");
+                        let baf_msg = "§f[§4BAF§f]: §e⚠ Inventory near full — claiming the purchase once there is room".to_string();
                         print_mc_chat(&baf_msg);
                         let _ = chat_tx_events.send(baf_msg);
                     } else {
@@ -3929,6 +3936,7 @@ async fn main() -> Result<()> {
     let cofl_premium_ws = cofl_premium.clone();
     let enable_ah_flips_ws = enable_ah_flips.clone();
     let enable_bazaar_flips_ws = enable_bazaar_flips.clone();
+    let bazaar_pauses_for_ah = config.bazaar_pause_for_ah_flips;
     let flip_intake_paused_ws = flip_intake_paused.clone();
     let flip_diag_ws = flip_diag.clone();
     let chat_tx_ws = chat_tx.clone();
@@ -3949,6 +3957,7 @@ async fn main() -> Result<()> {
         max_order_value: config.bazaar_buy_max_order_value as f64,
         min_order_value: frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE,
         min_order_profit: config.bazaar_min_order_profit as f64,
+        min_order_profit_busy: config.bazaar_min_order_profit_busy as f64,
         skip_items: config.bazaar_buy_skip_items.clone(),
     });
     // Accumulator for `/cofl bz l` output: (total_profit, flip_count, last_update).
@@ -4269,10 +4278,7 @@ async fn main() -> Result<()> {
                     // ManageOrders run is triggered to free a slot before the
                     // sell order reaches the command processor.
                     if bot_client_for_ws.is_bazaar_at_limit() && effective_is_buy {
-                        debug!(
-                            "Skipping BUY bazaar flip — at order limit: {}",
-                            bazaar_flip.item_name
-                        );
+                        info!("[BazaarFlips] Not buying {} — at the order limit", bazaar_flip.item_name);
                         continue;
                     }
 
@@ -4290,8 +4296,8 @@ async fn main() -> Result<()> {
                     // collects them.  SELL flips are always accepted because
                     // placing a sell order does not require a free slot.
                     if effective_is_buy && bazaar_tracker_ws.has_filled_orders() {
-                        debug!(
-                            "Skipping BUY bazaar flip — filled orders pending collection: {}",
+                        info!(
+                            "[BazaarFlips] Not buying {} — filled orders wait to be collected",
                             bazaar_flip.item_name
                         );
                         continue;
@@ -4314,19 +4320,17 @@ async fn main() -> Result<()> {
                     // The login bazaar cleanup places its own orders; Coflnet
                     // recommends again afterwards.
                     if frikadellen_baf::bazaar_cleanup::is_active() {
-                        debug!(
-                            "Bazaar flip skipped during login cleanup: {}",
-                            bazaar_flip.item_name
-                        );
+                        if effective_is_buy {
+                            info!("[BazaarFlips] Not buying {} — login cleanup", bazaar_flip.item_name);
+                        }
                         continue;
                     }
                     // Skip during a short in-session pause (Coflnet recommends
                     // it again later; holding it would only make it stale).
                     if frikadellen_baf::stealth::micro_pause_active() {
-                        debug!(
-                            "Bazaar flips paused (short pause), skipping: {}",
-                            bazaar_flip.item_name
-                        );
+                        if effective_is_buy {
+                            info!("[BazaarFlips] Not buying {} — short pause", bazaar_flip.item_name);
+                        }
                         continue;
                     }
 
@@ -4340,8 +4344,8 @@ async fn main() -> Result<()> {
                     // already-filled buy orders and place sell orders instead of
                     // filling completely and deadlocking. SELL orders still flow.
                     if effective_is_buy && bot_client_for_ws.is_inventory_near_full() {
-                        debug!(
-                            "Skipping BUY bazaar flip — inventory near full: {}",
+                        info!(
+                            "[BazaarFlips] Not buying {} — inventory near full",
                             bazaar_flip.item_name
                         );
                         continue;
@@ -4721,16 +4725,13 @@ async fn main() -> Result<()> {
                                 // SELL orders bypass these because they empty
                                 // inventory and must not be silently dropped.
                                 if effective_is_buy && bot_client_for_ws.is_bazaar_at_limit() {
-                                    debug!(
-                                        "Skipping BUY bazaar flip from chat — at order limit: {}",
-                                        rec.item_name
-                                    );
+                                    info!("[BazaarFlips] Not buying {} — at the order limit", rec.item_name);
                                 } else if bot_client_for_ws.is_bazaar_daily_limit() {
                                     debug!("Skipping bazaar flip from chat — daily sell value limit reached: {}", rec.item_name);
                                 } else if effective_is_buy
                                     && bot_client_for_ws.is_inventory_near_full()
                                 {
-                                    debug!("Skipping BUY bazaar flip from chat — inventory near full: {}", rec.item_name);
+                                    info!("[BazaarFlips] Not buying {} — inventory near full", rec.item_name);
                                 } else if let Some(reason) = bazaar_tracker_ws
                                     .buy_block_reason(bot_client_for_ws.empty_slot_count())
                                     .filter(|_| effective_is_buy)
@@ -4741,7 +4742,10 @@ async fn main() -> Result<()> {
                                     );
                                 } else if effective_is_buy && bazaar_tracker_ws.has_filled_orders()
                                 {
-                                    debug!("Skipping BUY bazaar flip from chat — filled orders pending: {}", rec.item_name);
+                                    info!(
+                                        "[BazaarFlips] Not buying {} — filled orders wait to be collected",
+                                        rec.item_name
+                                    );
                                 } else {
                                     // Same BUY gates as the websocket path.
                                     let mut rec = rec;
@@ -5511,7 +5515,8 @@ async fn main() -> Result<()> {
                     // eventual visibility across threads is sufficient.
                     // Only relevant when BOTH AH and bazaar flips are enabled — if
                     // bazaar is off there's nothing to pause, so don't print/churn.
-                    if enable_bazaar_flips_ws.load(Ordering::Relaxed)
+                    if bazaar_pauses_for_ah
+                        && enable_bazaar_flips_ws.load(Ordering::Relaxed)
                         && enable_ah_flips_ws.load(Ordering::Relaxed)
                     {
                         // Always (re)extend the pause window, by a random 25-55 s
@@ -5817,6 +5822,9 @@ async fn main() -> Result<()> {
         // ContainerSetContent packets arrive while the bot is idle).
         let mut selling_mode_since: Option<Instant> = None;
         const SELLING_MODE_RECHECK_SECS: u64 = 30;
+        // The listing or claim that waits for the AH flip window to end, and
+        // since when.
+        let mut held_since: Option<(uuid::Uuid, Instant)> = None;
         loop {
             // When macro is paused via web panel, skip command processing entirely.
             if macro_paused_proc.load(Ordering::Relaxed) {
@@ -5833,6 +5841,18 @@ async fn main() -> Result<()> {
                 no_room_since.get_or_insert_with(Instant::now);
             } else {
                 no_room_since = None;
+            }
+            if CLAIM_WAITING.load(Ordering::Relaxed)
+                && !bot_client_clone.is_inventory_near_full()
+                && !bot_client_clone.in_limbo()
+            {
+                CLAIM_WAITING.store(false, Ordering::Relaxed);
+                info!("[ItemPurchased] Room in the inventory again — claiming the waiting purchase");
+                command_queue_processor.enqueue(
+                    frikadellen_baf::types::CommandType::ClaimPurchasedItem,
+                    frikadellen_baf::types::CommandPriority::Normal,
+                    false,
+                );
             }
             // Last resort against an inventory that stays full: "Sell Inventory
             // Now" on the bazaar sells everything it can to the best buy orders.
@@ -5967,7 +5987,7 @@ async fn main() -> Result<()> {
                 // a buy that arrives meanwhile goes first. They also wait out
                 // the 5 s after any AH flip (flips cluster; 10 of 13 flips held
                 // up by a listing came outside the window, at :27-:47) and the
-                // 20 s after a countdown when bazaar flipping is off. A listing
+                // 30 s after a countdown when the bazaar doesn't pause. A listing
                 // also doesn't start in the last 9 s before a countdown: it is
                 // never cut off, so it would still run when the flips arrive.
                 let is_listing = matches!(
@@ -5984,12 +6004,26 @@ async fn main() -> Result<()> {
                     && !bot_client_clone.is_inventory_full()
                     && !bot_client_clone.is_startup_in_progress()
                 {
-                    let held_at = std::time::Instant::now();
+                    // Counted from the first hold: bazaar work may pass meanwhile.
+                    let held_at = match held_since {
+                        Some((id, at)) if id == cmd.id => at,
+                        _ => std::time::Instant::now(),
+                    };
+                    held_since = Some((cmd.id, held_at));
                     debug!("[Queue] Holding {:?} until the AH flip window ends", cmd.command_type);
+                    let mut bazaar_first = false;
                     while ah_window()
                         && !command_queue_processor.critical_queued()
                         && held_at.elapsed() < Duration::from_secs(AH_WINDOW_HOLD_MAX_SECS)
                     {
+                        // Bazaar work gives way to a buy, so it needn't wait
+                        // behind this one unless the bazaar pauses too.
+                        if !bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                            && command_queue_processor.requeue_current_behind_bazaar()
+                        {
+                            bazaar_first = true;
+                            break;
+                        }
                         let woke = command_queue_processor.notified();
                         tokio::pin!(woke);
                         tokio::select! {
@@ -5997,8 +6031,13 @@ async fn main() -> Result<()> {
                             _ = &mut woke => {}
                         }
                     }
+                    if bazaar_first {
+                        debug!("[Queue] Bazaar work passes the held {:?}", cmd.command_type);
+                        continue;
+                    }
                     if command_queue_processor.critical_queued() {
                         debug!("[Queue] Buy queued — {:?} goes back behind it", cmd.command_type);
+                        held_since = None;
                         command_queue_processor.requeue_current_behind_buys();
                         continue;
                     }
@@ -6079,6 +6118,12 @@ async fn main() -> Result<()> {
                             | frikadellen_baf::types::CommandType::PurchaseAuction { .. }
                     );
                     if !is_selling_cmd {
+                        if matches!(
+                            cmd.command_type,
+                            frikadellen_baf::types::CommandType::ClaimPurchasedItem
+                        ) {
+                            CLAIM_WAITING.store(true, Ordering::Relaxed);
+                        }
                         debug!(
                             "[Queue] Dropping {:?} — inventory full (selling mode)",
                             cmd.command_type
@@ -6146,6 +6191,7 @@ async fn main() -> Result<()> {
                     frikadellen_baf::types::CommandType::ClaimPurchasedItem
                 ) && bot_client_clone.is_inventory_near_full()
                 {
+                    CLAIM_WAITING.store(true, Ordering::Relaxed);
                     debug!("[Queue] Deferring ClaimPurchasedItem — inventory near full, prioritizing selling");
                     command_queue_processor.complete_current();
                     rest_unless_critical(&command_queue_processor, 50).await;

@@ -169,6 +169,13 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub enable_bazaar_flips: bool,
 
+    /// Keep the bazaar quiet for about 20 s after each Coflnet countdown, so
+    /// the AH flips it announces find the bot idle. That is a third of the
+    /// online time. Without Premium+ only a third of the flips come in it; off,
+    /// bazaar work goes on and gives way to a buy when one arrives.
+    #[serde(default = "default_true")]
+    pub bazaar_pause_for_ah_flips: bool,
+
     /// Master switch for auction-house flipping. Defaults to true. Persisted for
     /// the same reason as `enable_bazaar_flips` above.
     #[serde(default = "default_true")]
@@ -255,7 +262,7 @@ pub struct Config {
     /// this many minutes old and the market moved: someone offers lower
     /// (relist one tick under them) or Coflnet recommends ≥ 0.5% less. Never
     /// under break-even after tax while the lot is under 2 h old (then at most
-    /// 5% under cost), at most 3 such relists per lot, then only the 2 h stale
+    /// 5% under cost), at most 6 such relists per lot, then only the 2 h stale
     /// rule. 0 = only the 2 h stale rule.
     #[serde(default = "default_bazaar_sell_relist_minutes")]
     pub bazaar_sell_relist_minutes: u64,
@@ -369,6 +376,11 @@ pub struct Config {
     /// Unknown without live market data; then the order is placed. 0 = off.
     #[serde(default = "default_bz_min_order_profit")]
     pub bazaar_min_order_profit: u64,
+    /// The same while fewer than 6 order slots are free: a small order then
+    /// takes a slot from a better one. The higher of the two counts. 0 = no
+    /// extra minimum.
+    #[serde(default = "default_bz_min_order_profit_busy")]
+    pub bazaar_min_order_profit_busy: u64,
     /// The bot's own bazaar picks (src/bazaar_picker.rs): "on" = buy them next
     /// to Coflnet's recommendations while order slots are free, "log" = only
     /// log what it would order and how that would have gone, "off" = nothing.
@@ -777,6 +789,9 @@ fn default_bz_max_order_value() -> u64 {
 fn default_bz_min_order_profit() -> u64 {
     250_000
 }
+fn default_bz_min_order_profit_busy() -> u64 {
+    500_000
+}
 fn default_bz_own_picks() -> String {
     "log".to_string()
 }
@@ -858,6 +873,7 @@ impl Default for Config {
             do_not_relist_over_profit: default_do_not_relist_over_profit(),
             // Flip behaviour toggles
             enable_bazaar_flips: true,
+            bazaar_pause_for_ah_flips: true,
             enable_ah_flips: true,
             remove_drill_parts: false,
             skip: false,
@@ -897,6 +913,7 @@ impl Default for Config {
             bazaar_sell_at_market_items: Vec::new(),
             bazaar_never_sell_items: Vec::new(),
             bazaar_min_order_profit: default_bz_min_order_profit(),
+            bazaar_min_order_profit_busy: default_bz_min_order_profit_busy(),
             bazaar_own_picks: default_bz_own_picks(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
@@ -1714,6 +1731,7 @@ proxy_credentials = "myuser:mypassword"
     fn bazaar_pick_and_profit_keys_have_defaults() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config.bazaar_min_order_profit, 250_000);
+        assert_eq!(config.bazaar_min_order_profit_busy, 500_000);
         assert_eq!(config.bazaar_own_picks, "log");
         let config: Config =
             toml::from_str("bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"").unwrap();

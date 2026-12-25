@@ -41,7 +41,21 @@ pub const MAX_LOSS_AFTER_HOLD: f64 = 0.05;
 /// price (a 0.1-coin undercut is not one).
 pub const MIN_RECOMMENDATION_DROP: f64 = 0.005;
 /// Market-move relists allowed per offer lot; after that only the stale rule.
-pub const MAX_MARKET_RELISTS: u32 = 3;
+/// 3 until 2026-12-25: offers past it then sat undercut for up to 2 h, 42 of
+/// 521 slot-hours in 3 days, while a 4th relist still sold out in 53% of cases.
+pub const MAX_MARKET_RELISTS: u32 = 6;
+/// Prices of one offer, as we typed it and as the orders window shows it,
+/// differ by at most this.
+const SAME_PRICE: f64 = 0.15;
+/// After a cancel, the refund chat of the same offer may still come in for
+/// this long.
+const CANCEL_ECHO_SECS: u64 = 10;
+/// A cancelled offer waits this long for the other offers of its item, to go
+/// back up with them as one lot.
+const MERGE_WINDOW_SECS: u64 = 120;
+/// With this many free bazaar order slots or fewer, several sell offers of one
+/// item are merged when one of them is due.
+const SLOTS_SHORT: usize = 4;
 /// A sell offer this old may be relisted even when no move was seen (a lower
 /// recommendation may have been missed), still never under the floor and
 /// never while it holds the best offer.
@@ -375,6 +389,20 @@ pub fn sell_relist(i: &SellRelistInput) -> Option<Relist> {
     })
 }
 
+/// The best sell offer as `this` offer should see it: when that is another live
+/// offer of ours, nobody undercut us. Our own cheaper part just sells first;
+/// without this, two parts of one lot kept stepping under each other.
+pub fn best_ask_for(offers: &[SellOffer], this: &SellOffer, best_ask: f64) -> f64 {
+    let ours = offers
+        .iter()
+        .any(|o| o != this && o.cancelled_unix.is_none() && (o.listed - best_ask).abs() <= EPS);
+    if ours {
+        best_ask.max(this.listed)
+    } else {
+        best_ask
+    }
+}
+
 // ── Live sell offers (persisted) ────────────────────────────────────────────
 
 /// One of our sell offers: what it was listed at and how often this lot has
@@ -397,68 +425,127 @@ pub struct SellOffer {
     pub cancelled_unix: Option<u64>,
 }
 
-/// Sell offers keyed by a normalised item name (the caller's key).
+/// Our sell offers per normalised item name (the caller's key), oldest first.
+/// One item can have several: every part of a buy order that fills separately
+/// may go up on its own. (One record per item until 2026-12-25: each new offer
+/// restarted the relist clock of the older ones.)
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SellBook {
-    pub offers: HashMap<String, SellOffer>,
+    #[serde(deserialize_with = "one_or_many")]
+    pub offers: HashMap<String, Vec<SellOffer>>,
+}
+
+/// Files written before 2026-12-26 hold a single offer per item.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<HashMap<String, Vec<SellOffer>>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        One(SellOffer),
+        Many(Vec<SellOffer>),
+    }
+    let raw: HashMap<String, Entry> = serde::Deserialize::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .map(|(key, entry)| match entry {
+            Entry::One(offer) => (key, vec![offer]),
+            Entry::Many(offers) => (key, offers),
+        })
+        .collect())
+}
+
+/// The live offer listed closest to `unit_price`; with an unknown price
+/// (0 or less) the oldest one.
+fn live_position(offers: &[SellOffer], unit_price: f64) -> Option<usize> {
+    let live = offers.iter().enumerate().filter(|(_, o)| o.cancelled_unix.is_none());
+    if unit_price > 0.0 {
+        live.min_by(|(_, a), (_, b)| {
+            (a.listed - unit_price).abs().total_cmp(&(b.listed - unit_price).abs())
+        })
+        .map(|(i, _)| i)
+    } else {
+        live.map(|(i, _)| i).next()
+    }
 }
 
 impl SellBook {
+    /// The live offer of an item closest to `unit_price`.
+    pub fn live_offer(&self, key: &str, unit_price: f64) -> Option<SellOffer> {
+        let offers = self.offers.get(key)?;
+        live_position(offers, unit_price).map(|i| offers[i])
+    }
+
     /// A sell offer went up. Returns its relist count: one more than the
-    /// cancelled offer it replaces, 0 for a new lot.
+    /// cancelled offers it replaces (a sell offer takes every unit in the
+    /// inventory, so all of them come back as this one), 0 for a new lot.
     pub fn placed(&mut self, key: &str, price_per_unit: f64, now: u64) -> u32 {
-        let relists = match self.offers.get(key) {
-            Some(prev)
-                if prev
-                    .cancelled_unix
-                    .is_some_and(|c| now.saturating_sub(c) < RELIST_LINK_SECS) =>
-            {
-                prev.relists + 1
-            }
-            _ => 0,
-        };
-        self.offers.insert(
-            key.to_string(),
-            SellOffer {
-                listed: price_per_unit,
-                recommended: None,
-                placed_unix: now,
-                relists,
-                cancelled_unix: None,
-            },
-        );
+        let offers = self.offers.entry(key.to_string()).or_default();
+        let relists = offers
+            .iter()
+            .filter(|o| {
+                o.cancelled_unix
+                    .is_some_and(|c| now.saturating_sub(c) < RELIST_LINK_SECS)
+            })
+            .map(|o| o.relists + 1)
+            .max()
+            .unwrap_or(0);
+        offers.retain(|o| o.cancelled_unix.is_none());
+        offers.push(SellOffer {
+            listed: price_per_unit,
+            recommended: None,
+            placed_unix: now,
+            relists,
+            cancelled_unix: None,
+        });
         relists
     }
 
-    /// Lowest recommendation so far; true when it changed.
+    /// Lowest recommendation so far, for every live offer of the item; true
+    /// when it changed.
     pub fn recommended(&mut self, key: &str, price_per_unit: f64) -> bool {
-        match self.offers.get_mut(key) {
-            Some(o) if o.cancelled_unix.is_none() => {
-                let new = o
-                    .recommended
-                    .map_or(price_per_unit, |p| p.min(price_per_unit));
-                let changed = o.recommended != Some(new);
+        let mut changed = false;
+        for o in self.offers.get_mut(key).into_iter().flatten() {
+            if o.cancelled_unix.is_none() {
+                let new = o.recommended.map_or(price_per_unit, |p| p.min(price_per_unit));
+                changed |= o.recommended != Some(new);
                 o.recommended = Some(new);
-                changed
             }
-            _ => false,
         }
+        changed
     }
 
-    /// The offer was cancelled (items refunded). True when it changed.
-    pub fn cancelled(&mut self, key: &str, now: u64) -> bool {
-        match self.offers.get_mut(key) {
-            Some(o) if o.cancelled_unix.is_none() => {
-                o.cancelled_unix = Some(now);
-                true
-            }
-            _ => false,
-        }
+    /// The offer listed at about `unit_price` was cancelled (items refunded).
+    /// True when it changed.
+    pub fn cancelled(&mut self, key: &str, unit_price: f64, now: u64) -> bool {
+        let Some(offers) = self.offers.get_mut(key) else { return false };
+        let Some(i) = live_position(offers, unit_price) else { return false };
+        offers[i].cancelled_unix = Some(now);
+        true
     }
 
-    /// The offer is gone for good (filled and claimed).
-    pub fn forget(&mut self, key: &str) -> bool {
-        self.offers.remove(key).is_some()
+    /// The refund chat names the item, not the price: it counts only when a
+    /// single offer can be meant and its cancel was not noted already.
+    pub fn refunded(&mut self, key: &str, now: u64) -> bool {
+        let offers = self.offers.get(key).map_or(&[][..], |o| o);
+        let noted = offers.iter().any(|o| {
+            o.cancelled_unix
+                .is_some_and(|c| now.saturating_sub(c) <= CANCEL_ECHO_SECS)
+        });
+        let live = offers.iter().filter(|o| o.cancelled_unix.is_none()).count();
+        live == 1 && !noted && self.cancelled(key, 0.0, now)
+    }
+
+    /// The offer listed at about `unit_price` is gone for good (filled and
+    /// claimed).
+    pub fn forget(&mut self, key: &str, unit_price: f64) -> bool {
+        let Some(offers) = self.offers.get_mut(key) else { return false };
+        let Some(i) = live_position(offers, unit_price) else { return false };
+        offers.remove(i);
+        if offers.is_empty() {
+            self.offers.remove(key);
+        }
+        true
     }
 
     /// Bring the book in line with the orders window: offers it no longer
@@ -466,8 +553,10 @@ impl SellBook {
     /// we have no record of are added at the window's unit price with 0
     /// relists, but only when `placed_hint(key)` knows when we placed one
     /// (bazaar_orders.log; a co-op member's offer has no entry and is left
-    /// alone, as before). Cancelled records wait for their relist until
-    /// [`RELIST_LINK_SECS`]. True when anything changed.
+    /// alone, as before). Offers are matched by price first, the closest pairs
+    /// before the others; what is left over on both sides is paired up, oldest
+    /// first, and takes the window's price. Cancelled records wait for their
+    /// relist until [`RELIST_LINK_SECS`]. True when anything changed.
     pub fn sync_with_window(
         &mut self,
         live: &[(String, f64)],
@@ -475,30 +564,100 @@ impl SellBook {
         placed_hint: impl Fn(&str) -> Option<u64>,
     ) -> bool {
         let before = self.offers.clone();
-        self.offers.retain(|key, o| match o.cancelled_unix {
-            Some(c) => now.saturating_sub(c) < RELIST_LINK_SECS,
-            None => live.iter().any(|(k, _)| k == key),
-        });
+        let mut shown: HashMap<&str, Vec<f64>> = HashMap::new();
         for (key, unit_price) in live {
-            if *unit_price <= 0.0 || self.offers.contains_key(key) {
-                continue;
+            shown.entry(key).or_default().push(*unit_price);
+        }
+        for (key, offers) in self.offers.iter_mut() {
+            let mut none = Vec::new();
+            let prices = shown.get_mut(key.as_str()).unwrap_or(&mut none);
+            let live: Vec<usize> = (0..offers.len())
+                .filter(|i| offers[*i].cancelled_unix.is_none())
+                .collect();
+            // Two offers of ours are often only 0.1 apart: closest pairs first.
+            let mut pairs: Vec<(f64, usize, usize)> = live
+                .iter()
+                .flat_map(|i| {
+                    let listed = offers[*i].listed;
+                    prices.iter().enumerate().map(move |(at, p)| ((p - listed).abs(), *i, at))
+                })
+                .filter(|(apart, _, _)| *apart <= SAME_PRICE)
+                .collect();
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut matched, mut taken) = (Vec::new(), Vec::new());
+            for (_, i, at) in pairs {
+                if !matched.contains(&i) && !taken.contains(&at) {
+                    matched.push(i);
+                    taken.push(at);
+                }
             }
-            let Some(placed) = placed_hint(key) else {
-                continue;
-            };
-            self.offers.insert(
-                key.clone(),
-                SellOffer {
-                    listed: *unit_price,
+            let mut at = 0;
+            prices.retain(|_| {
+                at += 1;
+                !taken.contains(&(at - 1))
+            });
+            let mut gone = Vec::new();
+            for i in live.into_iter().filter(|i| !matched.contains(i)) {
+                if prices.is_empty() {
+                    gone.push(i);
+                } else {
+                    let price = prices.remove(0);
+                    if price > 0.0 {
+                        offers[i].listed = price;
+                    }
+                }
+            }
+            let mut i = 0;
+            offers.retain(|o| {
+                i += 1;
+                !gone.contains(&(i - 1))
+                    && o.cancelled_unix
+                        .is_none_or(|c| now.saturating_sub(c) < RELIST_LINK_SECS)
+            });
+        }
+        for (key, prices) in shown {
+            for unit_price in prices.into_iter().filter(|p| *p > 0.0) {
+                let Some(placed) = placed_hint(key) else { continue };
+                self.offers.entry(key.to_string()).or_default().push(SellOffer {
+                    listed: unit_price,
                     recommended: None,
                     placed_unix: placed.min(now),
                     relists: 0,
                     cancelled_unix: None,
-                },
-            );
+                });
+            }
         }
+        self.offers.retain(|_, offers| !offers.is_empty());
         self.offers != before
     }
+}
+
+/// Whether a sell offer that is not due itself should come down to go back up
+/// with the rest of its item as one lot: another offer of the item is due
+/// (`due`), or was cancelled just now and is not back yet. That frees an order
+/// slot, so it is done only while slots are short (the ones the item's own
+/// offers just freed don't count as spare), and not past
+/// [`MAX_MARKET_RELISTS`]: the due one may be stuck, e.g. because its goods
+/// don't fit into the inventory.
+pub fn joins_relist(
+    offers: &[SellOffer],
+    this: &SellOffer,
+    now: u64,
+    free_slots: Option<usize>,
+    due: impl Fn(&SellOffer) -> bool,
+) -> bool {
+    let just_down = |o: &SellOffer| {
+        o.cancelled_unix
+            .is_some_and(|c| now.saturating_sub(c) < MERGE_WINDOW_SECS)
+    };
+    let freed = offers.iter().filter(|o| just_down(o)).count();
+    free_slots.is_some_and(|free| free <= SLOTS_SHORT + freed)
+        && this.relists < MAX_MARKET_RELISTS
+        && now.saturating_sub(this.placed_unix) >= MIN_CANCEL_AGE_SECS
+        && offers
+            .iter()
+            .filter(|o| *o != this)
+            .any(|o| just_down(o) || (o.cancelled_unix.is_none() && due(o)))
 }
 
 fn sell_book_path() -> std::path::PathBuf {
@@ -549,14 +708,25 @@ pub fn with_sell_book<R>(f: impl FnOnce(&mut SellBook) -> (R, bool)) -> R {
     r
 }
 
-/// Our live sell offer for a key, if any (not cancelled ones).
-pub fn sell_offer(key: &str) -> Option<SellOffer> {
+/// Our live sell offer for a key listed closest to `unit_price`, if any (not
+/// cancelled ones).
+pub fn sell_offer(key: &str, unit_price: f64) -> Option<SellOffer> {
+    SELL_BOOK.lock().live_offer(key, unit_price)
+}
+
+/// Whether an item (its key passes `is_item`) has a cancelled sell offer that
+/// is not back up yet.
+pub fn awaits_relist(is_item: impl Fn(&str) -> bool) -> bool {
     SELL_BOOK
         .lock()
         .offers
-        .get(key)
-        .copied()
-        .filter(|o| o.cancelled_unix.is_none())
+        .iter()
+        .any(|(key, offers)| is_item(key) && offers.iter().any(|o| o.cancelled_unix.is_some()))
+}
+
+/// All records of an item: live offers and cancelled ones not back yet.
+pub fn sell_offers(key: &str) -> Vec<SellOffer> {
+    SELL_BOOK.lock().offers.get(key).cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -818,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn after_three_relists_only_the_stale_rule_applies() {
+    fn with_its_relists_used_up_only_the_stale_rule_applies() {
         let i = SellRelistInput {
             relists: MAX_MARKET_RELISTS,
             best_ask: Some(95.0),
@@ -844,21 +1014,101 @@ mod tests {
         assert_eq!(b.placed("fish", 100.0, 1_000), 0);
         assert!(b.recommended("fish", 99.0));
         assert!(!b.recommended("fish", 99.5), "higher rec keeps the minimum");
-        assert_eq!(b.offers["fish"].recommended, Some(99.0));
+        assert_eq!(b.live_offer("fish", 100.0).unwrap().recommended, Some(99.0));
         // Cancel + new offer = relist.
-        assert!(b.cancelled("fish", 2_000));
-        assert!(!b.cancelled("fish", 2_001), "already cancelled");
+        assert!(b.cancelled("fish", 100.0, 2_000));
+        assert!(!b.cancelled("fish", 100.0, 2_001), "already cancelled");
         assert!(!b.recommended("fish", 1.0), "cancelled offers take no recs");
         assert_eq!(b.placed("fish", 98.0, 2_100), 1);
-        assert_eq!(b.offers["fish"].recommended, None);
-        b.cancelled("fish", 3_000);
+        assert_eq!(b.live_offer("fish", 98.0).unwrap().recommended, None);
+        b.cancelled("fish", 98.0, 3_000);
         assert_eq!(b.placed("fish", 97.0, 3_100), 2);
         // Cancelled long ago: a new lot.
-        b.cancelled("fish", 4_000);
+        b.cancelled("fish", 97.0, 4_000);
         assert_eq!(b.placed("fish", 97.0, 4_000 + RELIST_LINK_SECS), 0);
         // Sold out and claimed: a new lot too.
-        b.forget("fish");
+        assert!(b.forget("fish", 97.0));
+        assert!(!b.offers.contains_key("fish"));
         assert_eq!(b.placed("fish", 97.0, 20_000), 0);
+    }
+
+    #[test]
+    fn a_second_offer_of_an_item_leaves_the_clock_of_the_first_alone() {
+        let mut b = SellBook::default();
+        b.placed("jewel", 90_000.0, 1_000);
+        b.placed("jewel", 89_617.4, 2_500);
+        assert_eq!(b.live_offer("jewel", 90_000.0).unwrap().placed_unix, 1_000);
+        assert_eq!(b.live_offer("jewel", 89_617.4).unwrap().placed_unix, 2_500);
+        assert_eq!(b.live_offer("jewel", 0.0).unwrap().placed_unix, 1_000, "no price: the oldest");
+        // The refund chat names no price: with two offers it decides nothing.
+        assert!(!b.refunded("jewel", 3_000));
+        assert!(b.cancelled("jewel", 89_617.4, 3_000));
+        assert!(!b.refunded("jewel", 3_005), "the same cancel, heard twice");
+        assert!(b.live_offer("jewel", 0.0).is_some());
+        assert!(b.refunded("jewel", 3_020), "a later refund can only be the other one");
+        // Both go back up as one lot.
+        assert_eq!(b.placed("jewel", 89_000.0, 3_060), 1);
+        assert_eq!(b.offers["jewel"].len(), 1);
+    }
+
+    #[test]
+    fn offers_of_one_item_go_back_up_together_while_slots_are_short() {
+        let offer = |listed, placed_unix| SellOffer {
+            listed,
+            recommended: None,
+            placed_unix,
+            relists: 0,
+            cancelled_unix: None,
+        };
+        let now = 10_000;
+        let (old, new) = (offer(100.0, now - 2_000), offer(99.0, now - 400));
+        let due = |o: &SellOffer| o.listed == 100.0;
+        assert!(joins_relist(&[old, new], &new, now, Some(4), due));
+        assert!(!joins_relist(&[old, new], &new, now, Some(5), due), "slots to spare");
+        assert!(!joins_relist(&[old, new], &new, now, None, due), "slots unknown");
+        assert!(!joins_relist(&[old, new], &new, now, Some(4), |_| false), "nothing is due");
+        assert!(!joins_relist(&[new], &new, now, Some(4), |_| true), "itself doesn't count");
+        let fresh = offer(99.0, now - 200);
+        assert!(!joins_relist(&[old, fresh], &fresh, now, Some(4), due), "too young");
+        // The due one may never come down: this lot doesn't follow it forever.
+        let often = SellOffer { relists: MAX_MARKET_RELISTS, ..new };
+        assert!(!joins_relist(&[old, often], &often, now, Some(4), due), "relisted often enough");
+        // The due one is down already and not back yet. The slot it freed is
+        // the one it goes back up in.
+        let down = SellOffer { cancelled_unix: Some(now - 20), ..old };
+        assert!(joins_relist(&[down, new], &new, now, Some(5), |_| false));
+        assert!(!joins_relist(&[down, new], &new, now, Some(6), |_| false));
+        let long_down = SellOffer { cancelled_unix: Some(now - 600), ..old };
+        assert!(!joins_relist(&[long_down, new], &new, now, Some(4), |_| false));
+    }
+
+    #[test]
+    fn our_own_cheaper_offer_is_no_undercut() {
+        let offer = |listed| SellOffer {
+            listed,
+            recommended: None,
+            placed_unix: 1_000,
+            relists: 0,
+            cancelled_unix: None,
+        };
+        // Swarm I, 2026-12-24: two parts 0.2 apart, nobody else lower.
+        let (first, second) = (offer(763_419.0), offer(763_418.8));
+        let both = [first, second];
+        let relist = |this: &SellOffer, ask: f64| {
+            sell_relist(&SellRelistInput {
+                listed: this.listed,
+                best_ask: Some(best_ask_for(&both, this, ask)),
+                ..input()
+            })
+        };
+        assert_eq!(relist(&first, 763_418.8), None);
+        assert_eq!(relist(&second, 763_418.8), None, "holds the best offer");
+        // Somebody else is lower than both.
+        assert!(relist(&first, 763_000.0).is_some());
+        assert!(relist(&second, 763_000.0).is_some());
+        // Our other part came down: the price in the book is somebody else's.
+        let gone = SellOffer { cancelled_unix: Some(2_000), ..second };
+        assert_eq!(best_ask_for(&[first, gone], &first, 763_418.8), 763_418.8);
     }
 
     #[test]
@@ -867,7 +1117,7 @@ mod tests {
         b.placed("gone", 10.0, 100);
         b.placed("kept", 20.0, 100);
         b.placed("refunded", 30.0, 100);
-        b.cancelled("refunded", 500);
+        b.cancelled("refunded", 30.0, 500);
         let live = vec![
             ("kept".to_string(), 20.0),
             ("adopted".to_string(), 40.0),
@@ -877,16 +1127,61 @@ mod tests {
         let hint = |k: &str| (k == "adopted" || k == "no price").then_some(900);
         assert!(b.sync_with_window(&live, 1_000, hint));
         assert!(!b.offers.contains_key("gone"));
-        assert_eq!(b.offers["kept"].placed_unix, 100);
+        assert_eq!(b.offers["kept"][0].placed_unix, 100);
         assert!(b.offers.contains_key("refunded"), "waits for its relist");
-        assert_eq!(b.offers["adopted"].listed, 40.0);
-        assert_eq!(b.offers["adopted"].placed_unix, 900);
+        assert_eq!(b.offers["adopted"][0].listed, 40.0);
+        assert_eq!(b.offers["adopted"][0].placed_unix, 900);
         assert!(!b.offers.contains_key("co-op"), "never placed by us");
         assert!(!b.offers.contains_key("no price"));
         assert!(!b.sync_with_window(&live, 1_001, hint), "no change");
         // The refunded record expires if nothing was put back.
         b.sync_with_window(&live, 500 + RELIST_LINK_SECS, |_| None);
         assert!(!b.offers.contains_key("refunded"));
+    }
+
+    #[test]
+    fn window_sync_tells_offers_of_one_item_apart() {
+        let mut b = SellBook::default();
+        b.placed("jewel", 90_000.0, 100);
+        b.placed("jewel", 89_617.4, 200);
+        b.placed("jewel", 88_000.0, 300);
+        let window = |prices: &[f64]| -> Vec<(String, f64)> {
+            prices.iter().map(|p| ("jewel".to_string(), *p)).collect()
+        };
+        // Any order; the middle one sold out.
+        b.sync_with_window(&window(&[88_000.0, 90_000.0]), 1_000, |_| None);
+        let placed: Vec<u64> = b.offers["jewel"].iter().map(|o| o.placed_unix).collect();
+        assert_eq!(placed, [100, 300]);
+        // A price that matches no record: the one left over is meant.
+        assert!(b.sync_with_window(&window(&[88_000.0, 90_500.0]), 1_001, |_| None));
+        assert_eq!(b.live_offer("jewel", 90_500.0).unwrap().placed_unix, 100);
+        assert_eq!(b.offers["jewel"].len(), 2);
+        // An unreadable price keeps the record as it is.
+        assert!(!b.sync_with_window(&window(&[88_000.0, 0.0]), 1_002, |_| None));
+        // Two offers at one price are two offers.
+        b.sync_with_window(&window(&[88_000.0, 88_000.0]), 1_003, |_| None);
+        assert_eq!(b.offers["jewel"].len(), 2);
+    }
+
+    #[test]
+    fn window_sync_keeps_the_record_with_the_exact_price() {
+        let mut b = SellBook::default();
+        b.placed("jewel", 100.0, 100);
+        b.placed("jewel", 99.9, 200);
+        // The older one was cancelled without the bot noticing.
+        b.sync_with_window(&[("jewel".to_string(), 99.9)], 1_000, |_| None);
+        assert_eq!(b.offers["jewel"].len(), 1);
+        assert_eq!(b.offers["jewel"][0].placed_unix, 200);
+    }
+
+    #[test]
+    fn a_book_with_one_record_per_item_still_loads() {
+        let old = r#"{"offers":{"fish":{"listed":100.0,"recommended":99.0,"placed_unix":5,"relists":2,"cancelled_unix":null}}}"#;
+        let b: SellBook = serde_json::from_str(old).unwrap();
+        assert_eq!(b.offers["fish"].len(), 1);
+        assert_eq!(b.live_offer("fish", 100.0).unwrap().relists, 2);
+        let again: SellBook = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_eq!(again, b);
     }
 
     #[test]
@@ -902,12 +1197,12 @@ mod tests {
         let mut b = SellBook::default();
         b.placed("fine jasper gemstone", 1_234_567.8, 1_700_000_000);
         b.recommended("fine jasper gemstone", 1_230_000.0);
-        b.cancelled("fine jasper gemstone", 1_700_000_100);
+        b.cancelled("fine jasper gemstone", 1_234_567.8, 1_700_000_100);
         b.placed("fine jasper gemstone", 1_229_999.9, 1_700_000_200);
         save_sell_book(&path, &b).unwrap();
         let loaded = load_sell_book(&path);
         assert_eq!(loaded, b);
-        assert_eq!(loaded.offers["fine jasper gemstone"].relists, 1);
+        assert_eq!(loaded.offers["fine jasper gemstone"][0].relists, 1);
         // Garbage gives an empty book rather than a crash.
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(load_sell_book(&path), SellBook::default());

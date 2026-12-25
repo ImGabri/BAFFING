@@ -398,8 +398,9 @@ pub fn note_ah_countdown() {
 /// a median 2.8 s behind a listing (2026-12-15..21, none won).
 pub const GUI_QUIET_AFTER_FLIP_MS: u64 = 5_000;
 /// ... and this long after Coflnet's countdown: the burst it announces lands
-/// ~10 s later and lasts a few seconds.
-pub const GUI_QUIET_AFTER_COUNTDOWN_MS: u64 = 20_000;
+/// ~10 s later and lasts a few seconds, without Premium+ 20-30 s later (52% of
+/// 318 flips, 2026-12-24/25; it was 20 s).
+pub const GUI_QUIET_AFTER_COUNTDOWN_MS: u64 = 30_000;
 
 /// Whether an AH flip is likely within the next few seconds: one came in
 /// the last [`GUI_QUIET_AFTER_FLIP_MS`], or a countdown in the last

@@ -66,9 +66,10 @@ const REPICK_AFTER: Duration = Duration::from_secs(600);
 /// alone for [`MISSED_REST`].
 const MAX_MISSES: u32 = 2;
 const MISSED_REST: Duration = Duration::from_secs(3 * 3600);
-/// Most units per order: two stacks, or two books (one slot each).
+/// Most units per order: two stacks, or ten books (one slot each). Real orders
+/// of 6-10 books made 930k each (n=10), of 11 and more 411k (n=12).
 const MAX_UNITS: u64 = 128;
-const MAX_BOOKS: u64 = 2;
+const MAX_BOOKS: u64 = 10;
 /// Price differences under this are float noise.
 const EPS: f64 = 0.05;
 

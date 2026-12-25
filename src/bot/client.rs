@@ -41,7 +41,7 @@ type ScoreboardTeams = Arc<RwLock<HashMap<String, (String, String, Vec<String>)>
 /// Context of the bazaar order currently being managed by the startup workflow:
 /// (is_buy_order, item_tag, order_identity, filled_amount)
 type ManagingOrderContext =
-    Arc<RwLock<Option<(bool, String, Option<(bool, String)>, Option<u64>)>>>;
+    Arc<RwLock<Option<(bool, String, Option<(bool, String)>, Option<u64>, f64)>>>;
 
 /// Connection wait duration (seconds) - time to wait for bot connection to establish
 const CONNECTION_WAIT_SECONDS: u64 = 2;
@@ -599,18 +599,19 @@ pub fn note_sell_recommendation(item_name: &str, price_per_unit: f64) {
     });
 }
 
-/// Our sell offer for this item was cancelled and its items refunded: the
-/// next offer for it is a relist of the same lot.
-fn note_sell_offer_cancelled(item_name: &str) {
+/// Our sell offer for this item at about `unit_price` was cancelled and its
+/// items refunded: the next offer for it is a relist of the same lot.
+fn note_sell_offer_cancelled(item_name: &str, unit_price: f64) {
     let key = sell_offer_key(item_name);
     let now = unix_now();
-    crate::bazaar_pricing::with_sell_book(|b| ((), b.cancelled(&key, now)));
+    crate::bazaar_pricing::with_sell_book(|b| ((), b.cancelled(&key, unit_price, now)));
 }
 
-/// Our sell offer for this item filled and was claimed in full.
-fn forget_sell_offer(item_name: &str) {
+/// Our sell offer for this item at about `unit_price` filled and was claimed
+/// in full.
+fn forget_sell_offer(item_name: &str, unit_price: f64) {
     let key = sell_offer_key(item_name);
-    crate::bazaar_pricing::with_sell_book(|b| ((), b.forget(&key)));
+    crate::bazaar_pricing::with_sell_book(|b| ((), b.forget(&key, unit_price)));
 }
 
 /// Item from "[Bazaar] Cancelled! Refunded 28x Fine Sapphire Gemstone from
@@ -696,8 +697,8 @@ pub fn parse_sell_undercut(message: &str) -> Option<(String, f64)> {
     (!item.is_empty() && price > 0.0).then(|| (item.to_string(), price))
 }
 
-fn sell_prices(item_name: &str) -> Option<SellPrices> {
-    crate::bazaar_pricing::sell_offer(&sell_offer_key(item_name))
+fn sell_prices(item_name: &str, unit_price: f64) -> Option<SellPrices> {
+    crate::bazaar_pricing::sell_offer(&sell_offer_key(item_name), unit_price)
 }
 
 /// Letters and spaces only, for matching an inventory item name against a
@@ -753,7 +754,7 @@ fn forget_refunded_sell_offers(clean_message: &str) {
     if refunded {
         if let Some(key) = refunded_sell_offer_key(clean_message) {
             let now = unix_now();
-            crate::bazaar_pricing::with_sell_book(|b| ((), b.cancelled(&key, now)));
+            crate::bazaar_pricing::with_sell_book(|b| ((), b.refunded(&key, now)));
         }
     }
     let message = sell_offer_key(clean_message);
@@ -2626,10 +2627,11 @@ pub struct BotClientState {
     /// Context of the order currently being processed in the ManageOrders iteration.
     /// Stored when clicking an order in Branch B so that Branch C (separate "Order options"
     /// window) can apply the same `cancel_due_to_age` logic.
-    /// Fields: `(is_buy, order_display_name, order_identity, filled_amount)` where
-    /// `order_identity` is the `(is_buy, item_tag)` tuple used by
-    /// `should_cancel_open_order_due_to_age()`, and `filled_amount` is the actual
-    /// filled quantity parsed from the "Filled: X/Y" lore line.
+    /// Fields: `(is_buy, order_display_name, order_identity, filled_amount,
+    /// unit_price)` where `order_identity` is the `(is_buy, item_tag)` tuple used
+    /// by `order_age_cancel_reason()`, `filled_amount` is the actual filled
+    /// quantity parsed from the "Filled: X/Y" lore line, and `unit_price` is the
+    /// window's price per unit (0 when unreadable).
     pub managing_order_context: ManagingOrderContext,
     /// Cached "My Auctions" JSON shared with BotClient for instant replies.
     pub cached_my_auctions_json: Arc<RwLock<Option<String>>>,
@@ -6619,8 +6621,12 @@ async fn handle_window_interaction(
                 }
                 info!("[Bazaar] Confirm screen: clicking slot {}", CONFIRM_SLOT);
                 if !bazaar_click(bot, state, window_id, CONFIRM_SLOT as i16, generation).await {
-                    // No click, no order: nothing to report as placed.
-                    if owns_window_flow(state, window_id, BotState::Bazaar, generation) {
+                    // No click, no order: nothing to report as placed. The click
+                    // may have been refused because Hypixel just closed the
+                    // window: then there is nothing to close either.
+                    if owns_window_flow(state, window_id, BotState::Bazaar, generation)
+                        && open_menu_id(bot) == Some(i32::from(window_id))
+                    {
                         send_raw_close(bot, window_id, &state.handlers);
                     }
                     end_flow(state, BotState::Bazaar, generation);
@@ -7776,9 +7782,11 @@ async fn handle_window_interaction(
                 // fit back into the inventory stays: they would go to the stash.
                 let free_slots = count_empty_player_slots(bot);
                 let cancel_due = |o: &OrderEntry| {
-                    !o.4 && should_cancel_open_order_due_to_age(o.2.clone(), cancel_mins)
+                    // Only what is not sold yet comes back.
+                    let unsold = o.6.saturating_sub(o.5.unwrap_or(0));
+                    !o.4 && order_age_cancel_reason(o.2.clone(), o.7, cancel_mins).is_some()
                         && (o.2.as_ref().is_some_and(|(is_buy, _)| *is_buy)
-                            || refund_has_room(&clean_order_item_name(&o.1, &o.2), o.6, free_slots))
+                            || refund_has_room(&clean_order_item_name(&o.1, &o.2), unsold, free_slots))
                 };
                 let to_cancel = if target_item.is_some() || cancel_open {
                     0
@@ -7917,6 +7925,7 @@ async fn handle_window_interaction(
                             order_name.clone(),
                             order_identity.clone(),
                             order_filled_amount,
+                            order_unit_price,
                         ));
 
                         // From here the AH countdown leaves the claim to finish,
@@ -7999,11 +8008,11 @@ async fn handle_window_interaction(
                             if !order_is_buy && !partly_filled {
                                 // Fully filled and claimed: the next offer is a new lot.
                                 match &order_identity {
-                                    Some((_, item)) => forget_sell_offer(item),
-                                    None => forget_sell_offer(&clean_order_item_name(
-                                        &order_name,
-                                        &order_identity,
-                                    )),
+                                    Some((_, item)) => forget_sell_offer(item, order_unit_price),
+                                    None => forget_sell_offer(
+                                        &clean_order_item_name(&order_name, &order_identity),
+                                        order_unit_price,
+                                    ),
                                 }
                             }
                             let _ = state.event_tx.send(BotEvent::BazaarOrderCollected {
@@ -8069,14 +8078,14 @@ async fn handle_window_interaction(
                 }
 
                 let order_ctx = state.managing_order_context.read().clone();
-                let (order_name, order_identity, order_filled_amount) = match &order_ctx {
-                    Some((_is_buy, name, identity, filled)) => {
-                        (name.clone(), identity.clone(), *filled)
-                    }
-                    None => (String::new(), None, None),
-                };
-                let order_identity_for_clean =
-                    order_ctx.as_ref().and_then(|(_, _, id, _)| id.clone());
+                let (order_name, order_identity, order_filled_amount, order_unit_price) =
+                    match &order_ctx {
+                        Some((_is_buy, name, identity, filled, unit_price)) => {
+                            (name.clone(), identity.clone(), *filled, *unit_price)
+                        }
+                        None => (String::new(), None, None, 0.0),
+                    };
+                let order_identity_for_clean = order_identity.clone();
 
                 let name_key = normalize_bazaar_order_text(&order_name);
                 if !name_key.is_empty() && state.manage_orders_processed.read().contains(&name_key)
@@ -8091,7 +8100,7 @@ async fn handle_window_interaction(
                     // Protect recently-placed orders (< 5 min) from cancellation,
                     // even in cancel_open (startup) mode.
                     // Not before a rest break: a buy must not stay open offline.
-                    let too_young_to_cancel = is_order_below_min_cancel_age(&order_identity)
+                    let too_young_to_cancel = is_order_below_min_cancel_age(&order_identity, order_unit_price)
                         && !crate::bazaar_cleanup::PRE_BREAK.load(Ordering::Relaxed);
                     if too_young_to_cancel {
                         info!(
@@ -8107,6 +8116,7 @@ async fn handle_window_interaction(
                     } else {
                         order_age_cancel_reason(
                             order_identity.clone(),
+                            order_unit_price,
                             state.bazaar_order_cancel_minutes_per_million,
                         )
                     };
@@ -8201,7 +8211,7 @@ async fn handle_window_interaction(
                                 .await
                                 {
                                     partial_collected = true;
-                                    if let Some((ctx_is_buy, _, _, _)) = order_ctx.as_ref() {
+                                    if let Some((ctx_is_buy, ..)) = order_ctx.as_ref() {
                                         let _ =
                                             state.event_tx.send(BotEvent::BazaarOrderCollected {
                                                 item_name: clean_order_item_name(
@@ -8318,7 +8328,7 @@ async fn handle_window_interaction(
                                 )
                                 .await
                                 {
-                                    if let Some((ctx_is_buy, _, _, _)) = order_ctx.as_ref() {
+                                    if let Some((ctx_is_buy, ..)) = order_ctx.as_ref() {
                                         let _ =
                                             state.event_tx.send(BotEvent::BazaarOrderCollected {
                                                 item_name: clean_order_item_name(
@@ -8366,12 +8376,13 @@ async fn handle_window_interaction(
                                                     .order_cancel_failures
                                                     .write()
                                                     .remove(&cancel_fail_key);
-                                                if let Some((ctx_is_buy, _, _, _)) =
+                                                if let Some((ctx_is_buy, ..)) =
                                                     order_ctx.as_ref()
                                                 {
                                                     if !*ctx_is_buy {
                                                         note_sell_offer_cancelled(
                                                             &sell_record_name,
+                                                            order_unit_price,
                                                         );
                                                     }
                                                     let _ = state.event_tx.send(
@@ -8426,9 +8437,12 @@ async fn handle_window_interaction(
                                             .order_cancel_failures
                                             .write()
                                             .remove(&cancel_fail_key);
-                                        if let Some((ctx_is_buy, _, _, _)) = order_ctx.as_ref() {
+                                        if let Some((ctx_is_buy, ..)) = order_ctx.as_ref() {
                                             if !*ctx_is_buy {
-                                                note_sell_offer_cancelled(&sell_record_name);
+                                                note_sell_offer_cancelled(
+                                                    &sell_record_name,
+                                                    order_unit_price,
+                                                );
                                             }
                                             let _ = state.event_tx.send(
                                                 BotEvent::BazaarOrderCancelled {
@@ -9739,13 +9753,6 @@ fn last_logged_order_timestamp(is_buy: bool, item_name: &str) -> Option<i64> {
 /// give them at least 5 minutes to fill.
 const MIN_ORDER_AGE_BEFORE_CANCEL_SECS: u64 = 300; // 5 minutes
 
-fn should_cancel_open_order_due_to_age(
-    order_identity: Option<(bool, String)>,
-    cancel_minutes_per_million: u64,
-) -> bool {
-    order_age_cancel_reason(order_identity, cancel_minutes_per_million).is_some()
-}
-
 /// Whether the goods of a cancelled sell offer fit back into the inventory.
 fn refund_has_room(item_name: &str, units: u64, free_slots: usize) -> bool {
     let tag = crate::bazaar_market::tag_for_name(item_name);
@@ -9763,9 +9770,13 @@ fn refund_has_room(item_name: &str, units: u64, free_slots: usize) -> bool {
 ///   while still the best bid).
 /// - Sell offers: `bazaar_pricing::sell_relist` — only once
 ///   `bazaar_sell_relist_minutes` old and the market moved, never while
-///   holding the best offer, never when the floor leaves no lower price.
+///   holding the best offer, never when the floor leaves no lower price. Every
+///   offer has its own clock, found by its `unit_price`. While order slots are
+///   short, the other offers of a due one's item come down with it and go back
+///   up as one lot (`bazaar_pricing::joins_relist`).
 fn order_age_cancel_reason(
     order_identity: Option<(bool, String)>,
+    unit_price: f64,
     cancel_minutes_per_million: u64,
 ) -> Option<String> {
     if cancel_minutes_per_million == 0 || crate::bazaar_cleanup::is_active() {
@@ -9781,39 +9792,54 @@ fn order_age_cancel_reason(
         return crate::bazaar_pricing::buy_order_cancel_due(age, max)
             .then(|| format!("buy order is {} min old (max {} min)", age / 60, max / 60));
     }
-    let offer = sell_prices(&item_name);
-    let placed = match offer {
-        Some(o) => o.placed_unix,
-        None => last_logged_order_info(false, &item_name)?.0.max(0) as u64,
-    };
-    let age = now.saturating_sub(placed);
-    let Some(offer) = offer else {
+    let Some(offer) = sell_prices(&item_name, unit_price) else {
         // No price on record (orders window lore unreadable): stale rule only.
+        let placed = last_logged_order_info(false, &item_name)?.0.max(0) as u64;
+        let age = now.saturating_sub(placed);
         return (age >= crate::bazaar_pricing::SELL_STALE_SECS)
             .then(|| format!("sell offer is {} min old, price unknown", age / 60));
     };
     let quote = crate::bazaar_pricing::fresh_quote(&item_name, None);
-    let input = crate::bazaar_pricing::SellRelistInput {
-        age_secs: age,
-        listed: offer.listed,
-        relists: offer.relists,
-        best_ask: quote.map(|q| q.best_ask).filter(|a| *a > 0.0),
-        best_bid: quote.map(|q| q.best_bid),
-        lowest_recommendation: offer.recommended,
-        floor: crate::bazaar_pricing::sell_floor_now(&item_name),
-        relist_after_secs: crate::bazaar_pricing::sell_relist_secs(),
+    let floor = crate::bazaar_pricing::sell_floor_now(&item_name);
+    let offers = crate::bazaar_pricing::sell_offers(&sell_offer_key(&item_name));
+    let relist_of = |o: &SellPrices| {
+        crate::bazaar_pricing::sell_relist(&crate::bazaar_pricing::SellRelistInput {
+            age_secs: now.saturating_sub(o.placed_unix),
+            listed: o.listed,
+            relists: o.relists,
+            best_ask: quote
+                .map(|q| q.best_ask)
+                .filter(|a| *a > 0.0)
+                .map(|a| crate::bazaar_pricing::best_ask_for(&offers, o, a)),
+            best_bid: quote.map(|q| q.best_bid),
+            lowest_recommendation: o.recommended,
+            floor,
+            relist_after_secs: crate::bazaar_pricing::sell_relist_secs(),
+        })
     };
-    let relist = crate::bazaar_pricing::sell_relist(&input)?;
-    Some(format!(
-        "sell offer @ {:.1} is {} min old (relists {}): {:?}{}",
-        offer.listed,
-        age / 60,
-        offer.relists,
-        relist.reason,
-        relist
-            .target
-            .map_or(String::new(), |t| format!(", back at about {:.1}", t))
-    ))
+    let age = now.saturating_sub(offer.placed_unix) / 60;
+    if let Some(relist) = relist_of(&offer) {
+        return Some(format!(
+            "sell offer @ {:.1} is {} min old (relists {}): {:?}{}",
+            offer.listed,
+            age,
+            offer.relists,
+            relist.reason,
+            relist
+                .target
+                .map_or(String::new(), |t| format!(", back at about {:.1}", t))
+        ));
+    }
+    let free_slots = crate::bazaar_sell_hold::free_slots();
+    crate::bazaar_pricing::joins_relist(&offers, &offer, now, free_slots, |o| {
+        relist_of(o).is_some()
+    })
+    .then(|| {
+        format!(
+            "sell offer @ {:.1} is {} min old and goes back up as one lot with the item's others",
+            offer.listed, age
+        )
+    })
 }
 
 /// Returns true if the order has a known placement time that is less than
@@ -9821,23 +9847,17 @@ fn order_age_cancel_reason(
 /// orders from cancellation even in cancel_open (startup) mode.
 /// Returns false when the identity is unknown or no log entry exists (cannot
 /// determine age → assume old enough).
-fn is_order_below_min_cancel_age(order_identity: &Option<(bool, String)>) -> bool {
-    let (is_buy, item_name) = match order_identity {
-        Some(ref id) => (id.0, id.1.as_str()),
-        None => return false,
-    };
-    match last_logged_order_info(is_buy, item_name) {
-        Some((last_logged, _)) => {
-            let now = chrono::Utc::now().timestamp();
-            let age_secs = if now > last_logged {
-                (now - last_logged) as u64
-            } else {
-                0
-            };
-            age_secs < MIN_ORDER_AGE_BEFORE_CANCEL_SECS
-        }
-        None => false,
-    }
+///
+/// A sell offer goes by its own record, found by its `unit_price`: the log only
+/// tells when the item's newest order went up, and a new part would keep an
+/// older one from being relisted.
+fn is_order_below_min_cancel_age(order_identity: &Option<(bool, String)>, unit_price: f64) -> bool {
+    let Some((is_buy, item_name)) = order_identity else { return false };
+    let own_record = if *is_buy { None } else { sell_prices(item_name, unit_price) };
+    own_record
+        .map(|offer| offer.placed_unix)
+        .or_else(|| last_logged_order_info(*is_buy, item_name).map(|(at, _)| at.max(0) as u64))
+        .is_some_and(|placed| unix_now().saturating_sub(placed) < MIN_ORDER_AGE_BEFORE_CANCEL_SECS)
 }
 
 /// Append an unclaimed bazaar order to `pending_claims.log` with an RFC 3339 timestamp.
@@ -12086,36 +12106,44 @@ mod duplicate_sell_tests {
 
     #[test]
     fn sell_offer_records_track_price_recommendations_and_relists() {
-        note_sell_offer_placed("Test Undercut Shard", 2, 50.0);
+        let item = "Test Undercut Shard";
+        note_sell_offer_placed(item, 2, 50.0);
         note_sell_recommendation("§aTest Undercut Shard", 50.5);
-        note_sell_recommendation("Test Undercut Shard", 49.9);
-        note_sell_recommendation("Test Undercut Shard", 50.2);
-        let rec = sell_prices("Test Undercut Shard").unwrap();
+        note_sell_recommendation(item, 49.9);
+        note_sell_recommendation(item, 50.2);
+        let rec = sell_prices(item, 50.0).unwrap();
         assert_eq!(rec.listed, 50.0);
         assert_eq!(rec.recommended, Some(49.9));
         assert_eq!(rec.relists, 0);
-        // A new offer with no cancel in between: a new lot, no recommendation.
-        note_sell_offer_placed("Test Undercut Shard", 2, 49.9);
-        let rec = sell_prices("Test Undercut Shard").unwrap();
-        assert_eq!(rec.recommended, None);
-        assert_eq!(rec.relists, 0);
-        // Cancelled (refund chat) and put back: relist #1, then #2 via the
-        // ManageOrders cancel.
-        forget_refunded_sell_offers(
-            "[Bazaar] Cancelled! Refunded 2x Test Undercut Shard from cancelling Sell Offer!",
-        );
-        assert_eq!(sell_prices("Test Undercut Shard"), None, "cancelled: not live");
-        note_sell_offer_placed("Test Undercut Shard", 2, 48.0);
-        assert_eq!(sell_prices("Test Undercut Shard").unwrap().relists, 1);
-        note_sell_offer_cancelled("test undercut shard");
-        note_sell_offer_placed("Test Undercut Shard", 2, 47.0);
-        assert_eq!(sell_prices("Test Undercut Shard").unwrap().relists, 2);
+        // A second offer of the item is a lot of its own; the first keeps its record.
+        note_sell_offer_placed(item, 2, 49.0);
+        assert_eq!(sell_prices(item, 49.0).unwrap().recommended, None);
+        assert_eq!(sell_prices(item, 50.0).unwrap().recommended, Some(49.9));
+        // The refund chat could mean either: the orders window says which.
+        let refund = "[Bazaar] Cancelled! Refunded 2x Test Undercut Shard from cancelling Sell Offer!";
+        forget_refunded_sell_offers(refund);
+        assert_eq!(sell_prices(item, 50.0).unwrap().listed, 50.0);
+        note_sell_offer_cancelled(item, 50.0);
+        assert_eq!(sell_prices(item, 50.0).unwrap().listed, 49.0, "only the other one is left");
+        // Its chat line coming in late must not take the other one down.
+        forget_refunded_sell_offers(refund);
+        assert_eq!(sell_prices(item, 49.0).unwrap().listed, 49.0);
+        // Put back: relist #1.
+        note_sell_offer_placed(item, 2, 48.0);
+        assert_eq!(sell_prices(item, 48.0).unwrap().relists, 1);
+        assert_eq!(sell_prices(item, 49.0).unwrap().relists, 0);
+        // Both cancelled and back as one lot: one more than the older one had.
+        note_sell_offer_cancelled("test undercut shard", 48.0);
+        note_sell_offer_cancelled("test undercut shard", 49.0);
+        assert_eq!(sell_prices(item, 48.0), None, "cancelled: not live");
+        note_sell_offer_placed(item, 4, 47.0);
+        assert_eq!(sell_prices(item, 47.0).unwrap().relists, 2);
         // Claimed in full: gone, the next offer is a new lot.
-        forget_sell_offer("Test Undercut Shard");
-        assert_eq!(sell_prices("Test Undercut Shard"), None);
+        forget_sell_offer(item, 47.0);
+        assert_eq!(sell_prices(item, 47.0), None);
         // Recommendations for items we are not selling are ignored.
         note_sell_recommendation("Test Not Listed Shard", 1.0);
-        assert_eq!(sell_prices("Test Not Listed Shard"), None);
+        assert_eq!(sell_prices("Test Not Listed Shard", 1.0), None);
     }
 
     #[test]
@@ -12138,8 +12166,8 @@ mod duplicate_sell_tests {
         forget_refunded_sell_offers(
             "[Bazaar] Cancelled! Refunded 1x Test Diamond Block from cancelling Sell Offer!",
         );
-        assert!(sell_prices("Test Diamond").is_some());
-        assert!(sell_prices("Test Diamond Block").is_none());
+        assert!(sell_prices("Test Diamond", 10.0).is_some());
+        assert!(sell_prices("Test Diamond Block", 1000.0).is_none());
     }
 
     #[test]
@@ -13358,14 +13386,14 @@ mod tests {
     #[test]
     fn test_is_order_below_min_cancel_age_none_identity() {
         // Unknown identity → cannot determine age → not too young
-        assert!(!is_order_below_min_cancel_age(&None));
+        assert!(!is_order_below_min_cancel_age(&None, 0.0));
     }
 
     #[test]
     fn test_is_order_below_min_cancel_age_no_log_entry() {
         // Order with no log entry → cannot determine age → not too young
         let identity = Some((true, "nonexistent_item_xyz_9999".to_string()));
-        assert!(!is_order_below_min_cancel_age(&identity));
+        assert!(!is_order_below_min_cancel_age(&identity, 0.0));
     }
 
     #[test]
@@ -13381,9 +13409,23 @@ mod tests {
         log_bazaar_order_placed(true, &item_name, 1_000_000.0);
         let identity = Some((true, item_name));
         assert!(
-            is_order_below_min_cancel_age(&identity),
+            is_order_below_min_cancel_age(&identity, 0.0),
             "just-placed order should be below min cancel age"
         );
+    }
+
+    #[test]
+    fn a_new_part_does_not_keep_an_older_sell_offer_up() {
+        let item = "unit test two parts";
+        log_bazaar_order_placed(false, item, 1_000_000.0);
+        crate::bazaar_pricing::with_sell_book(|b| {
+            b.placed(item, 420_115.8, unix_now() - 2_700);
+            b.placed(item, 420_114.7, unix_now() - 120);
+            ((), true)
+        });
+        let identity = Some((false, item.to_string()));
+        assert!(!is_order_below_min_cancel_age(&identity, 420_115.8), "45 min old");
+        assert!(is_order_below_min_cancel_age(&identity, 420_114.7), "2 min old");
     }
 
     #[test]

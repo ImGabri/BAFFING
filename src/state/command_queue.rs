@@ -235,6 +235,44 @@ impl CommandQueue {
         }
     }
 
+    /// Let the first waiting bazaar command run before the current one, which
+    /// goes back right behind it with its id unchanged. False when none waits.
+    /// Used while a listing waits for the AH flip window to end: bazaar work
+    /// gives way to a buy, a listing doesn't.
+    pub fn requeue_current_behind_bazaar(&self) -> bool {
+        let is_bazaar = |c: &QueuedCommand| {
+            matches!(
+                c.command_type,
+                CommandType::BazaarBuyOrder { .. }
+                    | CommandType::BazaarSellOrder { .. }
+                    | CommandType::ManageOrders { .. }
+            )
+        };
+        if !self.queue.read().iter().any(is_bazaar) {
+            return false;
+        }
+        // Released before the queue lock, as in requeue_current_behind_buys.
+        let taken = self.current_command.write().take();
+        let Some(cmd) = taken else { return false };
+        let mut queue = self.queue.write();
+        let mut pos = queue
+            .iter()
+            .position(|c| !matches!(c.command_type, CommandType::PurchaseAuction { .. }))
+            .unwrap_or(queue.len());
+        if let Some(bazaar) = queue
+            .iter()
+            .position(is_bazaar)
+            .and_then(|i| queue.remove(i))
+        {
+            queue.insert(pos, bazaar);
+            pos += 1;
+        }
+        queue.insert(pos, cmd);
+        drop(queue);
+        self.notify.notify_one();
+        true
+    }
+
     /// Peek at the next command waiting in the queue (ignoring the
     /// currently-executing command).  Used by the processor loop to detect
     /// higher-priority commands that should preempt the running one.
@@ -534,6 +572,31 @@ mod tests {
         assert!(q.contains_command_id(&id));
         assert_eq!(names(&q), vec!["flip", "claiming sold item"]);
         assert!(q.critical_queued());
+    }
+
+    #[test]
+    fn bazaar_work_passes_a_held_listing() {
+        let q = CommandQueue::new();
+        let id = q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
+        q.start_current().unwrap();
+        assert!(!q.requeue_current_behind_bazaar(), "nothing to let pass");
+        assert!(q.peek().is_some_and(|c| c.id == id), "still the current one");
+        q.enqueue(CommandType::ClaimPurchasedItem, CommandPriority::High, false);
+        q.enqueue(dummy_bazaar_buy(), CommandPriority::Normal, true);
+        q.enqueue(buy("flip", 1_000_000, 3_000_000), CommandPriority::Critical, false);
+        assert!(q.requeue_current_behind_bazaar());
+        assert_eq!(
+            names(&q),
+            ["flip", "bazaar buy order", "claiming sold item", "claiming purchased item"]
+        );
+        assert!(q.contains_command_id(&id));
+        // Each pass takes one bazaar command with it: it can't go on forever.
+        q.start_current().unwrap();
+        q.complete_current();
+        q.start_current().unwrap();
+        q.complete_current();
+        assert_eq!(q.start_current().unwrap().id, id);
+        assert!(!q.requeue_current_behind_bazaar());
     }
 
     #[test]

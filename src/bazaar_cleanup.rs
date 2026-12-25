@@ -575,19 +575,24 @@ pub fn forced_instasell_ok_now(inventory_json: &str) -> Result<(), String> {
     if age().is_none_or(|a| a > Duration::from_secs(300)) {
         return Err("no current bazaar prices".into());
     }
-    forced_instasell_ok(inventory_json, |tag| {
-        quote_by_tag(tag).map(|q| Quote { best_bid: q.best_bid, best_ask: q.best_ask })
+    let quote =
+        |tag: &str| quote_by_tag(tag).map(|q| Quote { best_bid: q.best_bid, best_ask: q.best_ask });
+    forced_instasell_ok(inventory_json, quote, |id| {
+        let name = crate::bazaar_market::display_name(id);
+        crate::bazaar_pricing::never_sell(name.as_deref().unwrap_or(id), Some(id))
     })
 }
 
 /// Whether the last resort against a full inventory, "Sell Inventory Now", may
 /// go out. The button sells every bazaar good in the inventory to the best buy
-/// order, so a single good far below its offers, or a book that can't be read,
-/// forbids it. `quote` knows every product of the bazaar: what it doesn't know,
-/// and a book with several enchantments, the button leaves alone.
+/// order, so a single good far below its offers, one that is never to be sold
+/// (`keep`, by product id), or a book that can't be read, forbids it. `quote`
+/// knows every product of the bazaar: what it doesn't know, and a book with
+/// several enchantments, the button leaves alone.
 fn forced_instasell_ok(
     inventory_json: &str,
     quote: impl Fn(&str) -> Option<Quote>,
+    keep: impl Fn(&str) -> bool,
 ) -> Result<(), String> {
     let v: serde_json::Value =
         serde_json::from_str(inventory_json).map_err(|e| format!("inventory unreadable: {e}"))?;
@@ -613,6 +618,9 @@ fn forced_instasell_ok(
     }
     for (id, count) in units {
         let Some(q) = quote(&id) else { continue };
+        if keep(&id) {
+            return Err(format!("{id} is on bazaar_never_sell_items"));
+        }
         let loss = (q.best_ask - q.best_bid).max(0.0) * count as f64;
         if q.best_bid < FORCED_INSTASELL_RATIO * q.best_ask && loss > FORCED_INSTASELL_LOSS {
             return Err(format!(
@@ -1425,22 +1433,27 @@ mod tests {
             let (best_bid, best_ask) = match id {
                 "FUMING_POTATO_BOOK" => (1_338_967.0, 1_377_496.0),
                 "THIN_GOOD" => (400_000.0, 1_000_000.0),
+                "KEPT_GOOD" => (99.0, 100.0),
                 "ENCHANTMENT_BLAST_PROTECTION_6" => (0.1, 87.5),
                 "ENCHANTMENT_FEATHER_FALLING_10" => (900_000.0, 2_500_000.0),
                 _ => return None,
             };
             Some(Quote { best_bid, best_ask })
         };
+        let ok = |inv: &str| forced_instasell_ok(inv, quote, |id| id == "KEPT_GOOD");
         let books: Vec<_> = (9..40).map(|i| (i, "FUMING_POTATO_BOOK", 1)).collect();
-        assert_eq!(forced_instasell_ok(&inventory_of(&books), quote), Ok(()));
+        assert_eq!(ok(&inventory_of(&books)), Ok(()));
         // Not on the bazaar: the button leaves it alone, and alone it is no use.
         assert_eq!(
-            forced_instasell_ok(&inventory_of(&[(9, "HYPERION", 1), (10, "FUMING_POTATO_BOOK", 1)]), quote),
+            ok(&inventory_of(&[(9, "HYPERION", 1), (10, "FUMING_POTATO_BOOK", 1)])),
             Ok(())
         );
-        assert!(forced_instasell_ok(&inventory_of(&[(9, "HYPERION", 1)]), quote).is_err());
-        assert!(forced_instasell_ok(&inventory_of(&[(9, "THIN_GOOD", 1)]), quote).is_err());
-        assert!(forced_instasell_ok("", quote).is_err());
+        assert!(ok(&inventory_of(&[(9, "HYPERION", 1)])).is_err());
+        assert!(ok(&inventory_of(&[(9, "THIN_GOOD", 1)])).is_err());
+        assert!(ok("").is_err());
+        // On the owner's never-sell list: the button would sell it too.
+        let kept = inventory_of(&[(9, "KEPT_GOOD", 1), (10, "FUMING_POTATO_BOOK", 1)]);
+        assert!(ok(&kept).unwrap_err().contains("bazaar_never_sell_items"));
 
         let book = |enchants: serde_json::Value| {
             let mut v = vec![serde_json::Value::Null; 46];
@@ -1452,7 +1465,7 @@ mod tests {
             serde_json::json!({ "slots": v }).to_string()
         };
         // Junk may go, a good book not. What the bazaar doesn't trade stays anyway.
-        let check = |e| forced_instasell_ok(&book(e), quote);
+        let check = |e| ok(&book(e));
         assert_eq!(check(serde_json::json!({"blast_protection": 6})), Ok(()));
         assert!(check(serde_json::json!({"feather_falling": 10})).unwrap_err().contains("FEATHER_FALLING_10"));
         assert_eq!(check(serde_json::json!({"sharpness": 7})), Ok(()));

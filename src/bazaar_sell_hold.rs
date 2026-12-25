@@ -31,10 +31,11 @@ use crate::bazaar_tracker::{BazaarOrderTracker, BAZAAR_ORDER_LIMIT};
 use crate::state::CommandQueue;
 use crate::types::{CommandPriority, CommandType};
 
-/// A partial lot worth this much gets its own offer at once.
-pub const SMALL_LOT_VALUE: f64 = 1_000_000.0;
+/// A partial lot worth this much gets its own offer at once. (1M and 10 min
+/// until 2026-12-25: 205 part-lot offers under 5M took 54 slot-hours in 3 days.)
+pub const SMALL_LOT_VALUE: f64 = 5_000_000.0;
 /// Longest wait for the rest of a lot.
-pub const FILLING_HOLD: Duration = Duration::from_secs(600);
+pub const FILLING_HOLD: Duration = Duration::from_secs(1200);
 /// How long a count of the open orders is trusted without a new look at the
 /// orders window (visited every 150 s or so).
 const COUNT_MAX_AGE: Duration = Duration::from_secs(600);
@@ -348,9 +349,11 @@ fn situation(
     let key = item_key(name);
     Lot {
         units: units_waiting(name, tag, inventory, tracker),
-        // "Filled" orders too: their rest is claimed in a moment.
+        // "Filled" orders too: their rest is claimed in a moment. Not a lot
+        // that comes back from a cancel: it was on the market a minute ago.
         filling: !need_room
             && !crate::bazaar_cleanup::ignores_ah_window()
+            && !crate::bazaar_pricing::awaits_relist(|k| item_key(k) == key)
             && tracker
                 .get_orders()
                 .iter()
@@ -391,7 +394,7 @@ pub fn intercept(
             price_per_unit * lot.units as f64 / 1e6,
             match reason {
                 HoldReason::BookFull => "no free order slot, the most valuable lot goes first",
-                HoldReason::Filling => "small part of a lot, its buy order is still filling (10 min at most)",
+                HoldReason::Filling => "small part of a lot, its buy order is still filling (20 min at most)",
             }
         );
     }
@@ -564,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_part_of_a_filling_lot_waits_for_the_rest_or_ten_minutes() {
+    fn a_small_part_of_a_filling_lot_waits_for_the_rest_or_twenty_minutes() {
         let t0 = Instant::now();
         let mut s = SellHold { used: Some((15, t0)), ..Default::default() };
         let offer = |s: &mut SellHold, units, filling, at| {
@@ -575,17 +578,18 @@ mod tests {
         assert_eq!(offer(&mut s, 9, true, t0 + secs(300)), Some(HoldReason::Filling));
         let key = "fine amethyst gemstone";
         let next = |s: &mut SellHold, l, at| s.next(&lots(&[(key, l)]), LIMIT, at).map(|(h, _)| h.units);
-        assert_eq!(next(&mut s, lot(9, true), t0 + secs(599)), None);
-        // Ten minutes after the first part: sold in one offer.
+        s.used = Some((15, t0 + secs(1_000)));
+        assert_eq!(next(&mut s, lot(9, true), t0 + secs(1_199)), None);
+        // Twenty minutes after the first part: sold in one offer.
         let mut late = SellHold { used: s.used, held: s.held.clone(), refused_at: None };
-        late.used = Some((15, t0 + secs(500)));
-        assert_eq!(next(&mut late, lot(9, true), t0 + secs(600)), Some(9));
+        assert_eq!(next(&mut late, lot(9, true), t0 + secs(1_200)), Some(9));
         // Sooner when the lot is worth it, or the buy order is done or gone.
         let mut rest = SellHold { used: s.used, held: s.held.clone(), refused_at: None };
-        assert_eq!(next(&mut rest, lot(128, true), t0 + secs(310)), Some(128));
-        assert_eq!(next(&mut s, lot(9, false), t0 + secs(310)), Some(9));
+        assert_eq!(next(&mut rest, lot(128, true), t0 + secs(1_010)), None, "3.9M: still small");
+        assert_eq!(next(&mut rest, lot(165, true), t0 + secs(1_010)), Some(165));
+        assert_eq!(next(&mut s, lot(9, false), t0 + secs(1_010)), Some(9));
         // A big part is never held.
-        assert_eq!(s.offer("Ruby", None, 1_000_000.0, lot(1, true), LIMIT, t0), None);
+        assert_eq!(s.offer("Ruby", None, 5_000_000.0, lot(1, true), LIMIT, t0), None);
     }
 
     #[test]
@@ -629,5 +633,21 @@ mod tests {
         assert!(situation("Fine Amethyst Gemstone", None, &inv, &tracker, false).filling);
         assert!(!situation("Fine Amethyst Gemstone", None, &inv, &tracker, true).filling, "room is short");
         assert!(!situation("Golden Tooth", None, &inv, &tracker, false).filling);
+        // A relist goes straight back up, whatever is still filling.
+        tracker.add_order("Hold Test's Relist".into(), 128, 27_326.0, true);
+        let relist = || situation("Hold Test's Relist", None, &inv, &tracker, false).filling;
+        assert!(relist());
+        let book = |f: &dyn Fn(&mut crate::bazaar_pricing::SellBook)| {
+            crate::bazaar_pricing::with_sell_book(|b| (f(b), true))
+        };
+        book(&|b| {
+            b.placed("hold test's relist", 30_000.0, 1_000);
+            b.cancelled("hold test's relist", 30_000.0, 3_000);
+        });
+        assert!(!relist());
+        book(&|b| {
+            b.placed("hold test's relist", 29_000.0, 3_100);
+        });
+        assert!(relist(), "back up: a new part is a part again");
     }
 }
