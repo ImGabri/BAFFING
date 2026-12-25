@@ -369,9 +369,9 @@ pub struct Config {
     /// Unknown without live market data; then the order is placed. 0 = off.
     #[serde(default = "default_bz_min_order_profit")]
     pub bazaar_min_order_profit: u64,
-    /// The bot's own bazaar picks (src/bazaar_picker.rs): "log" = only log
-    /// what it would order and how that would have gone, "off" = nothing.
-    /// "on" is refused for now and logs only.
+    /// The bot's own bazaar picks (src/bazaar_picker.rs): "on" = buy them next
+    /// to Coflnet's recommendations while order slots are free, "log" = only
+    /// log what it would order and how that would have gone, "off" = nothing.
     #[serde(default = "default_bz_own_picks")]
     pub bazaar_own_picks: String,
 

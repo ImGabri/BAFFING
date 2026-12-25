@@ -156,6 +156,11 @@ pub struct BazaarFlipRecommendation {
     /// override `is_buy_order` when only `isSell` is present in the payload.
     #[serde(rename = "isSell", default)]
     pub is_sell: Option<bool>,
+
+    /// One of our own picks (`bazaar_picker`), not a message from COFL: the
+    /// gates may lower its `amount`, never raise it.
+    #[serde(skip)]
+    pub own_pick: bool,
 }
 
 /// Deserialize a price value that may be either a JSON number or a comma-formatted string

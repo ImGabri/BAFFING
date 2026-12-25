@@ -369,14 +369,18 @@ fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) 
     )
 }
 
-/// Apply the bazaar BUY gates (src/bazaar_gates.rs) to a Coflnet buy
-/// recommendation: returns the price and amount to place, or None (logged).
-#[allow(clippy::too_many_arguments)]
+/// Most units a bazaar buy may have. Each unstackable unit takes a slot, and 2
+/// stay free for AH work. The gate raises Coflnet's amounts to a share of the
+/// volume; an own pick was sized on both sides of the book and is never raised.
+fn buy_unit_cap(unstackable: bool, empty_slots: u8, own_pick: Option<u64>) -> u64 {
+    let room = if unstackable { u64::from(empty_slots).saturating_sub(2) } else { 128 };
+    own_pick.map_or(room, |amount| room.min(amount))
+}
+
+/// Apply the bazaar BUY gates (src/bazaar_gates.rs) to a buy recommendation:
+/// returns the price and amount to place, or None (logged).
 fn gate_bazaar_buy(
-    name: &str,
-    tag: Option<&str>,
-    price: f64,
-    amount: u64,
+    rec: &frikadellen_baf::types::BazaarFlipRecommendation,
     tracker: &frikadellen_baf::bazaar_tracker::BazaarOrderTracker,
     empty_slots: u8,
     unstackable: bool,
@@ -384,6 +388,8 @@ fn gate_bazaar_buy(
     cfg: &frikadellen_baf::bazaar_gates::BuyGateConfig,
 ) -> Option<(f64, u64)> {
     use frikadellen_baf::bazaar_gates::{decide_buy, is_no_exit, BuyDecision, Exposure};
+    let (name, tag) = (rec.item_name.as_str(), rec.item_tag.as_deref());
+    let (price, amount) = (rec.price_per_unit, rec.amount);
     // The user's cap: at most `bazaar_max_inventory_stacks` (6) inventory
     // slots of bazaar items; at the cap, sell those before buying more.
     if let Some(stacks) = frikadellen_baf::bazaar_cleanup::at_stack_cap(inventory_json.as_deref()) {
@@ -426,12 +432,7 @@ fn gate_bazaar_buy(
     };
     let median = resolved_tag.as_deref().and_then(market::median_mid_24h);
     let median_spread = resolved_tag.as_deref().and_then(market::median_spread_24h);
-    let max_units = if unstackable {
-        // Each unstackable unit takes a slot; keep 2 free for AH work.
-        (empty_slots as u64).saturating_sub(2)
-    } else {
-        128
-    };
+    let max_units = buy_unit_cap(unstackable, empty_slots, rec.own_pick.then_some(amount));
     if max_units == 0 {
         info!("[BzGate] Not buying {}: no inventory room for unstackable units", name.trim());
         return None;
@@ -440,8 +441,8 @@ fn gate_bazaar_buy(
         BuyDecision::Buy { price_per_unit, amount: a } => {
             if a != amount || (price_per_unit - price).abs() > 0.01 {
                 info!(
-                    "[BzGate] {}: Coflnet x{} @ {:.1} → x{} @ {:.1}",
-                    name.trim(), amount, price, a, price_per_unit
+                    "[BzGate] {}: {} x{} @ {:.1} → x{} @ {:.1}",
+                    name.trim(), if rec.own_pick { "own pick" } else { "Coflnet" }, amount, price, a, price_per_unit
                 );
             }
             Some((price_per_unit, a))
@@ -3921,17 +3922,6 @@ async fn main() -> Result<()> {
         min_order_profit: config.bazaar_min_order_profit as f64,
         skip_items: config.bazaar_buy_skip_items.clone(),
     });
-    // Own bazaar picks, on paper only (src/bazaar_picker.rs).
-    {
-        let tracker = bazaar_tracker.clone();
-        let bot = bot_client.clone();
-        frikadellen_baf::bazaar_picker::start(
-            &config.bazaar_own_picks,
-            (*bz_gate_cfg).clone(),
-            bazaar_tracker.clone(),
-            move || tracker.buy_block_reason(bot.empty_slot_count()),
-        );
-    }
     // Accumulator for `/cofl bz l` output: (total_profit, flip_count, last_update).
     // Reset when "Last Completed Bazaar Flips" header is seen; each parsed flip
     // line adds to the total.  A debounce task displays the summary after 2s idle.
@@ -3947,6 +3937,42 @@ async fn main() -> Result<()> {
         Instant,
         frikadellen_baf::types::BazaarFlipRecommendation,
     )>();
+    // Own bazaar picks (src/bazaar_picker.rs): with "on" they are bought
+    // through the same channel, as if Coflnet had recommended them.
+    {
+        use frikadellen_baf::{bazaar_cleanup as cleanup, bazaar_tracker as bzt};
+        let tracker = bazaar_tracker.clone();
+        let bot = bot_client.clone();
+        let queue = command_queue.clone();
+        frikadellen_baf::bazaar_picker::start(
+            &config.bazaar_own_picks,
+            (*bz_gate_cfg).clone(),
+            bazaar_tracker.clone(),
+            move || {
+                let limit = bzt::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
+                let kept = bzt::SELL_RESERVED_SLOTS + frikadellen_baf::bazaar_picker::SPARE_SLOTS;
+                tracker.buy_block_reason(bot.empty_slot_count()).or_else(|| {
+                    if tracker.order_count() + kept >= limit || bot.is_bazaar_at_limit() {
+                        Some("order slots kept free for Coflnet's recommendations")
+                    } else if tracker.has_filled_orders() || queue.critical_queued() {
+                        Some("other work comes first")
+                    } else if cleanup::is_active()
+                        || frikadellen_baf::stealth::micro_pause_active()
+                        || bot.is_bazaar_daily_limit()
+                    {
+                        Some("bazaar work is paused")
+                    } else if bot.is_inventory_near_full()
+                        || cleanup::at_stack_cap(bot.get_cached_inventory_json().as_deref()).is_some()
+                    {
+                        Some("too many bazaar goods in the inventory")
+                    } else {
+                        None
+                    }
+                })
+            },
+            bz_replay_tx.clone(),
+        );
+    }
     {
         let paused = bazaar_flips_paused.clone();
         let queue = command_queue.clone();
@@ -4304,10 +4330,7 @@ async fn main() -> Result<()> {
                     let mut bazaar_flip = bazaar_flip;
                     let order_amount = if effective_is_buy {
                         match gate_bazaar_buy(
-                            &bazaar_flip.item_name,
-                            bazaar_flip.item_tag.as_deref(),
-                            bazaar_flip.price_per_unit,
-                            bazaar_flip.amount,
+                            &bazaar_flip,
                             &bazaar_tracker_ws,
                             bot_client_for_ws.empty_slot_count(),
                             frikadellen_baf::utils::is_unstackable_item(
@@ -4705,10 +4728,7 @@ async fn main() -> Result<()> {
                                     let mut rec = rec;
                                     let order_amount = if effective_is_buy {
                                         match gate_bazaar_buy(
-                                            &rec.item_name,
-                                            rec.item_tag.as_deref(),
-                                            rec.price_per_unit,
-                                            rec.amount,
+                                            &rec,
                                             &bazaar_tracker_ws,
                                             bot_client_for_ws.empty_slot_count(),
                                             frikadellen_baf::utils::is_unstackable_item(
@@ -8863,6 +8883,19 @@ mod tests {
         assert!(super::holds_for_ah_flip_window(&CommandType::ClaimPurchasedItem));
         assert!(!super::holds_for_ah_flip_window(&CommandType::SendChat { message: "/cofl delay".into() }));
         assert!(!super::holds_for_ah_flip_window(&CommandType::ManageOrders { cancel_open: false, target_item: None }));
+    }
+
+    #[test]
+    fn an_own_pick_is_never_raised_by_the_gate() {
+        // Coflnet's amount may grow to the volume share: two stacks, or a book
+        // per free slot with 2 slots kept.
+        assert_eq!(super::buy_unit_cap(false, 20, None), 128);
+        assert_eq!(super::buy_unit_cap(true, 20, None), 18);
+        assert_eq!(super::buy_unit_cap(true, 1, None), 0);
+        // An own pick stops at its own size, and still needs the room.
+        assert_eq!(super::buy_unit_cap(false, 20, Some(72)), 72);
+        assert_eq!(super::buy_unit_cap(true, 20, Some(2)), 2);
+        assert_eq!(super::buy_unit_cap(true, 3, Some(2)), 1);
     }
 
     #[test]

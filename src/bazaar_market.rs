@@ -68,6 +68,8 @@ struct Market {
     by_tag: HashMap<String, MarketQuote>,
     /// norm(display name) -> product id.
     name_to_tag: HashMap<String, String>,
+    /// product id -> the name the bazaar shows, see [`display_name`].
+    tag_to_name: HashMap<String, String>,
     fetched_at: Option<Instant>,
 }
 
@@ -99,6 +101,34 @@ pub fn quote_by_tag(tag: &str) -> Option<MarketQuote> {
 pub fn tag_for_name(name: &str) -> Option<String> {
     let m = MARKET.read();
     resolve_tag(&norm(name), &m.name_to_tag, |t| m.by_tag.contains_key(t))
+}
+
+/// The name the bazaar shows for a product, to order it by. None when that
+/// name would lead back to another product or to none.
+pub fn display_name(tag: &str) -> Option<String> {
+    let m = MARKET.read();
+    let name = m.tag_to_name.get(tag)?;
+    (resolve_tag(&norm(name), &m.name_to_tag, |t| m.by_tag.contains_key(t)).as_deref() == Some(tag))
+        .then(|| name.clone())
+}
+
+/// Coflnet's list name as the bazaar shows it: "legion 5 enchant" is the book
+/// "Legion V", colour codes go.
+pub fn shown_name(list_name: &str) -> String {
+    const ROMAN: [&str; 10] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+    let plain = crate::utils::remove_minecraft_colors(list_name).trim().to_string();
+    let book = plain.strip_suffix(" enchant").and_then(|b| b.rsplit_once(' ')).and_then(|(base, level)| {
+        let i = level.parse::<usize>().ok()?.checked_sub(1)?;
+        let base: Vec<String> = base
+            .split_whitespace()
+            .map(|w| {
+                let mut c = w.chars();
+                c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            })
+            .collect();
+        Some(format!("{} {}", base.join(" "), ROMAN.get(i)?))
+    });
+    book.unwrap_or(plain)
 }
 
 /// Product id for a [`norm`]alised display name: Coflnet's item list, then the
@@ -242,7 +272,10 @@ async fn fetch_market(client: &reqwest::Client) -> Option<HashMap<String, Market
     (!m.is_empty()).then_some(m)
 }
 
-async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>> {
+/// [`norm`]alised name -> product id, and product id -> [`shown_name`].
+type Names = (HashMap<String, String>, HashMap<String, String>);
+
+async fn fetch_names(client: &reqwest::Client) -> Option<Names> {
     let v: serde_json::Value = client
         .get("https://sky.coflnet.com/api/items")
         .send()
@@ -252,6 +285,7 @@ async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>
         .await
         .ok()?;
     let mut out: HashMap<String, String> = HashMap::new();
+    let mut shown: HashMap<String, String> = HashMap::new();
     // A name two items share says nothing about which one is meant.
     let mut ambiguous: HashSet<String> = HashSet::new();
     for it in v.as_array()? {
@@ -267,6 +301,7 @@ async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>
             it.get("tag").and_then(|x| x.as_str()),
         ) {
             let key = norm(name);
+            shown.insert(tag.to_string(), shown_name(name));
             if out
                 .insert(key.clone(), tag.to_string())
                 .is_some_and(|old| old != tag)
@@ -276,7 +311,7 @@ async fn fetch_names(client: &reqwest::Client) -> Option<HashMap<String, String>
         }
     }
     out.retain(|k, _| !ambiguous.contains(k));
-    (!out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some((out, shown))
 }
 
 fn record_history(quotes: &HashMap<String, MarketQuote>) {
@@ -351,9 +386,11 @@ pub fn spawn_refresher(in_ah_window: impl Fn() -> bool + Send + Sync + 'static) 
                 waited += 1;
             }
             if names_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
-                if let Some(n) = fetch_names(&client).await {
-                    debug!("[BzMarket] {} bazaar item names", n.len());
-                    MARKET.write().name_to_tag = n;
+                if let Some((names, shown)) = fetch_names(&client).await {
+                    debug!("[BzMarket] {} bazaar item names", names.len());
+                    let mut m = MARKET.write();
+                    m.name_to_tag = names;
+                    m.tag_to_name = shown;
                     names_at = Some(Instant::now());
                 }
             }
@@ -387,6 +424,23 @@ pub fn set_for_test(by_tag: HashMap<String, MarketQuote>, names: HashMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_names_are_what_the_bazaar_shows_and_lead_back() {
+        for (list, shown, tag) in [
+            ("legion 5 enchant", "Legion V", "ENCHANTMENT_ULTIMATE_LEGION_5"),
+            ("turbo mushrooms 1 enchant", "Turbo Mushrooms I", "ENCHANTMENT_TURBO_MUSHROOMS_1"),
+            ("looting 7 enchant", "Looting VII", "ENCHANTMENT_LOOTING_NEW_7"),
+            ("L.A.S.R.'s Eye", "L.A.S.R.'s Eye", "GIANT_FRAGMENT_LASER"),
+            ("§aGolden Fragment", "Golden Fragment", "GOLDEN_FRAGMENT"),
+        ] {
+            assert_eq!(shown_name(list), shown);
+            let names = HashMap::from([(norm(list), tag.to_string())]);
+            assert_eq!(resolve_tag(&norm(shown), &names, |t| t == tag).as_deref(), Some(tag));
+        }
+        assert_eq!(shown_name("odd 0 enchant"), "odd 0 enchant");
+        assert_eq!(shown_name("odd 11 enchant"), "odd 11 enchant");
+    }
 
     #[test]
     fn parses_bids_asks_and_volumes() {

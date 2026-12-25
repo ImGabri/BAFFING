@@ -701,20 +701,25 @@ pub async fn inventory_watch(
 }
 
 /// How long a bazaar stack may sit in the inventory without a sell offer
-/// before the bot lists it itself.
-const LIST_AFTER: Duration = Duration::from_secs(600);
+/// before the bot lists it itself. Coflnet normally recommends the sell within
+/// a minute.
+const LIST_AFTER: Duration = Duration::from_secs(240);
+/// Coins per hour a product must turn over so that the bot can sell it without
+/// Coflnet's help; its BUYs then stay allowed.
+const SELLS_ITSELF_TURNOVER: f64 = 10_000_000.0;
 /// The same at the stack cap ([`MAX_INVENTORY_STACKS`]): Coflnet normally
 /// recommends the sell within a minute, so 2 minutes still leaves it first go.
 const LIST_AFTER_AT_CAP: Duration = Duration::from_secs(120);
 
 /// Keep bazaar leftovers out of the inventory without instaselling: a bazaar
-/// stack that has sat in the inventory for 10 minutes (2 at the stack cap)
+/// stack that has sat in the inventory for 4 minutes (2 at the stack cap)
 /// gets a sell offer at the lowest offer −0.1, never below `sell_floor` (the
 /// offer then waits above the market instead of in the inventory). One item
 /// per minute, every 20 s at the cap, while the bot is idle and outside the
-/// AH flip window. An item that waited the full 10 minutes had no exit
-/// through Coflnet, so its BUYs are blocked for 24 h
-/// (`bazaar_gates::block_no_exit`). Lots `bazaar_sell_hold` keeps back are its
+/// AH flip window. An item that waited the full 4 minutes had no exit through
+/// Coflnet: if it trades little too, its BUYs are blocked for 24 h
+/// (`bazaar_gates::block_no_exit`). A liquid one sells from our own offer; the
+/// block kept Wither Catalyst out for a day (12-25), one of the best earners. Lots `bazaar_sell_hold` keeps back are its
 /// business; their clock here starts once it lets go of them.
 ///
 /// Only items the bot bought are listed ([`lister_may_list`]): the ledger
@@ -808,7 +813,9 @@ pub async fn inventory_lister(
                 price = floor;
             }
         }
-        let no_exit = first_seen.get(&it.tag).is_some_and(|t| t.elapsed() >= LIST_AFTER);
+        let no_exit = first_seen.get(&it.tag).is_some_and(|t| t.elapsed() >= LIST_AFTER)
+            && crate::bazaar_market::quote_by_tag(&it.tag)
+                .is_none_or(|q| q.turnover_per_hour() < SELLS_ITSELF_TURNOVER);
         info!(
             "[BzInventory] {} x{} sat in the inventory for {} min without a sell offer{} — offering at {:.1}{}{}",
             it.name.trim(),

@@ -236,6 +236,7 @@ impl BazaarFlipHandler {
             total_price,
             is_buy_order,
             is_sell: None,
+            own_pick: false,
         })
     }
 
@@ -300,6 +301,7 @@ impl BazaarFlipHandler {
                 total_price: Some(total_price),
                 is_buy_order,
                 is_sell: None,
+                own_pick: false,
             }));
         }
 
@@ -345,6 +347,7 @@ impl BazaarFlipHandler {
             total_price: Some(total_price),
             is_buy_order,
             is_sell: None,
+            own_pick: false,
         }))
     }
 

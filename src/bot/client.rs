@@ -5288,12 +5288,11 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_is_buy_order.write() = true;
             *state.bazaar_step.write() = BazaarStep::Initial;
 
-            // Use itemTag when available (skips search results page), else the
-            // title-cased itemName without colour codes.
-            let cmd = format!(
-                "/bz {}",
-                crate::utils::bazaar_search_term(item_name, item_tag.as_deref())
-            );
+            // Always by name. The bazaar search does not know product ids: all
+            // 212 logged id searches with several words matched only goods in
+            // our own inventory, which a buy does not have yet.
+            let cmd = format!("/bz {}", crate::utils::bazaar_search_term(item_name, None));
+            debug!("[Bazaar] Buy order for product {:?}", item_tag);
             info!("Sending bazaar buy order command: {}", cmd);
             send_chat_command(bot, &cmd);
             *state.bot_state.write() = BotState::Bazaar;

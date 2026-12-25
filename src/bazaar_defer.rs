@@ -154,6 +154,7 @@ mod tests {
             total_price: None,
             is_buy_order: buy,
             is_sell: None,
+            own_pick: false,
         }
     }
 

@@ -95,7 +95,7 @@ pub static BAZAAR_ORDER_LIMIT: std::sync::atomic::AtomicUsize =
 /// always be listed. On 2026-12-18, 61 sell offers were refused at the 21-order
 /// limit in under three hours, leaving bought items stuck in the inventory.
 /// A replay of Dec 17-19 orders put 2 slots about 0.2M/h ahead of 3 and 4.
-const SELL_RESERVED_SLOTS: usize = 2;
+pub const SELL_RESERVED_SLOTS: usize = 2;
 
 /// Record the limit named in a "You reached your maximum of N Bazaar orders!"
 /// chat message.
