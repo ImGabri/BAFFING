@@ -682,7 +682,7 @@ const SETTLE_HELD: Duration = Duration::from_secs(30);
 /// filled and refreshes the order list the web panel shows during the break.
 /// Before a break of 15 min or more it also cancels the BUY orders and looks
 /// again whether they are gone. Last, the bazaar lots waiting for a sell offer
-/// go up as far as slots allow. At most about 25 + 60 + 30 s; skipped when
+/// go up as far as slots allow. At most about 25 + 60 (110 with 19 orders) + 30 s; skipped when
 /// bazaar flips are off (the bot then never touches the orders window on its
 /// own).
 pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
@@ -701,13 +701,13 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     // Cancel the unfilled BUY orders: a buy that fills while the bot is
     // away means the price fell to it, and every Dec 17-21 loss was held
     // across an offline gap (pnl-forensics.md). Sell offers stay up, they
-    // keep filling offline. At most 60 s.
+    // keep filling offline. One takes 3 to 4 s.
     if break_secs < 15 * 60 {
         // Short pause: keep the buy orders.
         crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
         return;
     }
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + cancel_time(open_buys(&seen).len());
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut cancelled = 0;
     // BUY orders the last read showed, less those cancelled since.
@@ -741,7 +741,9 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
             open = open_buys(&again).len();
             seen = again;
         } else if seen.is_none() {
-            break; // no orders window twice: paused, Limbo or a dead queue
+            // No orders window twice: Limbo or a dead queue.
+            warn!("[BzCleanup] Still no orders window: buy orders may stay open in the break");
+            break;
         }
     }
     if cancelled > 0 {
@@ -751,6 +753,11 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
         warn!("[BzCleanup] {} buy order(s) still open going into the break", open);
     }
     crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
+}
+
+/// Time for cancelling `orders` BUY orders before a break: 60 s, more from ten on.
+fn cancel_time(orders: usize) -> Duration {
+    Duration::from_secs((15 + 5 * orders as u64).max(60))
 }
 
 /// The BUY orders of an orders-window read.

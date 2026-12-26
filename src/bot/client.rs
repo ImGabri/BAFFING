@@ -918,9 +918,12 @@ static LIMBO_LEFT: AtomicBool = AtomicBool::new(false);
 /// Commands are not held longer than this, whatever the sidebar says.
 const LIMBO_HOLD_MAX_MS: u64 = 10 * 60 * 1_000;
 
-/// Hypixel's own Limbo line. Player chat always starts with a rank or name.
+/// Hypixel's own lines for "not on SkyBlock any more": Limbo, or the lobby
+/// after a warp that timed out. Player chat always starts with a rank or name.
 fn is_limbo_message(clean_message: &str) -> bool {
-    clean_message.trim_start().starts_with("You were spawned in Limbo")
+    let line = clean_message.trim_start();
+    line.starts_with("You were spawned in Limbo")
+        || line.starts_with("A kick occurred in your connection, so you were put in")
 }
 
 /// Whether the Limbo hold that began at `since` ends at `now`.
@@ -14027,6 +14030,10 @@ mod tests {
         use super::{is_limbo_message, limbo_over, LIMBO_HOLD_MAX_MS};
         assert!(is_limbo_message("You were spawned in Limbo."));
         assert!(!is_limbo_message("[MVP+] Someone: You were spawned in Limbo."));
+        assert!(is_limbo_message(
+            "A kick occurred in your connection, so you were put in the SkyBlock lobby!"
+        ));
+        assert!(!is_limbo_message("Something went wrong! (Warp timeout)"));
         assert!(!limbo_over(60_000, 1_000, false));
         assert!(limbo_over(60_000, 1_000, true));
         assert!(limbo_over(1_000 + LIMBO_HOLD_MAX_MS, 1_000, false));

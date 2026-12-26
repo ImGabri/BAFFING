@@ -12,6 +12,7 @@ pub mod bazaar_cleanup;
 pub mod bazaar_defer;
 pub mod bazaar_gates;
 pub mod bazaar_ledger;
+pub mod bazaar_limit;
 pub mod bazaar_market;
 pub mod bazaar_picker;
 pub mod bazaar_pricing;

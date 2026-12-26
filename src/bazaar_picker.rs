@@ -2,17 +2,16 @@
 //!
 //! `bazaar_own_picks = "on"` buys them: a pick goes in as if it were a
 //! recommendation (the channel of `bazaar_defer`), so every BUY gate, the AH
-//! flip window and the order sizing apply to it too, and it only takes order
-//! slots that neither sell offers nor Coflnet's next tips need
-//! ([`SPARE_SLOTS`]). `"log"` places nothing: it follows each pick on paper
-//! against the 60 s quotes, so a day of logs can be scored.
+//! flip window and the order sizing apply to it too. It takes any order slot
+//! not kept for sell offers. `"log"` places nothing: it follows each pick on
+//! paper against the 60 s quotes, so a day of logs can be scored.
 //!
 //! Rule ([`pick`]): every product that passes the live BUY gates
 //! (`bazaar_gates`: skip list, margin, turnover, spike, order size), without
-//! an open order or unsold units; the best expected profit (order value times
-//! the lower of the margin now and the 24 h median) times the chance to fill
-//! ([`fill_chance`]) wins, one per 5 minutes. Without that chance the paper
-//! picks were single expensive units that trade once an hour: 38 of 307 filled.
+//! an open order or unsold units; the best by [`rank`] wins, at most one per
+//! [`PICK_EVERY`]. Expected profit is the order value times the lower of the
+//! margin now and the 24 h median. Ranked by that alone the paper picks were
+//! single expensive units that trade once an hour: 38 of 307 filled.
 //!
 //! Log lines, all `[BzPicker]`:
 //! - `OWN BUY <id> ...` a pick sent on to be bought (`"on"`);
@@ -25,11 +24,11 @@
 //! up with every trade, so their rise between two quotes is what really traded.
 //! While our price is the best (half when it was at only one end of the
 //! interval) all of it counts for us; while someone has a better price nothing
-//! does. About once an hour the counter drops as its oldest hour leaves; that
+//! does. Every half hour the counter drops as its oldest half hour leaves; that
 //! minute counts as no trade. Not modelled: how others would react to our order, so
 //! real fills will be somewhat worse.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
@@ -39,8 +38,9 @@ use crate::bazaar_market::{self as market, MarketQuote};
 use crate::bazaar_tracker::BazaarOrderTracker;
 use crate::types::BazaarFlipRecommendation;
 
-/// One pick per this long.
-const PICK_EVERY: Duration = Duration::from_secs(300);
+/// One pick per this long. The prices are read once a minute; with the slots
+/// full it is the free slots that set the pace.
+const PICK_EVERY: Duration = Duration::from_secs(60);
 /// An unfilled order is given up after this long (the rule's 20 min).
 const BUY_FOR_SECS: u64 = 20 * 60;
 /// How long the sell offer for the bought units is followed.
@@ -54,11 +54,15 @@ const SELL_FLOW_SHARE: f64 = 0.4;
 /// Own picks must expect at least this much, more than Coflnet's tips
 /// (`bazaar_min_order_profit`): the replay needed it to beat them.
 const MIN_PICK_PROFIT: f64 = 500_000.0;
-/// Smallest expected profit times [`fill_chance`].
-const MIN_PICK_SCORE: f64 = 150_000.0;
-/// Buy slots own picks leave free for Coflnet's recommendations, on top of
-/// those reserved for sell offers.
-pub const SPARE_SLOTS: usize = 2;
+/// Smallest [`rank`] of a pick. Coflnet's tips need none: in a replay with
+/// every tip as it came (12-22 to 12-26) they made more per slot-hour than our
+/// picks, and turning the low-ranked ones away gained nothing.
+const MIN_RANK: f64 = 150_000.0;
+/// Coins of sell offers put up per coin bought (a relist counts again).
+const OFFERED_PER_BOUGHT: f64 = 1.5;
+/// No own picks while the last hour of play had more clicks than this. The bot
+/// makes about 460 an hour, 12 of them per buy order.
+const MAX_CLICKS_PER_HOUR: u64 = 560;
 /// The same item is not picked again within this long.
 const REPICK_AFTER: Duration = Duration::from_secs(600);
 /// After this many own buys of an item in a row that never became an order (a
@@ -106,13 +110,34 @@ pub struct Pick {
     /// Net margins after tax, 0.05 = 5%.
     pub net_now: f64,
     pub net_median: f64,
+    /// Trade of the last 2 h against the usual, see [`market::recent_trade`].
+    pub busy: f64,
+    /// See [`rank`].
+    pub rank: f64,
 }
 
-impl Pick {
-    /// What the pick is ranked by.
-    fn score(&self) -> f64 {
-        self.expected_profit * self.fill
-    }
+/// How good a buy order worth `value` is next to others, in coins: the expected
+/// profit times the chance to fill, more for goods that traded well in the last
+/// 2 hours, less for wide margins (they are outbid sooner and sell slower),
+/// minus what it takes of the daily bazaar limit, a coin of which costs
+/// `limit_price` ([`crate::bazaar_limit::price`]).
+///
+/// Tuned on four days of prices of 300 goods. On an evening after them it made
+/// as much an hour at 0.005 a coin as expected profit times fill while using 15%
+/// less of the daily limit (15% more where that limit is what stops us). On
+/// 1,004 real orders (12-22 to 12-25) the best fifth by this rank made 597k per
+/// slot-hour, by the old one 455k.
+pub fn rank(
+    value: f64,
+    expected_profit: f64,
+    fill: f64,
+    net: f64,
+    busy: f64,
+    limit_price: f64,
+) -> f64 {
+    let profit =
+        expected_profit * fill * busy.clamp(0.25, 2.0).sqrt() * (0.05 / net.max(0.01)).powf(0.25);
+    profit - limit_price * value * (1.0 + OFFERED_PER_BOUGHT * fill)
 }
 
 /// Part of a buy order for `amount` units that fills within [`BUY_FOR_SECS`]
@@ -125,24 +150,60 @@ pub fn fill_chance(instasells_per_hour: f64, amount: u64) -> f64 {
     0.55 * p * p
 }
 
-/// What an order looks like when it is placed, for the log: expected profit,
-/// chance to fill, net margins. Empty without an offer to undercut. An order
-/// that is tried again after an AH buy logs it again.
-pub fn outlook(q: MarketQuote, median_spread: Option<f64>, price: f64, amount: u64, tax_percent: f64) -> String {
+/// What a buy order looks like when it is placed. An order that is tried again
+/// after an AH buy is judged and logged again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outlook {
+    pub expected_profit: f64,
+    pub fill: f64,
+    /// Net margins after tax, 0.05 = 5%; the 24 h median is unknown for goods
+    /// without an hour of history.
+    pub net_now: f64,
+    pub net_median: Option<f64>,
+    /// See [`market::recent_trade`], 1.0 when unknown.
+    pub busy: f64,
+    /// See [`rank`].
+    pub rank: f64,
+}
+
+/// None without an offer to undercut.
+pub fn outlook(
+    q: MarketQuote,
+    median_spread: Option<f64>,
+    busy: Option<f64>,
+    price: f64,
+    amount: u64,
+    tax_percent: f64,
+    limit_price: f64,
+) -> Option<Outlook> {
     if q.best_ask <= 0.1 || price <= 0.0 {
-        return String::new();
+        return None;
     }
     // As in the buy gate: from this order's own price, which may be over the
     // top bid.
-    let now = (q.best_ask - 0.1) * (1.0 - tax_percent / 100.0) / price - 1.0;
-    let median = median_spread.map(|m| net_margin(m, tax_percent));
-    format!(
-        ": expected {:+.0}k at {:.0}% fill, net margin {:.1}% now, {} in 24 h",
-        expected_profit(price, amount, now, median) / 1e3,
-        fill_chance(q.instasells_per_hour(), amount) * 100.0,
-        now * 100.0,
-        median.map_or_else(|| "?".to_string(), |m| format!("{:.1}%", m * 100.0)),
-    )
+    let net_now = (q.best_ask - 0.1) * (1.0 - tax_percent / 100.0) / price - 1.0;
+    let net_median = median_spread.map(|m| net_margin(m, tax_percent));
+    let expected_profit = expected_profit(price, amount, net_now, net_median);
+    let fill = fill_chance(q.instasells_per_hour(), amount);
+    let busy = busy.unwrap_or(1.0);
+    let net = net_median.map_or(net_now, |m| m.min(net_now));
+    let rank = rank(price * amount as f64, expected_profit, fill, net, busy, limit_price);
+    Some(Outlook { expected_profit, fill, net_now, net_median, busy, rank })
+}
+
+impl std::fmt::Display for Outlook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "expected {:+.0}k at {:.0}% fill, net margin {:.1}% now, {} in 24 h, trade {:.1}x, rank {:.0}k",
+            self.expected_profit / 1e3,
+            self.fill * 100.0,
+            self.net_now * 100.0,
+            self.net_median.map_or_else(|| "?".to_string(), |m| format!("{:.1}%", m * 100.0)),
+            self.busy,
+            self.rank / 1e3,
+        )
+    }
 }
 
 /// What the live gates and the rule say to a product, None when it is not
@@ -153,6 +214,8 @@ fn judge(
     q: MarketQuote,
     median_mid: Option<f64>,
     median_spread: f64,
+    busy: Option<f64>,
+    limit_price: f64,
     cfg: &BuyGateConfig,
 ) -> Option<Pick> {
     let bid = q.best_bid + 0.1;
@@ -177,24 +240,31 @@ fn judge(
     };
     let net_now = net_margin(q.spread_ratio()?, cfg.tax_percent);
     let net_median = net_margin(median_spread, cfg.tax_percent);
+    let expected_profit = expected_profit(price_per_unit, amount, net_now, Some(net_median));
+    let fill = fill_chance(q.instasells_per_hour(), amount);
+    let busy = busy.unwrap_or(1.0);
+    let value = price_per_unit * amount as f64;
     Some(Pick {
         tag: tag.to_string(),
         price: price_per_unit,
         amount,
-        expected_profit: expected_profit(price_per_unit, amount, net_now, Some(net_median)),
-        fill: fill_chance(q.instasells_per_hour(), amount),
+        expected_profit,
+        fill,
         net_now,
         net_median,
+        busy,
+        rank: rank(value, expected_profit, fill, net_now.min(net_median), busy, limit_price),
     })
 }
 
-/// Everything the rule would order now, best first. `medians` gives a
-/// product's 24 h median mid and spread; it is only asked for products that
-/// pass the cheap checks.
+/// Everything the rule would order now, best first. `history` gives a
+/// product's 24 h median mid and spread and its [`market::recent_trade`]; it
+/// is only asked for products that pass the cheap checks.
 pub fn pick(
     quotes: &HashMap<String, MarketQuote>,
-    medians: impl Fn(&str) -> (Option<f64>, Option<f64>),
+    history: impl Fn(&str) -> (Option<f64>, Option<f64>, Option<f64>),
     excluded: &HashSet<String>,
+    limit_price: f64,
     cfg: &BuyGateConfig,
 ) -> Vec<Pick> {
     let mut picks: Vec<Pick> = quotes
@@ -206,14 +276,14 @@ pub fn pick(
                 && !excluded.contains(*tag)
         })
         .filter_map(|(tag, q)| {
-            let (mid, spread) = medians(tag);
-            judge(tag, *q, mid, spread?, cfg)
+            let (mid, spread, busy) = history(tag);
+            judge(tag, *q, mid, spread?, busy, limit_price, cfg)
         })
-        .filter(|p| p.expected_profit >= MIN_PICK_PROFIT && p.score() >= MIN_PICK_SCORE)
+        .filter(|p| p.expected_profit >= MIN_PICK_PROFIT && p.rank >= MIN_RANK)
         .collect();
     picks.sort_by(|a, b| {
-        b.score()
-            .total_cmp(&a.score())
+        b.rank
+            .total_cmp(&a.rank)
             .then_with(|| a.tag.cmp(&b.tag))
     });
     picks
@@ -410,15 +480,35 @@ fn recommendation(p: &Pick, name: String) -> BazaarFlipRecommendation {
     }
 }
 
+/// The session's clicks, read once a minute over the last hour.
+struct ClickPace(VecDeque<(Instant, u64)>);
+
+impl ClickPace {
+    fn new(start: Instant) -> Self {
+        Self(VecDeque::from([(start, 0)]))
+    }
+
+    /// Clicks made in the last hour, with `clicks` in the session so far. Never
+    /// scaled up from less: a login makes 250 in its first 20 minutes.
+    fn last_hour(&mut self, now: Instant, clicks: u64) -> u64 {
+        while self.0.front().is_some_and(|(t, _)| now.saturating_duration_since(*t).as_secs() > 3600) {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, clicks));
+        self.0.front().map_or(0, |(_, before)| clicks.saturating_sub(*before))
+    }
+}
+
 /// Background loop: after each market refresh (once a minute, never inside the
-/// AH flip window) follow the paper orders, and every 5 minutes log a new
+/// AH flip window) follow the paper orders, and once per [`PICK_EVERY`] log a new
 /// pick, or with `buy` send it there to be bought. `buy_block` = why the bot
 /// could not place a buy right now, if so; a pick to be bought then waits for
-/// the next refresh. The paper orders are lost with a restart; those lines
-/// are then missing.
+/// the next refresh. `ign` = the account whose nights the bot keeps, if it
+/// does. The paper orders are lost with a restart; those lines are then missing.
 pub async fn run(
     cfg: BuyGateConfig,
     tracker: std::sync::Arc<BazaarOrderTracker>,
+    ign: Option<String>,
     buy_block: impl Fn() -> Option<&'static str>,
     buy: Option<BuySender>,
 ) {
@@ -428,6 +518,8 @@ pub async fn run(
     let mut last_fetch: Option<Instant> = None;
     let mut last_pick: Option<Instant> = None;
     let mut sent = Sent::default();
+    let mut pace = ClickPace::new(Instant::now());
+    let mut too_many_clicks = false;
     loop {
         tokio::time::sleep(Duration::from_secs(15)).await;
         if !cleanup::IN_GAME.load(Ordering::Relaxed)
@@ -440,13 +532,23 @@ pub async fn run(
         let Some((at, quotes)) = market::all_quotes() else { continue };
         last_fetch = Some(at);
         let now = unix_now();
+        crate::bazaar_limit::tick(crate::stealth::play_hours_today(ign.as_deref(), now));
+        let clicks = pace.last_hour(Instant::now(), crate::bot::click_fingerprint().0);
+        if (clicks > MAX_CLICKS_PER_HOUR) != too_many_clicks {
+            too_many_clicks = !too_many_clicks;
+            info!(
+                "[BzPicker] {} clicks in the last hour: own picks {}",
+                clicks,
+                if too_many_clicks { "wait" } else { "go on" }
+            );
+        }
         papers.retain_mut(|p| {
             let Some(q) = quotes.get(&p.pick.tag) else { return true };
             let Some(o) = p.step(*q, now, cfg.tax_percent) else { return true };
             info!("[BzPicker] {}", describe(&o, &p.pick));
             !p.done(&o)
         });
-        if last_pick.is_some_and(|t| t.elapsed() < PICK_EVERY) {
+        if too_many_clicks || last_pick.is_some_and(|t| t.elapsed() < PICK_EVERY) {
             continue;
         }
         let mut excluded = exposed_tags(&tracker);
@@ -461,8 +563,9 @@ pub async fn run(
         excluded.extend(papers.iter().map(|p| p.pick.tag.clone()));
         let picks = pick(
             &quotes,
-            |t| (market::median_mid_24h(t), market::median_spread_24h(t)),
+            |t| (market::median_mid_24h(t), market::median_spread_24h(t), market::recent_trade(t)),
             &excluded,
+            crate::bazaar_limit::price(),
             &cfg,
         );
         if let Some(tx) = &buy {
@@ -478,7 +581,7 @@ pub async fn run(
             last_pick = Some(Instant::now());
             sent.note(&best.tag, Instant::now());
             info!(
-                "[BzPicker] OWN BUY {} ({}) x{} @ {:.1} ({:.2}M): expected {:+.0}k at {:.0}% fill, net margin {:.1}% now, {:.1}% in 24 h; best of {}",
+                "[BzPicker] OWN BUY {} ({}) x{} @ {:.1} ({:.2}M): expected {:+.0}k at {:.0}% fill, net margin {:.1}% now, {:.1}% in 24 h, trade {:.1}x, rank {:.0}k; best of {}",
                 best.tag,
                 name,
                 best.amount,
@@ -488,6 +591,8 @@ pub async fn run(
                 best.fill * 100.0,
                 best.net_now * 100.0,
                 best.net_median * 100.0,
+                best.busy,
+                best.rank / 1e3,
                 picks.len(),
             );
             if tx.send((Instant::now(), recommendation(best, name))).is_err() {
@@ -530,6 +635,7 @@ pub fn start(
     own_picks: &str,
     cfg: BuyGateConfig,
     tracker: std::sync::Arc<BazaarOrderTracker>,
+    ign: Option<String>,
     buy_block: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
     buy: BuySender,
 ) {
@@ -541,11 +647,14 @@ pub fn start(
         Mode::Off => {}
         Mode::Log => {
             info!("[BzPicker] Own bazaar picks: log only, no orders are placed");
-            tokio::spawn(run(cfg, tracker, buy_block, None));
+            tokio::spawn(run(cfg, tracker, ign, buy_block, None));
         }
         Mode::On => {
-            info!("[BzPicker] Own bazaar picks: on, one buy order per 5 min while order slots are free");
-            tokio::spawn(run(cfg, tracker, buy_block, Some(buy)));
+            info!(
+                "[BzPicker] Own bazaar picks: on, one buy order per {} min while order slots are free",
+                PICK_EVERY.as_secs() / 60
+            );
+            tokio::spawn(run(cfg, tracker, ign, buy_block, Some(buy)));
         }
     }
 }
@@ -567,6 +676,7 @@ mod tests {
             ("GOOD", q(99_999.9, wide, 336_000.0, 336_000.0)),
             // Same book, but usually only 5% wide.
             ("SPIKE", q(99_999.9, wide, 336_000.0, 336_000.0)),
+            ("QUIET", q(99_999.9, wide, 336_000.0, 336_000.0)),
             // 3000/h, capped at 128 units: 1.1M.
             ("BEST", q(99_999.9, wide, 504_000.0, 504_000.0)),
             // Sells slowly: 1000/h on that side, 50 units, 438k.
@@ -583,19 +693,21 @@ mod tests {
         .map(|(t, q)| (t.to_string(), q))
         .collect();
         let medians = |t: &str| match t {
-            "NEW" => (None, None), // under an hour of history
-            "SPIKE" => (Some(105_000.0), Some(1.05)),
-            t if t.starts_with("ENCH") => (Some(9_450_000.0), Some(1.1)),
-            "RARE" => (Some(15_000_000.0), Some(1.14)),
-            _ => (Some(105_000.0), Some(1.1)),
+            "NEW" => (None, None, None), // under an hour of history
+            "SPIKE" => (Some(105_000.0), Some(1.05), None),
+            t if t.starts_with("ENCH") => (Some(9_450_000.0), Some(1.1), None),
+            "RARE" => (Some(15_000_000.0), Some(1.14), None),
+            // The same as GOOD, but it hardly traded in the last 2 hours.
+            "QUIET" => (Some(105_000.0), Some(1.1), Some(0.4)),
+            _ => (Some(105_000.0), Some(1.1), Some(1.0)),
         };
         let excluded: HashSet<String> = ["HELD".to_string()].into_iter().collect();
-        let picks = pick(&quotes, medians, &excluded, &cfg);
+        let picks = pick(&quotes, medians, &excluded, 0.005, &cfg);
         let got: Vec<(&str, u64)> = picks.iter().map(|p| (p.tag.as_str(), p.amount)).collect();
         // The book sells 100 times an hour: 55% fill against 50% for the stacks.
         assert_eq!(
             got,
-            vec![("BEST", 128), ("GOOD", 100), ("ENCHANTMENT_ULTIMATE_LEGION_5", 1)],
+            vec![("BEST", 128), ("GOOD", 100), ("ENCHANTMENT_ULTIMATE_LEGION_5", 1), ("QUIET", 100)],
             "RARE: 1.8M x 2.5% fill is under the minimum score"
         );
         assert!((picks[1].expected_profit - 876_250.0).abs() < 100.0, "{}", picks[1].expected_profit);
@@ -603,7 +715,7 @@ mod tests {
     }
 
     fn paper(amount: u64) -> Paper {
-        let pick = Pick { tag: "X".into(), price: 100_000.0, amount, expected_profit: 1e6, fill: 0.5, net_now: 0.0876, net_median: 0.0876 };
+        let pick = Pick { tag: "X".into(), price: 100_000.0, amount, expected_profit: 1e6, fill: 0.5, net_now: 0.0876, net_median: 0.0876, busy: 1.0, rank: 5e5 };
         Paper::new(pick, q(99_999.9, 110_000.1, 1_000.0, 5_000.0), 0)
     }
 
@@ -668,6 +780,37 @@ mod tests {
     }
 
     #[test]
+    fn busy_goods_rank_higher_and_wide_margins_and_big_orders_lower() {
+        let r = |value, net, busy| rank(value, 1e6, 0.4, net, busy, 0.005);
+        // A 5% margin with the usual trade counts as it is.
+        assert!((r(0.0, 0.05, 1.0) - 400_000.0).abs() < 1.0);
+        assert!((r(0.0, 0.05, 1.44) - 480_000.0).abs() < 1.0);
+        assert!((r(0.0, 0.80, 1.0) - 200_000.0).abs() < 1.0);
+        // 20M bought and 40% of it offered 1.5 times: 32M of the daily limit.
+        assert!((r(20e6, 0.05, 1.0) - 240_000.0).abs() < 1.0);
+        // Free while there is enough of it.
+        assert!((rank(20e6, 1e6, 0.4, 0.05, 1.0, 0.0) - 400_000.0).abs() < 1.0);
+        // Neither a dead hour nor a rush counts without limit, nor a sliver of margin.
+        assert_eq!(r(0.0, 0.05, 0.0), r(0.0, 0.05, 0.25));
+        assert_eq!(r(0.0, 0.05, 9.0), r(0.0, 0.05, 2.0));
+        assert_eq!(r(0.0, -0.01, 1.0), r(0.0, 0.01, 1.0));
+    }
+
+    #[test]
+    fn clicks_are_counted_over_the_last_hour_of_play() {
+        let t0 = Instant::now();
+        let mut pace = ClickPace::new(t0);
+        // The orders go up again after a login: 12 clicks a minute, then 5.
+        let mut at = |min: u64| {
+            let clicks = 12 * min.min(20) + 5 * min.saturating_sub(20);
+            pace.last_hour(t0 + Duration::from_secs(60 * min), clicks)
+        };
+        assert_eq!((1..=20).map(&mut at).last(), Some(240));
+        assert_eq!((21..=60).map(&mut at).max(), Some(440));
+        assert_eq!((61..=120).map(&mut at).last(), Some(300));
+    }
+
+    #[test]
     fn own_buys_rest_and_unknown_names_are_left_alone() {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
@@ -696,10 +839,15 @@ mod tests {
     fn the_outlook_names_profit_fill_and_margins() {
         // Bought at 1,000, 1,100 asked: 8.8% after 1.125% tax.
         let q = q(1_000.0, 1_100.0, 168_000.0, 168_000.0);
-        let line = outlook(q, Some(1.05), 1_000.0, 100, 1.125);
-        assert!(line.starts_with(": expected +4k at "), "{line}");
-        assert!(line.contains("net margin 8.8% now, 3.8% in 24 h"), "{line}");
-        assert!(outlook(q, None, 1_000.0, 100, 1.125).ends_with("? in 24 h"));
+        let o = outlook(q, Some(1.05), Some(1.44), 1_000.0, 100, 1.125, 0.005).unwrap();
+        let line = o.to_string();
+        assert!(line.starts_with("expected +4k at "), "{line}");
+        assert!(line.contains("net margin 8.8% now, 3.8% in 24 h, trade 1.4x, rank "), "{line}");
+        let net = 1.05 * 0.98875 - 1.0;
+        assert!((o.rank - rank(100_000.0, o.expected_profit, o.fill, net, 1.44, 0.005)).abs() < 1e-6);
+        let unknown = outlook(q, None, None, 1_000.0, 100, 1.125, 0.005).unwrap();
+        assert!(unknown.busy == 1.0 && unknown.to_string().contains("? in 24 h"));
+        assert_eq!(outlook(MarketQuote { best_ask: 0.0, ..q }, None, None, 1_000.0, 100, 1.125, 0.005), None);
     }
 
     #[test]

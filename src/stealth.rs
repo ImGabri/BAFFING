@@ -180,6 +180,22 @@ pub fn current_or_next_night(ign: &str, now_unix: u64) -> Night {
     night_of_day(ign, today + 1)
 }
 
+/// Hours of play left before the next 0:00 UTC: without the night, and 8% less
+/// for the short breaks. Without a name (no breaks) it is all of the time.
+pub fn play_hours_today(ign: Option<&str>, now_unix: u64) -> f64 {
+    let day = now_unix / DAY_SECS;
+    let midnight = (day + 1) * DAY_SECS;
+    let Some(ign) = ign else {
+        return (midnight - now_unix) as f64 / 3600.0;
+    };
+    let night = night_of_day(ign, day);
+    let asleep = night
+        .end_unix
+        .min(midnight)
+        .saturating_sub(night.start_unix.max(now_unix));
+    (midnight - now_unix - asleep) as f64 * 0.92 / 3600.0
+}
+
 /// True when UTC day `day` is this account's lighter day of its week. One
 /// weekday per 7-day block, drawn from the name and the block.
 pub fn is_light_day(ign: &str, day: u64) -> bool {
@@ -998,6 +1014,23 @@ mod tests {
             .map(|d| night_of_day("Notch", d).start_unix % DAY_SECS)
             .collect();
         assert!(starts.len() > 20, "only {} distinct starts", starts.len());
+    }
+
+    #[test]
+    fn hours_of_play_leave_out_the_night() {
+        let day = 20_813;
+        let (start, night) = (day * DAY_SECS, night_of_day("Notch", day));
+        let hours = |secs: u64| secs as f64 * 0.92 / 3600.0;
+        let asleep = night.end_unix - night.start_unix;
+        let left = |now| play_hours_today(Some("Notch"), now);
+        assert!((left(start) - hours(DAY_SECS - asleep)).abs() < 1e-9);
+        // The same all night long, then it runs down to nothing.
+        let morning = hours(start + DAY_SECS - night.end_unix);
+        for now in [night.start_unix, night.start_unix + 3_600, night.end_unix] {
+            assert!((left(now) - morning).abs() < 1e-9);
+        }
+        assert!(left(start + DAY_SECS - 60) < 0.02);
+        assert_eq!(play_hours_today(None, start + 18 * 3_600), 6.0);
     }
 
     #[test]

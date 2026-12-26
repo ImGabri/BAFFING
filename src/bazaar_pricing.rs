@@ -165,8 +165,9 @@ pub fn floor_price(avg_cost: f64, lot_age_secs: u64, tax_rate_percent: f64) -> f
 
 /// The user's crash rule (2026-12-21): "The 5% rule can be overridden when an
 /// item lbin drops under 20% of buy price so an item that drops bc of an
-/// update or similar stuff can still be sold". When the live best offer is
-/// under this share of what the bot paid, no floor applies.
+/// update or similar stuff can still be sold". When the live best offer has
+/// been under this share of what the bot paid for [`CRASH_LASTS`], no floor
+/// applies.
 pub const CRASH_ASK_RATIO: f64 = 0.80;
 
 /// Whether the market crashed under the lot's cost: the best offer (a fresh
@@ -190,14 +191,45 @@ pub fn floor_with_market(
     Some(floor_price(avg_cost, lot_age_secs, tax_rate_percent))
 }
 
+/// The best offer has to stay that low for this long before the floor goes: on
+/// 2026-12-25 one small offer lifted it for a whole lot whose market was fine
+/// ten minutes later.
+const CRASH_LASTS: Duration = Duration::from_secs(15 * 60);
+/// Two looks further apart than this don't make one crash.
+const CRASH_LOOK_GAP: Duration = Duration::from_secs(10 * 60);
+
+/// Items under the crash line: since when, and when that was last seen.
+static CRASHED_SINCE: Lazy<Mutex<HashMap<String, (std::time::Instant, std::time::Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Whether an item now `under` the crash line has been there for
+/// [`CRASH_LASTS`] without a break.
+fn crash_lasts(
+    seen: &mut HashMap<String, (std::time::Instant, std::time::Instant)>,
+    key: &str,
+    under: bool,
+    now: std::time::Instant,
+) -> bool {
+    if !under {
+        seen.remove(key);
+        return false;
+    }
+    let (since, last) = seen.entry(key.to_string()).or_insert((now, now));
+    if now.saturating_duration_since(*last) > CRASH_LOOK_GAP {
+        *since = now;
+    }
+    *last = now;
+    now.saturating_duration_since(*since) >= CRASH_LASTS
+}
+
 /// Items whose "crashed" line was logged, and when (one line per item per
 /// 10 minutes: the floor is asked for on every order check).
 static CRASH_LOGGED: Lazy<Mutex<HashMap<String, std::time::Instant>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// The sell floor for an item from the ledger's cost basis, or None when the
-/// cost is unknown (then no floor applies, as before) or the market crashed
-/// more than 20% under the cost ([`floor_with_market`]). The lot age is the
+/// cost is unknown (then no floor applies, as before) or the market has been
+/// more than 20% under the cost for [`CRASH_LASTS`]. The lot age is the
 /// oldest held lot's; when the ledger knows the cost but not the time, the
 /// lot counts as young (break-even floor).
 ///
@@ -218,9 +250,26 @@ pub fn sell_floor(item_name: &str, tax_rate_percent: f64) -> Option<f64> {
         .map(|t| now_secs().saturating_sub(t))
         .unwrap_or(0);
     let ask = fresh_quote(item_name, None).map(|q| q.best_ask);
-    let floor = floor_with_market(cost, age, tax_rate_percent, ask);
+    let key = crate::bazaar_ledger::item_key(item_name);
+    // Without a quote nothing is known: a crash under way stays under way.
+    let (mut begins, mut lasts) = (false, false);
+    if ask.is_some() {
+        let under = crashed_under_cost(cost, ask);
+        let mut seen = CRASHED_SINCE.lock();
+        begins = under && !seen.contains_key(&key);
+        lasts = crash_lasts(&mut seen, &key, under, std::time::Instant::now());
+    }
+    if begins {
+        info!(
+            "[BzPricing] {}: best offer {:.1} is more than 20% under the cost {:.1}, no floor if that lasts {} min",
+            item_name,
+            ask.unwrap_or(0.0),
+            cost,
+            CRASH_LASTS.as_secs() / 60
+        );
+    }
+    let floor = floor_with_market(cost, age, tax_rate_percent, ask.filter(|_| lasts));
     if floor.is_none() {
-        let key = crate::bazaar_ledger::item_key(item_name);
         let mut logged = CRASH_LOGGED.lock();
         logged.retain(|_, t| t.elapsed() < Duration::from_secs(600));
         if !logged.contains_key(&key) {
@@ -774,6 +823,24 @@ mod tests {
         assert_eq!(floor_price(100.0, BREAK_EVEN_HOLD_SECS, TAX), 96.1);
         // Already on the 0.1 grid stays.
         assert_eq!(floor_price(98.875, 0, TAX), 100.0);
+    }
+
+    #[test]
+    fn a_crash_counts_only_when_it_lasts() {
+        let t0 = std::time::Instant::now();
+        let at = |min: u64| t0 + Duration::from_secs(min * 60);
+        let mut seen = HashMap::new();
+        assert!(!crash_lasts(&mut seen, "a", true, at(0)));
+        assert!(!crash_lasts(&mut seen, "a", true, at(9)));
+        assert!(crash_lasts(&mut seen, "a", true, at(15)));
+        assert!(!crash_lasts(&mut seen, "b", true, at(15)), "each item on its own");
+        // Back over the line for one look: it starts anew.
+        assert!(!crash_lasts(&mut seen, "a", false, at(16)));
+        assert!(!crash_lasts(&mut seen, "a", true, at(17)));
+        assert!(!crash_lasts(&mut seen, "a", true, at(26)));
+        assert!(crash_lasts(&mut seen, "a", true, at(32)));
+        // Nobody looked over the night: that isn't one long crash.
+        assert!(!crash_lasts(&mut seen, "a", true, at(600)));
     }
 
     #[test]

@@ -189,6 +189,20 @@ fn sidebar_shows_home(lines: &[String]) -> bool {
                 .unwrap_or(false))
 }
 
+/// Time away from the island before the guard sends the first command.
+const AWAY_SETTLE: Duration = Duration::from_secs(8);
+/// Wait after a plain /is that did not land, before /lobby → /play sb.
+const AFTER_IS_SECS: u64 = 20;
+
+/// Seconds the island guard waits before try number `attempt` (from the second
+/// on). Repeated server hops need long pauses, the first one after a /is not.
+fn rejoin_backoff_secs(attempt: u32, tried_is: bool) -> u64 {
+    if tried_is && attempt == 2 {
+        return AFTER_IS_SECS;
+    }
+    (REJOIN_BACKOFF_BASE_SECS * attempt as u64).min(REJOIN_MAX_BACKOFF_SECS)
+}
+
 /// How the island guard tries to get home this round.
 #[derive(Debug, PartialEq, Eq)]
 enum IslandRoute<'a> {
@@ -400,6 +414,7 @@ fn gate_bazaar_buy(
     cfg: &frikadellen_baf::bazaar_gates::BuyGateConfig,
 ) -> Option<(f64, u64)> {
     use frikadellen_baf::bazaar_gates::{decide_buy, is_no_exit, BuyDecision, Exposure};
+    use frikadellen_baf::bazaar_picker as picker;
     let (name, tag) = (rec.item_name.as_str(), rec.item_tag.as_deref());
     let (price, amount) = (rec.price_per_unit, rec.amount);
     // The user's cap: at most `bazaar_max_inventory_stacks` (6) inventory
@@ -451,9 +466,15 @@ fn gate_bazaar_buy(
         return None;
     }
     let limit = frikadellen_baf::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
-    let cfg = cfg.for_free_slots(limit.saturating_sub(tracker.order_count()));
+    let free_slots = limit.saturating_sub(tracker.order_count());
+    let cfg = cfg.for_free_slots(free_slots);
     match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, &cfg) {
         BuyDecision::Buy { price_per_unit, amount: a } => {
+            let outlook = quote.and_then(|q| {
+                let busy = resolved_tag.as_deref().and_then(market::recent_trade);
+                let limit_price = frikadellen_baf::bazaar_limit::price();
+                picker::outlook(q, median_spread, busy, price_per_unit, a, cfg.tax_percent, limit_price)
+            });
             // One line per order: the fill model is fitted from these.
             info!(
                 "[BzGate] {}: {} x{} @ {:.1} → x{} @ {:.1}{}",
@@ -463,9 +484,7 @@ fn gate_bazaar_buy(
                 price,
                 a,
                 price_per_unit,
-                quote.map_or_else(String::new, |q| frikadellen_baf::bazaar_picker::outlook(
-                    q, median_spread, price_per_unit, a, cfg.tax_percent
-                ))
+                outlook.map_or_else(String::new, |o| format!(": {o}"))
             );
             Some((price_per_unit, a))
         }
@@ -2263,6 +2282,9 @@ async fn main() -> Result<()> {
                     // "According to our data <ign> made <amount> in the last <days> days across <N> auctions"
                     let clean = frikadellen_baf::utils::remove_minecraft_colors(&msg);
 
+                    // Hypixel's daily limit of bazaar trade.
+                    frikadellen_baf::bazaar_limit::observe_chat_line(&clean);
+
                     // Bazaar ledger: exact cost basis and realised profit from
                     // Hypixel's claim / instasell lines. Runs before the
                     // BazaarOrderCollected event for the same claim (~0.2 s later).
@@ -3986,7 +4008,7 @@ async fn main() -> Result<()> {
     // Own bazaar picks (src/bazaar_picker.rs): with "on" they are bought
     // through the same channel, as if Coflnet had recommended them.
     {
-        use frikadellen_baf::{bazaar_cleanup as cleanup, bazaar_tracker as bzt};
+        use frikadellen_baf::bazaar_cleanup as cleanup;
         let tracker = bazaar_tracker.clone();
         let bot = bot_client.clone();
         let queue = command_queue.clone();
@@ -3994,12 +4016,11 @@ async fn main() -> Result<()> {
             &config.bazaar_own_picks,
             (*bz_gate_cfg).clone(),
             bazaar_tracker.clone(),
+            config.stealth_enabled.then(|| ingame_name.clone()),
             move || {
-                let limit = bzt::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
-                let kept = bzt::SELL_RESERVED_SLOTS + frikadellen_baf::bazaar_picker::SPARE_SLOTS;
                 tracker.buy_block_reason(bot.empty_slot_count()).or_else(|| {
-                    if tracker.order_count() + kept >= limit || bot.is_bazaar_at_limit() {
-                        Some("order slots kept free for Coflnet's recommendations")
+                    if bot.is_bazaar_at_limit() {
+                        Some("the order limit is reached")
                     } else if tracker.has_filled_orders() || queue.critical_queued() {
                         Some("other work comes first")
                     } else if cleanup::is_active()
@@ -5937,7 +5958,10 @@ async fn main() -> Result<()> {
             // Short in-session pause (see the scheduler near the rest breaks):
             // only AH buys and chat go out, everything else waits in the queue.
             // `peek` also drops bazaar recommendations that went stale meanwhile.
+            // Not once a rest break begins: its buy orders have to come down
+            // (12-25 23:48: two stayed open through the whole break).
             if frikadellen_baf::stealth::micro_pause_active()
+                && !frikadellen_baf::bazaar_cleanup::PRE_BREAK.load(Ordering::Relaxed)
                 && !bot_client_clone.is_startup_in_progress()
                 && command_queue_processor
                     .peek()
@@ -7414,6 +7438,10 @@ async fn main() -> Result<()> {
             let mut island_miss = false;
             // Consecutive /play sb attempts that never reached SkyBlock.
             let mut transfer_stalls: u32 = 0;
+            // When the bot was first seen away from home, and whether the last
+            // try to get back was a plain /is.
+            let mut away_since: Option<Instant> = None;
+            let mut tried_is = false;
 
             loop {
                 sleep(Duration::from_secs(10)).await;
@@ -7457,6 +7485,17 @@ async fn main() -> Result<()> {
                     consecutive_rejoin_attempts = 0;
                     island_miss = false;
                     transfer_stalls = 0;
+                    away_since = None;
+                    tried_is = false;
+                    continue;
+                }
+
+                // Right after Hypixel moved the bot ("Evacuating to Hub...") a
+                // /is times out and ends in the lobby (sent 2 and 5 s after the
+                // move; 14 s after it worked): one more round first. From Limbo
+                // and the lobby the way back is another one, that can go at once.
+                let away = away_since.get_or_insert_with(Instant::now).elapsed();
+                if away < AWAY_SETTLE && !bot_client_island.in_limbo() {
                     continue;
                 }
 
@@ -7475,10 +7514,7 @@ async fn main() -> Result<()> {
                 // Exponential backoff: after repeated failures, wait longer to avoid
                 // infinite transfer cooldown when kicked from SkyBlock.
                 if consecutive_rejoin_attempts > 1 {
-                    let backoff_secs = std::cmp::min(
-                        REJOIN_BACKOFF_BASE_SECS * consecutive_rejoin_attempts as u64,
-                        REJOIN_MAX_BACKOFF_SECS,
-                    );
+                    let backoff_secs = rejoin_backoff_secs(consecutive_rejoin_attempts, tried_is);
                     let baf_msg = format!(
                         "§f[§4BAF§f]: §cRejoin attempt #{} — waiting {}s before retry...",
                         consecutive_rejoin_attempts, backoff_secs
@@ -7523,6 +7559,7 @@ async fn main() -> Result<()> {
                             CommandPriority::High,
                             false,
                         );
+                        tried_is = true;
                         sleep(Duration::from_secs(15)).await;
                         island_miss =
                             !sidebar_shows_home(&bot_client_island.get_scoreboard_lines())
@@ -7530,6 +7567,7 @@ async fn main() -> Result<()> {
                     }
                     IslandRoute::PlaySkyblock => {
                         island_miss = false;
+                        tried_is = false;
                         if transfer_stalls >= TRANSFER_STALL_RESTART_AFTER {
                             let baf_msg = format!(
                                 "§f[§4BAF§f]: §c/play sb stalled {} times — restarting for a fresh login",
@@ -8609,6 +8647,14 @@ mod tests {
         assert_eq!(timeout(Some(now + 16_600), now), 27);
         // A nonsense timestamp cannot block the queue.
         assert_eq!(timeout(Some(i64::MAX), now), 35);
+    }
+
+    #[test]
+    fn the_first_server_hop_after_a_failed_is_comes_soon() {
+        assert_eq!(super::rejoin_backoff_secs(2, true), 20);
+        assert_eq!(super::rejoin_backoff_secs(2, false), 120);
+        assert_eq!(super::rejoin_backoff_secs(3, true), 180);
+        assert_eq!(super::rejoin_backoff_secs(5, false), 300);
     }
 
     #[test]

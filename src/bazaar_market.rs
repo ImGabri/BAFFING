@@ -85,10 +85,22 @@ struct History {
     /// product id -> [(unix secs, [`MarketQuote::spread_ratio`])]
     #[serde(default)]
     spreads: HashMap<String, Vec<(u64, f64)>>,
+    /// product id -> [(start of a 10-min bucket, units instasold in it)], for
+    /// the last [`TRADE_SPAN_SECS`].
+    #[serde(default)]
+    sold: HashMap<String, Vec<(u64, f64)>>,
+    /// Start of a bucket -> how many of its seconds were watched.
+    #[serde(default)]
+    watched: Vec<(u64, u64)>,
 }
 static HISTORY: Lazy<RwLock<History>> = Lazy::new(|| RwLock::new(History::default()));
 const HISTORY_STEP_SECS: u64 = 600;
 const HISTORY_SPAN_SECS: u64 = 24 * 3600;
+/// How far back [`recent_trade`] looks.
+const TRADE_SPAN_SECS: u64 = 2 * 3600;
+/// Two refreshes further apart than this say nothing about the time between:
+/// the counters also drop as their oldest half hour leaves.
+const TRADE_MAX_GAP_SECS: u64 = 300;
 
 /// Quote for a product id (e.g. "ENCHANTED_TITANIUM"). None until the first
 /// refresh or for unknown ids.
@@ -184,6 +196,64 @@ pub fn median_mid_24h(tag: &str) -> Option<f64> {
 /// [`median_mid_24h`].
 pub fn median_spread_24h(tag: &str) -> Option<f64> {
     median_of_samples(HISTORY.read().spreads.get(tag)?)
+}
+
+/// How much was instasold into a product's buy orders over the last 2 h,
+/// against its 7-day mean: 1.0 = as usual. None with under 30 minutes watched.
+pub fn recent_trade(tag: &str) -> Option<f64> {
+    let usual = quote_by_tag(tag)?.instasells_per_hour();
+    recent_trade_in(&HISTORY.read(), tag, usual, now_secs())
+}
+
+fn recent_trade_in(h: &History, tag: &str, usual_per_hour: f64, now: u64) -> Option<f64> {
+    let live = |t: &u64| now.saturating_sub(*t) <= TRADE_SPAN_SECS;
+    let secs: u64 = h.watched.iter().filter(|(t, _)| live(t)).map(|(_, s)| s).sum();
+    if secs < 1800 || usual_per_hour <= 0.0 {
+        return None;
+    }
+    let units: f64 = h
+        .sold
+        .get(tag)
+        .map_or(0.0, |v| v.iter().filter(|(t, _)| live(t)).map(|(_, u)| u).sum());
+    Some(units / (secs as f64 / 3600.0) / usual_per_hour)
+}
+
+/// Add what was instasold between two refreshes `secs` apart: Hypixel's 7-day
+/// counter goes up with every trade. Every half hour its oldest half hour
+/// leaves and it goes down; that minute counts as no trade.
+fn add_trades(
+    h: &mut History,
+    before: &HashMap<String, MarketQuote>,
+    after: &HashMap<String, MarketQuote>,
+    secs: u64,
+    now: u64,
+) {
+    if secs == 0 || secs > TRADE_MAX_GAP_SECS {
+        return;
+    }
+    let bucket = now - now % HISTORY_STEP_SECS;
+    let live = |t: u64| now.saturating_sub(t) <= TRADE_SPAN_SECS;
+    h.watched.retain(|(t, _)| live(*t));
+    match h.watched.last_mut().filter(|(t, _)| *t == bucket) {
+        Some((_, s)) => *s += secs,
+        None => h.watched.push((bucket, secs)),
+    }
+    for (tag, q) in after {
+        let Some(old) = before.get(tag) else { continue };
+        let units = q.sell_moving_week - old.sell_moving_week;
+        if units <= 0.0 || q.turnover_per_hour() < 1_000_000.0 {
+            continue;
+        }
+        let v = h.sold.entry(tag.clone()).or_default();
+        match v.last_mut().filter(|(t, _)| *t == bucket) {
+            Some((_, u)) => *u += units,
+            None => v.push((bucket, units)),
+        }
+    }
+    h.sold.retain(|_, v| {
+        v.retain(|(t, _)| live(*t));
+        !v.is_empty()
+    });
 }
 
 fn median_of_samples(v: &[(u64, f64)]) -> Option<f64> {
@@ -396,8 +466,14 @@ pub fn spawn_refresher(in_ah_window: impl Fn() -> bool + Send + Sync + 'static) 
             }
             match fetch_market(&client).await {
                 Some(q) => {
+                    let first = {
+                        let m = MARKET.read();
+                        if let Some(at) = m.fetched_at {
+                            add_trades(&mut HISTORY.write(), &m.by_tag, &q, at.elapsed().as_secs(), now_secs());
+                        }
+                        m.fetched_at.is_none()
+                    };
                     record_history(&q);
-                    let first = MARKET.read().fetched_at.is_none();
                     let mut m = MARKET.write();
                     m.by_tag = q;
                     m.fetched_at = Some(Instant::now());
@@ -424,6 +500,32 @@ pub fn set_for_test(by_tag: HashMap<String, MarketQuote>, names: HashMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_trade_is_what_was_sold_against_the_usual() {
+        let map = |week: f64| {
+            HashMap::from([(
+                "A".to_string(),
+                MarketQuote { best_bid: 1_000.0, best_ask: 1_100.0, sell_moving_week: week, buy_moving_week: 1e6 },
+            )])
+        };
+        let (mut h, mut week, t0) = (History::default(), 336_000.0, 1_800_000_000);
+        for i in 0..40 {
+            assert_eq!(recent_trade_in(&h, "A", 1_000.0, t0 + i * 60).is_some(), i >= 30);
+            let before = map(week);
+            // 10 units a minute; in one minute the oldest half hour leaves the counter.
+            week += if i == 20 { -900.0 } else { 10.0 };
+            add_trades(&mut h, &before, &map(week), 60, t0 + i * 60);
+        }
+        let now = t0 + 39 * 60;
+        let r = recent_trade_in(&h, "A", 1_000.0, now).unwrap();
+        assert!((r - 0.585).abs() < 1e-9, "390 units in 40 min, {r}");
+        assert_eq!(recent_trade_in(&h, "B", 1_000.0, now), Some(0.0));
+        // Nothing is known about the time between two distant refreshes.
+        add_trades(&mut h, &map(week), &map(week + 5_000.0), 900, now + 60);
+        assert_eq!(recent_trade_in(&h, "A", 1_000.0, now), Some(r));
+        assert_eq!(recent_trade_in(&h, "A", 1_000.0, now + 3 * 3600), None);
+    }
 
     #[test]
     fn shown_names_are_what_the_bazaar_shows_and_lead_back() {
