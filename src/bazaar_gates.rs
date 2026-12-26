@@ -59,6 +59,11 @@ impl Default for BuyGateConfig {
 /// more free slots they cost nothing.
 pub const BUSY_FREE_SLOTS: usize = 6;
 
+/// Most units of a good that doesn't stack in one order. A lot of 31 filled the
+/// inventory, could not be taken back to lower its price, and was too big to
+/// come out of the stash again.
+pub const MAX_UNSTACKABLE_LOT: u64 = 24;
+
 impl BuyGateConfig {
     /// The gates for a book with this many free order slots.
     pub fn for_free_slots(&self, free_slots: usize) -> Self {
@@ -134,7 +139,7 @@ pub enum BuyDecision {
     Buy { price_per_unit: f64, amount: u64 },
 }
 
-fn is_skipped(name: &str, tag: Option<&str>, cfg: &BuyGateConfig) -> Option<String> {
+pub(crate) fn is_skipped(name: &str, tag: Option<&str>, cfg: &BuyGateConfig) -> Option<String> {
     let lname = crate::bazaar_cleanup::norm(name).to_lowercase();
     let utag = tag.map(|t| t.to_uppercase());
     for s in &cfg.skip_items {

@@ -212,6 +212,10 @@ pub fn price() -> f64 {
 
 /// Coins used since 0:00 UTC.
 pub fn used_today() -> f64 {
+    #[cfg(test)]
+    if let Some(coins) = tests::USED.get() {
+        return coins;
+    }
     STATE.lock().used.on(today()).coins
 }
 
@@ -221,8 +225,13 @@ pub fn stops_buying() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local!(
+        /// For the tests of other modules: the coins used today.
+        pub(crate) static USED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) }
+    );
 
     #[test]
     fn orders_and_instant_trades_count() {

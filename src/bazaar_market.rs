@@ -3,9 +3,10 @@
 //! product ids via Coflnet, and a 24 h price history for spike checks.
 //!
 //! Refreshed once a minute, and never inside the AH flip window (parsing the
-//! 3.6 MB response costs CPU the buy path would otherwise get). Everything here
-//! is read-only for callers: `quote_by_name` / `quote_by_tag` /
-//! `median_mid_24h` / `median_spread_24h` / `day_medians`.
+//! 3.6 MB response costs CPU the buy path would otherwise get), except when
+//! [`refresh`] asks for it. Everything here is read-only for callers:
+//! `quote_by_name` / `quote_by_tag` / `median_mid_24h` / `median_spread_24h` /
+//! `day_medians`.
 //! See research-speed.md and /root/backtest/bazaar/strategy-research.md.
 
 use std::collections::{HashMap, HashSet};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::bazaar_cleanup::norm;
@@ -482,6 +484,31 @@ fn add_samples(h: &mut History, quotes: &HashMap<String, MarketQuote>, now: u64)
     added
 }
 
+/// Wakes the refresh loop before its time.
+static ASKED: Notify = Notify::const_new();
+/// Longest wait for prices that were asked for. In tests nobody fetches any.
+const REFRESH_MAX: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 3_000 });
+
+/// Sleep, or less when [`refresh`] asks for prices: true then.
+async fn asked_within(max: Duration) -> bool {
+    tokio::time::timeout(max, ASKED.notified()).await.is_ok()
+}
+
+/// Have the prices fetched now if they are from before `since`, and wait for
+/// them, [`REFRESH_MAX`] at most. Only for the pass before a break: it does not
+/// wait for the AH flip window, and no flips are bought then.
+pub async fn refresh(since: Instant) {
+    let old = || fetched_at().is_none_or(|t| t < since);
+    if !old() {
+        return;
+    }
+    ASKED.notify_one();
+    let until = Instant::now() + REFRESH_MAX;
+    while old() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Start the refresh loop (once per process). `in_ah_window` returns true
@@ -502,14 +529,15 @@ pub fn spawn_refresher(in_ah_window: impl Fn() -> bool + Send + Sync + 'static) 
             .build()
             .unwrap_or_default();
         let mut names_at: Option<Instant> = None;
+        let mut asked = false;
         loop {
-            // Never parse during the AH burst.
+            // Never parse during the AH burst, unless asked to.
             let mut waited = 0;
-            while in_ah_window() && waited < 40 {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            while !asked && in_ah_window() && waited < 40 {
+                asked = asked_within(Duration::from_secs(1)).await;
                 waited += 1;
             }
-            if names_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+            if !asked && names_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
                 if let Some((names, shown)) = fetch_names(&client).await {
                     debug!("[BzMarket] {} bazaar item names", names.len());
                     let mut m = MARKET.write();
@@ -537,7 +565,7 @@ pub fn spawn_refresher(in_ah_window: impl Fn() -> bool + Send + Sync + 'static) 
                 }
                 None => warn!("[BzMarket] Bazaar API refresh failed"),
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            asked = asked_within(Duration::from_secs(60)).await;
         }
     });
 }
@@ -552,8 +580,17 @@ pub fn set_for_test(by_tag: HashMap<String, MarketQuote>, names: HashMap<String,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// For the tests of other modules: the product looked like this all day.
+    pub(crate) fn note_day(tag: &str, q: MarketQuote) {
+        let now = now_secs();
+        let samples = |x: f64| (0..6).map(|i| (now - (5 - i) * HISTORY_STEP_SECS, x)).collect();
+        let mut h = HISTORY.write();
+        h.mids.insert(tag.to_string(), samples(q.mid()));
+        h.spreads.insert(tag.to_string(), samples(q.spread_ratio().unwrap()));
+    }
 
     #[test]
     fn recent_trade_is_what_was_sold_against_the_usual() {

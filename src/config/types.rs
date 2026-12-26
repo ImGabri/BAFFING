@@ -409,10 +409,13 @@ pub struct Config {
     #[serde(default)]
     pub craft_only: Vec<String>,
     /// How many buy orders of its own the bot puts up right before a rest break
-    /// of 3 h or more and leaves open during it (src/bazaar_night.rs). Shorter
-    /// breaks get none. 0 = off.
+    /// of 3 h or more and leaves open during it (src/bazaar_night.rs). 0 = off.
     #[serde(default)]
     pub bazaar_night_orders: usize,
+    /// The same for shorter breaks from 5 min on, with goods picked as in
+    /// `bazaar_own_picks`. 0 = off.
+    #[serde(default)]
+    pub bazaar_break_orders: usize,
 
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
@@ -972,6 +975,7 @@ impl Default for Config {
             craft_max_per_day: default_craft_max_per_day(),
             craft_only: Vec::new(),
             bazaar_night_orders: 0,
+            bazaar_break_orders: 0,
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             max_auction_price: 0,
@@ -1794,16 +1798,18 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.bazaar_own_picks, "log");
         assert_eq!(config.bazaar_max_clicks_per_hour, 560);
         assert_eq!(config.bazaar_night_orders, 0, "off unless asked for");
+        assert_eq!(config.bazaar_break_orders, 0, "off unless asked for");
         assert_eq!(config.craft_mode, "off");
         assert_eq!((config.craft_max_job_coins, config.craft_max_per_day), (45_000_000, 8));
         assert!(config.craft_only.is_empty());
         let config: Config = toml::from_str(
-            "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4",
+            "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4\n\
+             bazaar_break_orders = 8",
         )
         .unwrap();
         assert_eq!(config.bazaar_min_order_profit, 0);
         assert_eq!(config.bazaar_own_picks, "off");
-        assert_eq!(config.bazaar_night_orders, 4);
+        assert_eq!((config.bazaar_night_orders, config.bazaar_break_orders), (4, 8));
     }
 
     #[test]

@@ -389,17 +389,13 @@ fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) 
     )
 }
 
-/// Most units of a good that doesn't stack in one order. A lot of 31 filled the
-/// inventory, could not be taken back to lower its price, and was too big to
-/// come out of the stash again.
-const MAX_UNSTACKABLE_LOT: u64 = 24;
-
 /// Most units a bazaar buy may have. Each unstackable unit takes a slot, and 2
 /// stay free for AH work. The gate raises Coflnet's amounts to a share of the
 /// volume; an own pick was sized on both sides of the book and is never raised.
 fn buy_unit_cap(unstackable: bool, empty_slots: u8, own_pick: Option<u64>) -> u64 {
     let room = if unstackable {
-        u64::from(empty_slots).saturating_sub(2).min(MAX_UNSTACKABLE_LOT)
+        let most = frikadellen_baf::bazaar_gates::MAX_UNSTACKABLE_LOT;
+        u64::from(empty_slots).saturating_sub(2).min(most)
     } else {
         128
     };
@@ -4097,8 +4093,8 @@ async fn main() -> Result<()> {
             bz_replay_tx.clone(),
         );
     }
-    // Buy orders of our own that stay open during a long break
-    // (src/bazaar_night.rs); the pre-break pass places them.
+    // Buy orders of our own that stay open during a break (src/bazaar_night.rs);
+    // the pre-break pass places them.
     {
         use frikadellen_baf::bazaar_cleanup as cleanup;
         let tracker = bazaar_tracker.clone();
@@ -4107,6 +4103,7 @@ async fn main() -> Result<()> {
         let bot_inv = bot_client.clone();
         frikadellen_baf::bazaar_night::configure(
             config.bazaar_night_orders,
+            config.bazaar_break_orders,
             (*bz_gate_cfg).clone(),
             bazaar_tracker.clone(),
             move || bot_purse.get_purse(),
@@ -6158,8 +6155,8 @@ async fn main() -> Result<()> {
                 // The login bazaar cleanup must run even while AH flips arrive
                 // (it already holds back all but huge ones).
                 // The pre-break pass runs during it too, and then no BUY order
-                // may go up any more: it would stay open while offline. Only the
-                // night orders of a long break are meant to.
+                // may go up any more: it would stay open while offline. Only
+                // those of bazaar_night are meant to.
                 let buy_before_break =
                     frikadellen_baf::bazaar_night::blocked_before_break(&cmd.command_type);
                 if buy_before_break || should_drop_bazaar_command_during_ah_pause(

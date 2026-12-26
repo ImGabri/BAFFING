@@ -631,8 +631,22 @@ fn report(plan: &Plan, now: DateTime<Utc>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// For the tests of other modules: this good has been collected and is kept
+    /// to be sold later.
+    pub(crate) fn keep_for_later(tag: &str, name: &str) {
+        let hours = |h: i64| Utc::now() + chrono::Duration::hours(h);
+        PLAN.write().goods.push(Good {
+            tag: tag.into(),
+            name: name.into(),
+            buy_from: hours(-2),
+            buy_until: hours(-1),
+            sell_from: hours(1),
+            ..Plan::parse(BOOKS).unwrap().goods.remove(0)
+        });
+    }
 
     const BOOKS: &str = r#"{"goods": [
         {"tag": "FUMING_POTATO_BOOK", "name": "Fuming Potato Book", "units": 600, "order_units": 256,

@@ -7775,8 +7775,8 @@ async fn handle_window_interaction(
 
                 // Keep the persisted sell-offer records in line with the
                 // window. An empty read (window not filled yet) proves nothing.
-                // Buy orders to leave alone, by slot: filled night orders whose
-                // goods don't fit now, and goods collected for later.
+                // Buy orders to leave alone, by slot: filled orders of a break
+                // whose goods don't fit now, and goods collected for later.
                 let mut leave: Vec<usize> = Vec::new();
                 if orders_seen > 0 {
                     sync_sell_offers_with_window(&live_sells);
@@ -7931,8 +7931,8 @@ async fn handle_window_interaction(
                         None => candidates.into_iter().next().cloned(),
                     }
                 } else if crate::bazaar_night::is_placing() {
-                    // Only a look, on the way into a long break: claimed goods
-                    // or a cancelled offer would lie here unsold all night.
+                    // Only a look, on the way into a break: claimed goods or a
+                    // cancelled offer would lie here unsold until its end.
                     None
                 } else if !cancel_open {
                     // Always try claimable sell orders first (yield coins, no

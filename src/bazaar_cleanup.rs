@@ -96,8 +96,8 @@ pub fn stacks_left(inventory_json: Option<&str>) -> u64 {
 
 /// The last order pass before a rest break is running: flip intake is off and
 /// the process restarts right after it, so this is never cleared.
-/// Held sell offers go up at its end (`bazaar_sell_hold`), then the night
-/// orders (`bazaar_night`).
+/// Held sell offers go up at its end (`bazaar_sell_hold`), then the orders meant
+/// for the break (`bazaar_night`).
 pub static PRE_BREAK: AtomicBool = AtomicBool::new(false);
 /// Cancels Hypixel confirmed in chat ("[Bazaar] Cancelled! ...") so far.
 pub static CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
@@ -571,7 +571,7 @@ fn learn_unstackable(inventory_json: &str, is_product: impl Fn(&str) -> bool) {
 }
 
 /// Slots that stay free when a sell offer is cancelled and its goods come back.
-const REFUND_RESERVE: u64 = 3;
+pub(crate) const REFUND_RESERVE: u64 = 3;
 
 /// Free slots a sell offer's goods need to come back when it is cancelled. No
 /// reserve for goods collected for later: a claim of theirs takes every free
@@ -732,24 +732,46 @@ pub fn bot_stack_count(
 /// Longest time for offering held lots before a break (about 4 s each).
 const SETTLE_HELD: Duration = Duration::from_secs(30);
 
+/// Held while the pass before a break runs, and from its end on: the process
+/// restarts then.
+static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Longer than any pass takes.
+const PASS_MAX: Duration = Duration::from_secs(300);
+
 /// One last look at the orders window before a rest break: collects what has
 /// filled and refreshes the order list the web panel shows during the break.
 /// Before a break of 15 min or more it also cancels the BUY orders and looks
 /// again whether they are gone. Then the bazaar lots waiting for a sell offer
 /// go up as far as slots allow. At most about 25 + 60 (110 with 19 orders) + 30 s; skipped when
 /// bazaar flips are off (the bot then never touches the orders window on its
-/// own). Before a break of 3 h or more a few BUY orders of the bot's own follow,
-/// meant to fill during it (`bazaar_night`, 90 s at most).
+/// own). BUY orders of the bot's own may follow, meant to fill during the break
+/// (`bazaar_night`, 90 s at most); then the old ones come down before a break of
+/// 5 min or more.
 pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || !IN_GAME.load(Ordering::Relaxed) {
         return;
     }
+    // A second break request (the button in the web panel) must not take down
+    // what the first one puts up. It waits here until that one restarts the
+    // process, or goes ahead if that never happens.
+    let pass = tokio::time::timeout(PASS_MAX, PASS.lock()).await;
     info!("[BzCleanup] Refreshing bazaar orders before the break");
     // Without this the queue drops every ManageOrders of a break that starts
     // in the AH flip window (2026-12-21 18:09 and 12-22 02:26: buys reported
     // as cancelled stayed open for the whole break).
     PRE_BREAK.store(true, Ordering::Relaxed);
-    let mut seen = visit_orders(queue, Duration::from_secs(25)).await;
+    let plan = crate::bazaar_night::plan(break_secs);
+    // Without a read of the orders window the open orders are unknown.
+    if let Some(open) = last_look(queue, plan.cancel).await {
+        crate::bazaar_night::place(queue, &open, plan).await;
+    }
+    std::mem::forget(pass);
+}
+
+/// Collect what has filled, with `cancel` take the BUY orders down, and offer the
+/// held lots. Returns the orders the window last showed, None when it was not read.
+async fn last_look(queue: &CommandQueue, cancel: bool) -> Option<Vec<IngameOrder>> {
+    let mut seen = look(queue, Duration::from_secs(25)).await;
     if seen.is_none() {
         warn!("[BzCleanup] Pre-break order refresh got no orders window");
     }
@@ -757,10 +779,10 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     // away means the price fell to it, and every Dec 17-21 loss was held
     // across an offline gap (pnl-forensics.md). Sell offers stay up, they
     // keep filling offline. One takes 3 to 4 s.
-    if break_secs < 15 * 60 {
+    if !cancel {
         // Short pause: keep the buy orders.
         crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
-        return;
+        return seen.map(|(orders, _)| orders);
     }
     let deadline = Instant::now() + cancel_time(open_buys(&seen).len());
     let left = || deadline.saturating_duration_since(Instant::now());
@@ -791,7 +813,7 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
             break;
         }
         // What the window really shows now; anything left gets another try.
-        let again = visit_orders(queue, left().min(Duration::from_secs(20))).await;
+        let again = look(queue, left().min(Duration::from_secs(20))).await;
         if again.is_some() {
             open = open_buys(&again).len();
             seen = again;
@@ -808,10 +830,19 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
         warn!("[BzCleanup] {} buy order(s) still open going into the break", open);
     }
     crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
-    // Without a read of the orders window the open orders are unknown.
-    if let Some((orders, _)) = seen.filter(|_| break_secs >= crate::bazaar_night::MIN_BREAK_SECS) {
-        crate::bazaar_night::place(queue, &orders).await;
+    seen.map(|(orders, _)| orders)
+}
+
+/// One look at the orders window, or two when the first shows no orders (`max` for
+/// both): a window that is not filled yet looks the same. The buy orders it hides
+/// would stay open, and new ones for the same goods would go up next to them.
+async fn look(queue: &CommandQueue, max: Duration) -> Option<(Vec<IngameOrder>, usize)> {
+    let until = Instant::now() + max;
+    let seen = visit_orders(queue, max).await;
+    if seen.as_ref().is_some_and(|(orders, _)| orders.is_empty()) {
+        return visit_orders(queue, until.saturating_duration_since(Instant::now())).await;
     }
+    seen
 }
 
 /// Time for cancelling `orders` BUY orders before a break: 60 s, more from ten on.
@@ -834,7 +865,7 @@ fn open_buys(seen: &Option<(Vec<IngameOrder>, usize)>) -> Vec<IngameOrder> {
 /// Offer the bot's own goods that lie in the inventory, the most valuable lot
 /// first, none later than `until`. True when at least one was sent.
 ///
-/// For the way into a long break: what the last looks claimed has no offer, and
+/// For the way into a break: what the last looks claimed has no offer, and
 /// nobody else makes one (Coflnet's recommendations are off by then,
 /// [`inventory_lister`] waits 45 s or more).
 pub(crate) async fn offer_own_goods(queue: &CommandQueue, inventory_json: &str, until: Instant) -> bool {
@@ -1487,11 +1518,92 @@ async fn run_inner(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// There is one orders window: tests that play it take turns.
+    pub(crate) static WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Stands in for the queue processor and Hypixel: a look shows `orders`, a
+    /// cancel takes one of them down. The looks in `blank` (0 = the first) come
+    /// before the window is filled.
+    async fn play_window(
+        queue: CommandQueue,
+        mut orders: Vec<IngameOrder>,
+        blank: &[usize],
+        ran: &Mutex<Vec<String>>,
+    ) {
+        let mut looks = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let Some(cmd) = queue.start_current() else { continue };
+            match &cmd.command_type {
+                CommandType::ManageOrders { target_item: Some(t), .. } => {
+                    ran.lock().push(format!("cancelled {}", t.item_name));
+                    let of = |o: &IngameOrder| o.0 == t.item_name && o.1 == t.is_buy;
+                    let (_, _, units, price) = orders.remove(orders.iter().position(of).unwrap());
+                    let coins = units as f64 * price;
+                    note_buy_refund(&format!(
+                        "[Bazaar] Cancelled! Refunded {coins:.0} coins from cancelling Buy Order!"
+                    ));
+                }
+                _ => {
+                    ran.lock().push("looked".into());
+                    note_snapshot(if blank.contains(&looks) { &[] } else { &orders }, 0);
+                    looks += 1;
+                }
+            }
+            queue.complete_current();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_look_takes_buy_orders_down_only_when_asked_to() {
+        let _window = WINDOW.lock().await;
+        let sell = ("Fine Jasper Gemstone".to_string(), false, 2, 3_000_000.0);
+        let buy = |name: &str, price| (name.to_string(), true, 128, price);
+        let orders = vec![buy("Kismet Feather", 1_000_000.1), sell.clone(), buy("Coal", 5.1)];
+        let (queue, ran) = (CommandQueue::new(), Mutex::new(Vec::new()));
+        let pass = async {
+            assert_eq!(last_look(&queue, false).await, Some(orders.clone()));
+            assert_eq!(*ran.lock(), ["looked"]);
+            // A read after the cancels shows what is still there.
+            assert_eq!(last_look(&queue, true).await, Some(vec![sell]));
+        };
+        tokio::select! {
+            _ = play_window(queue.clone(), orders.clone(), &[], &ran) => {}
+            _ = pass => {}
+        }
+        assert_eq!(
+            *ran.lock(),
+            ["looked", "looked", "cancelled Kismet Feather", "cancelled Coal", "looked"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_orders_window_counts_only_when_a_second_look_shows_the_same() {
+        let _window = WINDOW.lock().await;
+        let pass = |orders: Vec<IngameOrder>, blank: &'static [usize]| async move {
+            let (queue, ran) = (CommandQueue::new(), Mutex::new(Vec::new()));
+            let seen = tokio::select! {
+                _ = play_window(queue.clone(), orders, blank, &ran) => None,
+                seen = last_look(&queue, true) => seen,
+            };
+            (seen, ran.into_inner())
+        };
+        let sell = ("Fine Jasper Gemstone".to_string(), false, 2, 3_000_000.0);
+        let buy = ("Kismet Feather".to_string(), true, 24, 1_325_000.3);
+        // Not filled yet at the first look, and again after the cancel.
+        let (seen, ran) = pass(vec![buy, sell.clone()], &[0, 2]).await;
+        assert_eq!(ran, ["looked", "looked", "cancelled Kismet Feather", "looked", "looked"]);
+        assert_eq!(seen, Some(vec![sell]), "the step after it must know what is open");
+        // Nothing is open.
+        assert_eq!(pass(vec![], &[]).await, (Some(vec![]), vec!["looked".into(); 2]));
+    }
 
     #[test]
     fn a_refund_tells_which_buy_order_was_cancelled() {
+        let _window = WINDOW.blocking_lock();
         // Real lines of 12-26: 24 x 1,325,000.3.
         assert!(refund_is_of(31_800_007.0, 1_325_000.3));
         assert!(!refund_is_of(12_539_889.0, 1_325_000.3));

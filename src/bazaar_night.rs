@@ -1,20 +1,31 @@
-//! Buy orders of the bot's own that stay open during a long break.
+//! Buy orders of the bot's own that stay open during a break.
 //!
 //! The pre-break pass (`bazaar_cleanup::pre_break_refresh`) cancels every open
-//! BUY order. Before a break of [`MIN_BREAK_SECS`] or more it then puts up to
-//! `bazaar_night_orders` new ones up: goods that trade a lot, have been a few
-//! percent apart all day and are not dearer than usual. They fill from hours of
-//! instasells, and the login cleanup claims and offers what came in.
+//! BUY order, then it puts new ones up. The login cleanup claims and offers what
+//! came in. Which goods depends on the length of the break ([`plan`]):
 //!
-//! Replay of 13 December nights, the orders placed between 00:55 and 02:45
+//! - Night orders, up to `bazaar_night_orders`, before a break of
+//!   [`MIN_BREAK_SECS`] or more: goods that trade a lot, have been a few percent
+//!   apart all day and are not dearer than usual. They fill from hours of
+//!   instasells.
+//! - Break orders, up to `bazaar_break_orders`, before a shorter one from
+//!   [`MIN_SHORT_BREAK_SECS`] on: what the bot would pick in the daytime
+//!   (`bazaar_picker`), the best rank first.
+//!
+//! Night orders in a replay of 13 December nights, placed between 00:55 and 02:45
 //! (/root/backtest/nopremium/NIGHT-ORDERS.md): 4 orders made about 8M a night and
 //! 8 about 14M; half of the orders filled at all. About one night in 25 lost
 //! coins, 10M at worst, when a good got much cheaper overnight. No real night
 //! order had been placed when this was written, so it starts with 4.
 //!
+//! Break orders in a replay of 76 moments of 2026-12-26
+//! (/root/backtest/bz20/brk2.py): an order earns most in its first minutes. 10
+//! fresh ones brought 3.4M in a break of 19 min, old ones left open 1.6M.
+//!
 //! Nothing is placed twice:
 //! - The queue drops every BUY order in the pre-break pass. It lets one through,
 //!   once: the order [`place`] has just announced ([`blocked_before_break`]).
+//! - The pass runs once per process, however often a break is asked for.
 //! - An order is up when Hypixel says so in chat, or when the orders window
 //!   shows it. It is tried once more only if the window doesn't show it and
 //!   Hypixel never said it was working on it ([`verdict`]).
@@ -30,6 +41,8 @@
 //! - `PLACED <name> (<id>) x<units> @ <price> ...` with value and expected profit,
 //!   `NOT CONFIRMED` with the same when Hypixel's answer didn't come;
 //! - `RESULT <name> (<id>) filled n/m @ <price> ...` at the next login.
+//!
+//! Those of break orders say `for the break`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -45,16 +58,25 @@ use tracing::{error, info, warn};
 
 use crate::bazaar_cleanup::{self as cleanup, IngameOrder};
 use crate::bazaar_gates::{
-    decide_buy, expected_profit, is_no_exit, net_margin, BuyDecision, BuyGateConfig, Exposure,
+    decide_buy, expected_profit, is_no_exit, is_skipped, net_margin, BuyDecision, BuyGateConfig,
+    Exposure, MAX_UNSTACKABLE_LOT,
 };
 use crate::bazaar_ledger::{held_names, item_key};
 use crate::bazaar_market::{self as market, DayMedians, MarketQuote};
+use crate::bazaar_picker as picker;
 use crate::bazaar_tracker::{BazaarOrderTracker, BAZAAR_ORDER_LIMIT, SELL_RESERVED_SLOTS};
 use crate::state::CommandQueue;
 use crate::types::CommandType;
 
 /// Shorter breaks get no night orders.
 pub const MIN_BREAK_SECS: u64 = 3 * 3600;
+/// Still shorter ones get no break orders either.
+const MIN_SHORT_BREAK_SECS: u64 = 5 * 60;
+/// From this length on the open BUY orders come down whatever follows.
+const CANCEL_FROM_SECS: u64 = 15 * 60;
+/// Prices older than this are fetched anew before a break order goes up. In a
+/// replay of 144 moments prices 20 s old made 2.7M a break, a minute old 2.4M.
+const BREAK_QUOTES_MAX_AGE: Duration = Duration::from_secs(20);
 /// Smallest expected profit of a night order.
 const MIN_PROFIT: f64 = 500_000.0;
 /// Highest best bid that is joined, as a multiple of its 24 h median (see
@@ -68,7 +90,7 @@ const FLOW_SHARE: f64 = 0.5;
 /// (`utils::is_unstackable_item`).
 const MAX_UNITS: u64 = 128;
 const MAX_UNSTACKABLE: u64 = 2;
-/// All night orders together use at most this part of the purse.
+/// The orders of a break together use at most this part of the purse.
 const PURSE_SHARE: f64 = 1.0 / 3.0;
 /// Quotes older than this are not traded on, as in the buy gate.
 const QUOTES_MAX_AGE: Duration = Duration::from_secs(300);
@@ -105,6 +127,9 @@ struct Pick {
     /// Net margins after tax, 0.05 = 5%.
     net_now: f64,
     net_median: f64,
+    /// A break order's chance to fill and its rank (`bazaar_picker`), None for a
+    /// night order.
+    ranked: Option<(f64, f64)>,
 }
 
 impl Pick {
@@ -114,15 +139,23 @@ impl Pick {
 
     /// For the log. The profit is what a complete fill would bring.
     fn text(&self) -> String {
-        format!(
-            "{} ({}) x{} @ {:.1} ({:.2}M), expected {:+.0}k for all of it",
+        let order = format!(
+            "{} ({}) x{} @ {:.1} ({:.2}M)",
             self.name,
             self.tag,
             self.units,
             self.price,
-            self.value() / 1e6,
-            self.expected_profit / 1e3
-        )
+            self.value() / 1e6
+        );
+        let profit = self.expected_profit / 1e3;
+        match self.ranked {
+            None => format!("{order}, expected {profit:+.0}k for all of it"),
+            Some((fill, rank)) => format!(
+                "{order} for the break, expected {profit:+.0}k at {:.0}% fill, rank {:.0}k",
+                fill * 100.0,
+                rank / 1e3
+            ),
+        }
     }
 }
 
@@ -141,7 +174,9 @@ fn judge(
     day: DayMedians,
     cfg: &BuyGateConfig,
 ) -> Option<Pick> {
-    if q.best_bid > MAX_BID_OVER_MEDIAN * day.bid {
+    // The replay had no shards at all, so the dragon shards the gate lets
+    // through stay out too.
+    if tag.starts_with("SHARD_") || q.best_bid > MAX_BID_OVER_MEDIAN * day.bid {
         return None;
     }
     // Sized on the slower side of the book: what is bought must sell too.
@@ -180,12 +215,13 @@ fn judge(
         expected_profit: expected_profit(price_per_unit, amount, net_now, Some(net_median)),
         net_now,
         net_median,
+        ranked: None,
     })
 }
 
-/// Everything the rule would order now, the best expected profit first. `day`
-/// and `name_of` give a product's medians and its bazaar name; `may_buy` (id,
-/// name) keeps goods out whatever their market looks like.
+/// Everything the night rule would order now, the best expected profit first.
+/// `day` and `name_of` give a product's medians and its bazaar name; `may_buy`
+/// (id, name) keeps goods out whatever their market looks like.
 fn pick(
     quotes: &HashMap<String, MarketQuote>,
     day: impl Fn(&str) -> Option<DayMedians>,
@@ -211,7 +247,42 @@ fn pick(
     picks
 }
 
-/// What the night orders may still use.
+/// The picks of the live rule that may go up for a break, in their order.
+fn break_picks(
+    ranked: Vec<picker::Pick>,
+    name_of: impl Fn(&str) -> Option<String>,
+    may_buy: impl Fn(&str, &str) -> bool,
+    cfg: &BuyGateConfig,
+) -> Vec<Pick> {
+    let pick = |p: picker::Pick| {
+        let name = name_of(&p.tag)?;
+        // The picker has seen only the id. The skip list can also hold names.
+        let skipped = is_skipped(&name, Some(&p.tag), cfg).is_some();
+        (!skipped && may_buy(&p.tag, &name)).then_some(Pick {
+            tag: p.tag,
+            name,
+            units: p.amount,
+            price: p.price,
+            expected_profit: p.expected_profit,
+            net_now: p.net_now,
+            net_median: p.net_median,
+            ranked: Some((p.fill, p.rank)),
+        })
+    };
+    ranked.into_iter().filter_map(pick).collect()
+}
+
+/// Most units of a good for a break order. What doesn't stack is capped as in
+/// the live path, and to what can be claimed at the login with this many free
+/// inventory slots: more would wait in the order for good ([`read_window`]).
+fn break_room(tag: &str, free_slots: usize) -> u64 {
+    if !crate::utils::is_unstackable_item("", Some(tag)) {
+        return u64::MAX;
+    }
+    (free_slots as u64).saturating_sub(cleanup::REFUND_RESERVE).min(MAX_UNSTACKABLE_LOT)
+}
+
+/// What the orders of a break may still use.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Allowance {
     orders: usize,
@@ -265,9 +336,6 @@ fn may_buy(tag: &str, name: &str, owned: &Owned) -> bool {
         && !crate::bazaar_pricing::never_sell(name, Some(tag))
         && !crate::bazaar_stock::leaves_alone(name)
         && !is_no_exit(name)
-        // The replay had no shards at all, so the dragon shards the gate lets
-        // through stay out too.
-        && !tag.starts_with("SHARD_")
 }
 
 // ── One order at a time ─────────────────────────────────────────────────────
@@ -388,8 +456,8 @@ fn started_or_called_off() -> bool {
 }
 
 /// Whether the queue must drop a command in the pre-break pass: a BUY order
-/// would stay open while the bot is away. Only the night order announced right
-/// now is meant to, and passes once.
+/// would stay open while the bot is away. Only the one announced right now is
+/// meant to, and passes once.
 pub fn blocked_before_break(cmd: &CommandType) -> bool {
     let pre_break = cleanup::PRE_BREAK.load(Ordering::Relaxed);
     let mut attempt = ATTEMPT.lock();
@@ -427,7 +495,7 @@ fn verdict(heard: Heard, shown: Option<bool>) -> Verdict {
 
 const LIST_FILE: &str = "bazaar_night_orders.json";
 
-/// A night order that is or may be open.
+/// A night or break order that is or may be open.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct NightOrder {
     tag: String,
@@ -441,6 +509,9 @@ struct NightOrder {
     confirmed: bool,
     /// Its result has been logged.
     reported: bool,
+    /// A break order; files from before there were any don't say.
+    #[serde(default)]
+    for_break: bool,
     /// Something is filled, but the goods don't fit into the inventory right now.
     #[serde(skip)]
     waiting: bool,
@@ -471,6 +542,7 @@ impl NightOrder {
             placed_at: now,
             confirmed: false,
             reported: false,
+            for_break: p.ranked.is_some(),
             waiting: false,
             full: false,
         }
@@ -485,19 +557,25 @@ impl NightOrder {
 
     /// The line for scoring; `filled` is None when the window doesn't show it.
     fn result(&self, filled: Option<u64>, now: u64) -> String {
-        let hours = now.saturating_sub(self.placed_at) as f64 / 3600.0;
+        let secs = now.saturating_sub(self.placed_at);
+        let after = if secs < 2 * 3600 {
+            format!("{} min", secs / 60)
+        } else {
+            format!("{:.1} h", secs as f64 / 3600.0)
+        };
+        let kind = if self.for_break { " for the break" } else { "" };
         let m = |units: u64| self.price * units as f64 / 1e6;
         match filled {
             Some(n) => format!(
-                "RESULT {} ({}) filled {}/{} @ {:.1} ({:.2}M of {:.2}M) after {:.1} h, expected {:+.0}k for all of it",
-                self.name, self.tag, n, self.units, self.price, m(n), m(self.units), hours,
+                "RESULT {} ({}) filled {}/{} @ {:.1} ({:.2}M of {:.2}M){} after {}, expected {:+.0}k for all of it",
+                self.name, self.tag, n, self.units, self.price, m(n), m(self.units), kind, after,
                 self.expected_profit / 1e3
             ),
             None if self.confirmed => format!(
-                "RESULT {} ({}) filled ?/{} @ {:.1}: no longer in the orders window after {:.1} h, claimed or cancelled by someone else",
-                self.name, self.tag, self.units, self.price, hours
+                "RESULT {} ({}) filled ?/{} @ {:.1}{}: no longer in the orders window after {}, claimed or cancelled by someone else",
+                self.name, self.tag, self.units, self.price, kind, after
             ),
-            None => format!("RESULT {} ({}) never went up", self.name, self.tag),
+            None => format!("RESULT {} ({}){} never went up", self.name, self.tag, kind),
         }
     }
 }
@@ -520,7 +598,7 @@ fn load() -> Vec<NightOrder> {
         Vec::new()
     });
     if !list.is_empty() {
-        info!("[BzNight] {} night order(s) known from before the restart", list.len());
+        info!("[BzNight] {} order(s) known from before the restart", list.len());
     }
     list
 }
@@ -584,10 +662,10 @@ fn read_window(
 
 /// The orders window shows these BUY orders (at least one order was shown, an
 /// empty read proves nothing). The first read after a restart logs how far each
-/// night order got; that is before anything is claimed. Returns the slots of
-/// the filled night orders to leave alone for now: Hypixel hands out what fits
-/// and would fill the inventory to the last slot. They are claimed once the
-/// goods before them are on offer.
+/// order of the list got; that is before anything is claimed. Returns the slots
+/// of the filled ones to leave alone for now: Hypixel hands out what fits and
+/// would fill the inventory to the last slot. They are claimed once the goods
+/// before them are on offer.
 pub fn note_window(shown: &[ShownBuy], free_slots: usize) -> Vec<usize> {
     if is_placing() {
         return Vec::new();
@@ -609,7 +687,7 @@ pub fn note_window(shown: &[ShownBuy], free_slots: usize) -> Vec<usize> {
     read.waiting
 }
 
-/// Whether this BUY order is a night order with goods that wait for inventory
+/// Whether this BUY order is one of the list with goods that wait for inventory
 /// room. A cancel would click it, and that click claims them.
 pub fn waits_for_room(name: &str, price: f64, units: u64) -> bool {
     LIST.lock().iter().any(|o| o.waiting && o.is(name, price, units))
@@ -630,10 +708,54 @@ fn now_unix() -> u64 {
 
 // ── The step before the break ───────────────────────────────────────────────
 
+/// The rule by which the orders of a break are picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Night,
+    Break,
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Kind::Night => "night",
+            Kind::Break => "break",
+        })
+    }
+}
+
+/// What the pre-break pass does with BUY orders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// The open ones come down.
+    pub cancel: bool,
+    /// New ones go up then: which, and how many at most.
+    place: Option<(Kind, usize)>,
+}
+
+/// The plan for a break of this length, with the numbers of the config.
+pub fn plan(break_secs: u64) -> Plan {
+    let (night, short) = CONTEXT.get().map_or((0, 0), |c| (c.night_orders, c.break_orders));
+    plan_for(break_secs, night, short)
+}
+
+fn plan_for(break_secs: u64, night_orders: usize, break_orders: usize) -> Plan {
+    let place = match break_secs {
+        MIN_BREAK_SECS.. => Some((Kind::Night, night_orders)),
+        MIN_SHORT_BREAK_SECS.. => Some((Kind::Break, break_orders)),
+        _ => None,
+    };
+    let place = place.filter(|(_, orders)| *orders > 0);
+    // The old orders may stay in a short break, unless fresh ones replace them.
+    Plan { cancel: break_secs >= CANCEL_FROM_SECS || place.is_some(), place }
+}
+
 /// What the step needs from the running bot.
 struct Context {
     /// Config `bazaar_night_orders`.
-    orders: usize,
+    night_orders: usize,
+    /// Config `bazaar_break_orders`.
+    break_orders: usize,
     gates: BuyGateConfig,
     tracker: Arc<BazaarOrderTracker>,
     purse: Box<dyn Fn() -> Option<u64> + Send + Sync>,
@@ -643,37 +765,42 @@ struct Context {
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 
-/// The night orders of this process are going up. The process restarts right
-/// after the pre-break pass, so this is never cleared.
+/// The orders of the break are going up. The process restarts right after the
+/// pre-break pass, so this is never cleared.
 static PLACING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the night orders are going up. The orders window is then only read:
-/// a claim or a relist would leave goods in the inventory for the whole break.
+/// Whether the orders of the break are going up. The orders window is then only
+/// read: a claim or a relist would leave goods in the inventory for the whole
+/// break.
 pub fn is_placing() -> bool {
     PLACING.load(Ordering::Relaxed)
 }
 
-/// Set the feature up at startup. `orders` 0 = off. `purse` and `inventory`
+/// Set the feature up at startup. 0 orders = off. `purse` and `inventory`
 /// give the current purse and inventory JSON, `buy_block` why no buy order may
 /// go up right now, if so.
 pub fn configure(
-    orders: usize,
+    night_orders: usize,
+    break_orders: usize,
     gates: BuyGateConfig,
     tracker: Arc<BazaarOrderTracker>,
     purse: impl Fn() -> Option<u64> + Send + Sync + 'static,
     inventory: impl Fn() -> Option<String> + Send + Sync + 'static,
     buy_block: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
 ) {
-    if orders == 0 {
+    if night_orders == 0 && break_orders == 0 {
         return;
     }
     info!(
-        "[BzNight] Up to {} own buy order(s) stay open during breaks of {} h or more",
-        orders,
-        MIN_BREAK_SECS / 3600
+        "[BzNight] Own buy orders for breaks: up to {} from {} h on, up to {} for shorter ones from {} min on",
+        night_orders,
+        MIN_BREAK_SECS / 3600,
+        break_orders,
+        MIN_SHORT_BREAK_SECS / 60
     );
     let _ = CONTEXT.set(Context {
-        orders,
+        night_orders,
+        break_orders,
         gates,
         tracker,
         purse: Box::new(purse),
@@ -682,17 +809,17 @@ pub fn configure(
     });
 }
 
-/// Offer what this pass has claimed, then put the night orders up; `open` = the
-/// orders the window last showed. The last step of the pre-break pass: ends
+/// Offer what this pass has claimed, then put the orders of the plan up; `open` =
+/// the orders the window last showed. The last step of the pre-break pass: ends
 /// within [`STEP_MAX`], and whatever goes wrong, the break goes on.
-pub async fn place(queue: &CommandQueue, open: &[IngameOrder]) {
-    let Some(ctx) = CONTEXT.get() else { return };
+pub async fn place(queue: &CommandQueue, open: &[IngameOrder], plan: Plan) {
+    let (Some(ctx), Some((kind, orders))) = (CONTEXT.get(), plan.place) else { return };
     // Once per process: a second break request must not add another set.
     if PLACING.swap(true, Ordering::Relaxed) {
         return;
     }
     let deadline = Instant::now() + STEP_MAX;
-    let step = std::panic::AssertUnwindSafe(place_orders(queue, ctx, open, deadline));
+    let step = std::panic::AssertUnwindSafe(place_orders(queue, ctx, kind, orders, open, deadline));
     match tokio::time::timeout(STEP_MAX, futures::FutureExt::catch_unwind(step)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -704,55 +831,91 @@ pub async fn place(queue: &CommandQueue, open: &[IngameOrder]) {
     *ATTEMPT.lock() = None;
 }
 
-async fn place_orders(queue: &CommandQueue, ctx: &Context, open: &[IngameOrder], deadline: Instant) {
+fn current_quotes() -> Option<HashMap<String, MarketQuote>> {
+    market::all_quotes().filter(|(at, _)| at.elapsed() < QUOTES_MAX_AGE).map(|(_, quotes)| quotes)
+}
+
+async fn place_orders(
+    queue: &CommandQueue,
+    ctx: &Context,
+    kind: Kind,
+    orders: usize,
+    open: &[IngameOrder],
+    deadline: Instant,
+) {
     // The last look may just have claimed something.
     tokio::time::sleep(INVENTORY_SETTLES).await;
-    let quotes = market::all_quotes().filter(|(at, _)| at.elapsed() < QUOTES_MAX_AGE);
-    let (Some((_, quotes)), Some(inventory)) = (quotes, (ctx.inventory)()) else {
-        info!("[BzNight] No night orders: no current bazaar prices or no inventory");
+    let (Some(quotes), Some(inventory)) = (current_quotes(), (ctx.inventory)()) else {
+        info!("[BzNight] No {} orders: no current bazaar prices or no inventory", kind);
         return;
     };
     // Goods claimed in this pass have no offer yet. They would lie here unsold
-    // all night, and six slots of them rule every night order out (2026-12-23
-    // 02:01: 15 potato books).
+    // until the next login, and six slots of them rule every order out
+    // (2026-12-23 02:01: 15 potato books).
     if cleanup::offer_own_goods(queue, &inventory, deadline - ORDER_MAX).await {
         tokio::time::sleep(INVENTORY_SETTLES).await;
     }
     let owned = owned_now(&ctx.tracker, open, &inventory);
-    let picks = pick(
-        &quotes,
-        market::day_medians,
-        market::display_name,
-        |tag, name| may_buy(tag, name, &owned),
-        &night_gates(&ctx.gates),
-    );
-    let left = Allowance::new(ctx.orders, free_order_slots(&ctx.tracker), (ctx.purse)());
+    let may_buy = |tag: &str, name: &str| may_buy(tag, name, &owned);
+    let free_slots = cleanup::free_inventory_slots(&inventory).unwrap_or(0);
+    let for_break = |quotes: &HashMap<String, MarketQuote>, tried: &HashSet<String>| {
+        let room = |tag: &str| break_room(tag, free_slots);
+        let ranked = picker::pick_for_break(quotes, tried, room, &ctx.gates);
+        break_picks(ranked, market::display_name, may_buy, &ctx.gates)
+    };
+    let picks = match kind {
+        Kind::Night => {
+            let gates = night_gates(&ctx.gates);
+            pick(&quotes, market::day_medians, market::display_name, may_buy, &gates)
+        }
+        Kind::Break => for_break(&quotes, &HashSet::new()),
+    };
+    let left = Allowance::new(orders, free_order_slots(&ctx.tracker), (ctx.purse)());
     info!(
-        "[BzNight] {} good(s) fit the rule, room for {} order(s) and {:.0}M",
+        "[BzNight] {} good(s) fit the {} rule, room for {} order(s) and {:.0}M",
         picks.len(),
+        kind,
         left.orders,
         left.coins / 1e6
     );
-    place_picks(queue, &picks, left, &ctx.buy_block, deadline).await;
+    match kind {
+        Kind::Night => {
+            place_picks(queue, kind, picks.into_iter(), left, &ctx.buy_block, deadline).await
+        }
+        Kind::Break => {
+            // Each one is the best at the newest prices: an order that is outbid
+            // from the start misses the minutes that earn most.
+            let mut tried = HashSet::new();
+            let next = std::iter::from_fn(|| {
+                let best = for_break(&current_quotes()?, &tried).into_iter().next()?;
+                tried.insert(best.tag.clone());
+                Some(best)
+            });
+            place_picks(queue, kind, next, left, &ctx.buy_block, deadline).await
+        }
+    }
 }
 
 /// Put the picks up one by one as far as `left` allows. `buy_block` says why no
 /// buy order may go up right now, if so.
 async fn place_picks(
     queue: &CommandQueue,
-    picks: &[Pick],
+    kind: Kind,
+    mut picks: impl Iterator<Item = Pick>,
     mut left: Allowance,
     buy_block: &impl Fn() -> Option<&'static str>,
     deadline: Instant,
 ) {
+    let began = Instant::now();
     let (mut placed, mut coins, mut failed) = (0, 0.0, 0);
-    for p in picks {
-        if left.orders == 0 {
-            break;
+    while left.orders > 0 {
+        if kind == Kind::Break {
+            // Prices from before this step still have the orders in them that the
+            // pass has just cancelled.
+            market::refresh(began.max(Instant::now() - BREAK_QUOTES_MAX_AGE)).await;
         }
-        if !left.allows(p) {
-            continue; // too much for the rest of the purse share
-        }
+        // Those before it are too much for the rest of the purse share.
+        let Some(p) = picks.find(|p| left.allows(p)) else { break };
         let stop = if failed >= MAX_FAILED {
             Some("too many didn't go up")
         } else if Instant::now() + ORDER_MAX > deadline {
@@ -761,10 +924,10 @@ async fn place_picks(
             buy_block()
         };
         if let Some(why) = stop {
-            info!("[BzNight] No more night orders: {}", why);
+            info!("[BzNight] No more {} orders: {}", kind, why);
             break;
         }
-        let order = NightOrder::new(p, now_unix());
+        let order = NightOrder::new(&p, now_unix());
         // On disk before it goes out, so a crash in between loses nothing.
         update(|list| list.push(order.clone()));
         match place_one(queue, &order, deadline).await {
@@ -774,7 +937,7 @@ async fn place_picks(
                         o.confirmed = true;
                     }
                 });
-                left.take(p);
+                left.take(&p);
                 placed += 1;
                 coins += p.value();
                 info!(
@@ -785,7 +948,7 @@ async fn place_picks(
                 );
             }
             Verdict::Unknown => {
-                left.take(p);
+                left.take(&p);
                 failed += 1;
                 warn!("[BzNight] NOT CONFIRMED {}; if it went up, the next login shows it", p.text());
             }
@@ -798,7 +961,7 @@ async fn place_picks(
             }
         }
     }
-    info!("[BzNight] {} night order(s) up, {:.1}M in them", placed, coins / 1e6);
+    info!("[BzNight] {} {} order(s) up, {:.1}M in them", placed, kind, coins / 1e6);
 }
 
 /// Put one order up, at most [`MAX_TRIES`] times.
@@ -893,12 +1056,12 @@ mod tests {
     }
 
     /// The live settings: 45M per order, 10% of the volume in the daytime.
+    fn live() -> BuyGateConfig {
+        BuyGateConfig { max_order_value: 45e6, volume_share: 0.1, ..BuyGateConfig::default() }
+    }
+
     fn cfg() -> BuyGateConfig {
-        night_gates(&BuyGateConfig {
-            max_order_value: 45e6,
-            volume_share: 0.1,
-            ..BuyGateConfig::default()
-        })
+        night_gates(&live())
     }
 
     fn picked(tag: &str, q: MarketQuote, day: DayMedians) -> Option<Pick> {
@@ -915,6 +1078,7 @@ mod tests {
             placed_at: 1_000,
             confirmed: true,
             reported: false,
+            for_break: false,
             waiting: false,
             full: false,
         }
@@ -990,6 +1154,111 @@ mod tests {
         );
         // The profit minimum is the night's own.
         assert_eq!(cfg().min_order_profit, 500_000.0);
+    }
+
+    #[test]
+    fn the_length_of_the_break_decides_what_happens_to_buy_orders() {
+        let plan = |minutes: u64, night, short| {
+            let p = plan_for(60 * minutes, night, short);
+            (p.cancel, p.place)
+        };
+        let lengths = [(4, false), (8, false), (14, false), (15, true), (19, true), (200, true)];
+        for (minutes, cancel) in lengths {
+            assert_eq!(plan(minutes, 0, 0), (cancel, None), "{minutes} min, both off");
+        }
+        for (minutes, cancel) in [(8, false), (19, true)] {
+            assert_eq!(plan(minutes, 4, 0), (cancel, None), "{minutes} min, night orders only");
+        }
+        let (night, short) = (Some((Kind::Night, 4)), Some((Kind::Break, 8)));
+        assert_eq!(plan(200, 4, 0), (true, night));
+        // Break orders replace the old ones from 5 min on, and stay out of nights.
+        assert_eq!(plan(4, 4, 8), (false, None));
+        for minutes in [5, 8, 19, 179] {
+            assert_eq!(plan(minutes, 4, 8), (true, short), "{minutes} min");
+        }
+        assert_eq!(plan(180, 4, 8), (true, night));
+        assert_eq!(plan(200, 0, 8), (true, None));
+    }
+
+    #[test]
+    fn a_short_break_gets_the_live_picks_the_best_rank_first() {
+        let wide = q(99_999.9, 110_000.0, 3_000.0); // 128 units, 1.12M at 52% fill
+        let quotes: HashMap<String, MarketQuote> = [
+            ("BREAK_TEST_BEST", wide),
+            // 1.14M, but only 35% fill.
+            ("BREAK_TEST_MORE", q(129_999.9, 143_000.0, 1_000.0)),
+            // Ten books by the volume. With 8 free slots 5 could be claimed.
+            ("ENCHANTMENT_BREAK_TEST_1", q(1_999_999.9, 2_200_000.0, 1_000.0)),
+            // The night rule buys none.
+            ("SHARD_POWER_DRAGON", q(49_999.9, 55_000.0, 3_000.0)),
+            // Never, whatever the market says.
+            ("SHARD_PACKMASTER", wide),
+            ("BREAK_TEST_NAMELESS", wide),
+            ("BREAK_TEST_SKIPPED", wide),
+            ("BREAK_TEST_OWNED", wide),
+            ("BREAK_TEST_BY_NAME", wide),
+            ("BREAK_TEST_LOST", wide),
+            ("BREAK_TEST_COLLECTED", wide),
+            ("NIGHT_TEST_KEPT", wide),
+            ("NIGHT_TEST_STUCK", wide),
+            ("WITHER_CATALYST", wide),
+        ]
+        .iter()
+        .map(|(t, q)| (t.to_string(), *q))
+        .collect();
+        for (tag, q) in &quotes {
+            market::tests::note_day(tag, *q);
+        }
+        // Sent a moment ago: its order has just been cancelled.
+        picker::tests::note_sent("BREAK_TEST_BEST", 1);
+        picker::tests::note_sent("BREAK_TEST_LOST", 2);
+        crate::bazaar_stock::tests::keep_for_later("BREAK_TEST_COLLECTED", "break test collected");
+        crate::bazaar_pricing::configure_sell_lists(&[], &["NIGHT_TEST_KEPT".to_string()]);
+        crate::bazaar_gates::block_no_exit("night test stuck");
+        crate::craft_engine::tests::run_job(9);
+        let owned = Owned {
+            tags: ["BREAK_TEST_OWNED".to_string()].into(),
+            names: [good_key("Break Test By Name")].into(),
+        };
+        let cfg = BuyGateConfig { skip_items: vec!["Break Test Skipped".into()], ..live() };
+        let picks = |tried: &[&str]| {
+            let tried = tried.iter().map(|t| t.to_string()).collect();
+            break_picks(
+                picker::pick_for_break(&quotes, &tried, |tag| break_room(tag, 8), &cfg),
+                |t| (t != "BREAK_TEST_NAMELESS").then(|| t.to_lowercase().replace('_', " ")),
+                |tag, name| may_buy(tag, name, &owned),
+                &cfg,
+            )
+        };
+        let all = picks(&[]);
+        let tags: Vec<&str> = all.iter().map(|p| p.tag.as_str()).collect();
+        let by_rank = [
+            "BREAK_TEST_BEST",
+            "ENCHANTMENT_BREAK_TEST_1",
+            "BREAK_TEST_MORE",
+            "SHARD_POWER_DRAGON",
+        ];
+        assert_eq!(tags, by_rank);
+        assert!(all[0].expected_profit < all[2].expected_profit, "rank, not profit");
+        assert_eq!((all[0].units, all[0].price), (128, 100_000.0));
+        assert_eq!(all[1].units, 5);
+        assert_eq!(all[0].name, "break test best", "ordered by the bazaar's name");
+        // Each good once: the next one is the best of the others.
+        assert_eq!(picks(&["BREAK_TEST_BEST"])[0].tag, "ENCHANTMENT_BREAK_TEST_1");
+        // For scoring.
+        let p = Pick { ranked: Some((0.524, 441_234.0)), ..all[0].clone() };
+        assert_eq!(
+            p.text(),
+            "break test best (BREAK_TEST_BEST) x128 @ 100000.0 (12.80M) for the break, expected +1122k at 52% fill, rank 441k"
+        );
+    }
+
+    #[test]
+    fn goods_that_do_not_stack_are_bought_as_far_as_they_can_be_claimed() {
+        assert_eq!(break_room("ENCHANTMENT_X_1", 8), 5, "three slots stay free");
+        assert_eq!(break_room("PRECURSOR_GEAR", 36), 24);
+        assert_eq!(break_room("PRECURSOR_GEAR", 3), 0);
+        assert_eq!(break_room("ENCHANTED_TITANIUM", 0), u64::MAX);
     }
 
     #[test]
@@ -1167,10 +1436,11 @@ mod tests {
                 CommandType::BazaarBuyOrder { item_name, amount, price_per_unit, .. } => {
                     assert!(!blocked(command, true, ATTEMPT.lock().as_mut(), Instant::now()));
                     ran.lock().push(format!("bought {item_name}"));
-                    if item_name == "Answered" || item_name == "Slow" {
+                    let answered = item_name.starts_with("Answered");
+                    if answered || item_name == "Slow" {
                         note_chat("[Bazaar] Putting goods in escrow...");
                     }
-                    if item_name == "Answered" {
+                    if answered {
                         note_chat("[Bazaar] Submitting buy order...");
                         let coins = *amount as f64 * price_per_unit;
                         note_chat(&format!(
@@ -1198,6 +1468,7 @@ mod tests {
             expected_profit: 6e5,
             net_now: 0.05,
             net_median: 0.05,
+            ranked: None,
         };
         let picks = [
             pick("Answered", 128, 17_000.1),
@@ -1209,20 +1480,31 @@ mod tests {
             pick("Never tried", 128, 17_000.6),
         ];
         let left = Allowance { orders: 8, coins: 100e6 };
+        let all = || picks.iter().cloned();
+        let _window = cleanup::tests::WINDOW.lock().await;
         let (queue, ran) = (CommandQueue::new(), Arc::new(Mutex::new(Vec::new())));
         let hypixel = tokio::spawn(play_hypixel(queue.clone(), ran.clone()));
         PLACING.store(true, Ordering::Relaxed);
 
-        // Too late for an order, no order may go up, or the queue drops it.
+        // Too late for an order, today's coins are used up, or the queue drops it.
         let soon = Instant::now() + ORDER_MAX - Duration::from_secs(1);
-        place_picks(&queue, &picks, left, &|| None, soon).await;
+        place_picks(&queue, Kind::Night, all(), left, &|| None, soon).await;
         let deadline = Instant::now() + STEP_MAX;
-        place_picks(&queue, &picks, left, &|| Some("no slots"), deadline).await;
-        place_picks(&queue, &[pick("Dropped", 128, 17_000.7)], left, &|| None, deadline).await;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.note_scan(0);
+        let block = || tracker.buy_block_reason(36);
+        assert_eq!(block(), None);
+        crate::bazaar_limit::tests::USED.set(Some(14e9));
+        for kind in [Kind::Night, Kind::Break] {
+            place_picks(&queue, kind, all(), left, &block, deadline).await;
+        }
+        crate::bazaar_limit::tests::USED.set(None);
+        let dropped = [pick("Dropped", 128, 17_000.7)].into_iter();
+        place_picks(&queue, Kind::Night, dropped, left, &block, deadline).await;
         assert!(ran.lock().is_empty() && LIST.lock().is_empty());
         assert!(ATTEMPT.lock().is_none(), "called off: it can't start later");
 
-        place_picks(&queue, &picks, left, &|| None, deadline).await;
+        place_picks(&queue, Kind::Night, all(), left, &block, deadline).await;
         // Only the one that surely didn't go up is tried again, and after two
         // that failed the rest is left.
         assert_eq!(
@@ -1244,6 +1526,34 @@ mod tests {
             list,
             [("Answered".into(), true), ("Shown".into(), true), ("Slow".into(), false)]
         );
+
+        // Before a short break each one is picked right before it goes out. Four
+        // free slots are room for two orders, 100M for 33M in them.
+        ran.lock().clear();
+        LIST.lock().clear();
+        let picks = [
+            pick("Answered 1", 128, 17_000.1),
+            pick("Too much", 2_000, 17_000.2), // 34M
+            pick("Answered 2", 128, 17_000.3),
+            pick("Answered 3", 128, 17_000.4),
+        ];
+        let next = picks.into_iter().map(|p| {
+            ran.lock().push(format!("picked {}", p.name));
+            Pick { ranked: Some((0.5, 3e5)), ..p }
+        });
+        let left = Allowance::new(8, 4, Some(100_000_000));
+        place_picks(&queue, Kind::Break, next, left, &block, deadline).await;
+        assert_eq!(
+            *ran.lock(),
+            [
+                "picked Answered 1",
+                "bought Answered 1",
+                "picked Too much",
+                "picked Answered 2",
+                "bought Answered 2"
+            ]
+        );
+        assert!(LIST.lock().iter().all(|o| o.for_break && o.confirmed));
         hypixel.abort();
         PLACING.store(false, Ordering::Relaxed);
         LIST.lock().clear();
@@ -1294,6 +1604,52 @@ mod tests {
         assert_eq!(read_window(&mut list, &window, 30, 2_000), Reading::default());
         let read = read_window(&mut list, &[], 30, 2_000);
         assert!(read.changed && read.lines.is_empty() && list.is_empty());
+    }
+
+    #[test]
+    fn the_result_of_a_break_order_says_so_and_counts_minutes() {
+        let o = NightOrder { for_break: true, ..order("Enchanted Titanium", 128, 17_000.1) };
+        let after = |min: u64| 1_000 + 60 * min + 59;
+        assert_eq!(
+            o.result(Some(64), after(19)),
+            "RESULT Enchanted Titanium (ENCHANTED_TITANIUM) filled 64/128 @ 17000.1 (1.09M of 2.18M) for the break after 19 min, expected +1200k for all of it"
+        );
+        assert_eq!(
+            o.result(None, after(119)),
+            "RESULT Enchanted Titanium (ENCHANTED_TITANIUM) filled ?/128 @ 17000.1 for the break: no longer in the orders window after 119 min, claimed or cancelled by someone else"
+        );
+        assert!(o.result(Some(0), after(120)).contains(" for the break after 2.0 h, "));
+        let lost = NightOrder { confirmed: false, ..o };
+        assert_eq!(
+            lost.result(None, after(19)),
+            "RESULT Enchanted Titanium (ENCHANTED_TITANIUM) for the break never went up"
+        );
+    }
+
+    #[test]
+    fn the_list_can_be_read_by_the_version_before_and_the_other_way_round() {
+        // As a version without break orders wrote it.
+        let before = r#"[{"tag":"ENCHANTED_TITANIUM","name":"Enchanted Titanium","units":128,"price":17000.1,"expected_profit":1200000.0,"placed_at":1000,"confirmed":true,"reported":false}]"#;
+        let list: Vec<NightOrder> = serde_json::from_str(before).unwrap();
+        assert_eq!(list, [order("Enchanted Titanium", 128, 17_000.1)]);
+        // It had these fields, and serde skips one it doesn't know.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            tag: String,
+            name: String,
+            units: u64,
+            price: f64,
+            expected_profit: f64,
+            placed_at: u64,
+            confirmed: bool,
+            reported: bool,
+        }
+        let now = [NightOrder { for_break: true, ..list[0].clone() }];
+        let json = serde_json::to_string(&now).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<NightOrder>>(&json).unwrap(), now);
+        let read: Vec<Before> = serde_json::from_str(&json).unwrap();
+        assert_eq!((read[0].name.as_str(), read[0].units), ("Enchanted Titanium", 128));
     }
 
     #[test]

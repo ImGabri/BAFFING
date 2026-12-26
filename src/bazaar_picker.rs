@@ -4,7 +4,8 @@
 //! recommendation (the channel of `bazaar_defer`), so every BUY gate, the AH
 //! flip window and the order sizing apply to it too. It takes any order slot
 //! not kept for sell offers. `"log"` places nothing: it follows each pick on
-//! paper against the 60 s quotes, so a day of logs can be scored.
+//! paper against the 60 s quotes, so a day of logs can be scored. The orders for
+//! a short rest break (`bazaar_night`) are picked by the same rule.
 //!
 //! Rule ([`pick`]): every product that passes the live BUY gates
 //! (`bazaar_gates`: skip list, margin, turnover, spike, order size), without
@@ -31,6 +32,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::bazaar_gates::{decide_buy, expected_profit, net_margin, BuyDecision, BuyGateConfig, Exposure};
@@ -205,21 +208,27 @@ impl std::fmt::Display for Outlook {
 
 /// What the live gates and the rule say to a product, None when it is not
 /// bought. The product needs a day's median margin (at least an hour of
-/// history): without it one wide minute would win.
+/// history): without it one wide minute would win. `room` = the most units of it
+/// that may be bought.
+#[allow(clippy::too_many_arguments)]
 fn judge(
     tag: &str,
     q: MarketQuote,
     median_mid: Option<f64>,
     median_spread: f64,
     busy: Option<f64>,
+    room: u64,
     limit_price: f64,
     cfg: &BuyGateConfig,
 ) -> Option<Pick> {
+    if room == 0 {
+        return None;
+    }
     let bid = q.best_bid + 0.1;
     let book = tag.starts_with("ENCHANTMENT_");
     // Sized on the slower side of the book: what is bought must sell too.
     let by_flow = (q.instasells_per_hour().min(q.instabuys_per_hour()) * cfg.volume_share).floor();
-    let max_units = (by_flow as u64).clamp(1, if book { MAX_BOOKS } else { MAX_UNITS });
+    let max_units = (by_flow as u64).clamp(1, if book { MAX_BOOKS } else { MAX_UNITS }).min(room);
     let decision = decide_buy(
         tag,
         Some(tag),
@@ -256,11 +265,13 @@ fn judge(
 
 /// Everything the rule would order now, best first. `history` gives a
 /// product's 24 h median mid and spread and its [`market::recent_trade`]; it
-/// is only asked for products that pass the cheap checks.
+/// is only asked for products that pass the cheap checks. `room` = the most
+/// units of a product that may be bought.
 pub fn pick(
     quotes: &HashMap<String, MarketQuote>,
     history: impl Fn(&str) -> (Option<f64>, Option<f64>, Option<f64>),
     excluded: &HashSet<String>,
+    room: impl Fn(&str) -> u64,
     limit_price: f64,
     cfg: &BuyGateConfig,
 ) -> Vec<Pick> {
@@ -274,7 +285,7 @@ pub fn pick(
         })
         .filter_map(|(tag, q)| {
             let (mid, spread, busy) = history(tag);
-            judge(tag, *q, mid, spread?, busy, limit_price, cfg)
+            judge(tag, *q, mid, spread?, busy, room(tag), limit_price, cfg)
         })
         .filter(|p| p.expected_profit >= MIN_PICK_PROFIT && p.rank >= MIN_RANK)
         .collect();
@@ -457,15 +468,52 @@ impl Sent {
         }
     }
 
-    fn resting(&self, now: Instant) -> impl Iterator<Item = &String> {
+    /// What not to buy now: an item that was just sent for `repick_after`, one
+    /// that never becomes an order longer.
+    fn resting(&self, now: Instant, repick_after: Duration) -> impl Iterator<Item = &String> {
         self.items
             .iter()
             .filter(move |(_, (at, misses))| {
-                let rest = if *misses >= MAX_MISSES { MISSED_REST } else { REPICK_AFTER };
+                let rest = if *misses >= MAX_MISSES { MISSED_REST } else { repick_after };
                 now.saturating_duration_since(*at) < rest
             })
             .map(|(tag, _)| tag)
     }
+}
+
+/// Written by the live loop ([`run`]).
+static SENT: Lazy<Mutex<Sent>> = Lazy::new(Mutex::default);
+
+/// [`pick`] with the price history and the price of the daily limit, without the
+/// goods that are collected for later (`bazaar_stock`).
+fn pick_now(
+    quotes: &HashMap<String, MarketQuote>,
+    mut excluded: HashSet<String>,
+    room: impl Fn(&str) -> u64,
+    cfg: &BuyGateConfig,
+) -> Vec<Pick> {
+    excluded.extend(crate::bazaar_stock::tags());
+    pick(
+        quotes,
+        |t| (market::median_mid_24h(t), market::median_spread_24h(t), market::recent_trade(t)),
+        &excluded,
+        room,
+        crate::bazaar_limit::price(),
+        cfg,
+    )
+}
+
+/// What the rule would order for a break (`bazaar_night`), without the goods in
+/// `tried` and those that never become an order. An item that was just sent may
+/// go up again: its order has been cancelled for the break.
+pub(crate) fn pick_for_break(
+    quotes: &HashMap<String, MarketQuote>,
+    tried: &HashSet<String>,
+    room: impl Fn(&str) -> u64,
+    cfg: &BuyGateConfig,
+) -> Vec<Pick> {
+    let given_up = SENT.lock().resting(Instant::now(), Duration::ZERO).cloned().collect();
+    pick_now(quotes, tried | &given_up, room, cfg)
 }
 
 /// The recommendation a pick is bought as.
@@ -521,7 +569,6 @@ pub async fn run(
     let mut papers: Vec<Paper> = Vec::new();
     let mut last_fetch: Option<Instant> = None;
     let mut last_pick: Option<Instant> = None;
-    let mut sent = Sent::default();
     let mut pace = ClickPace::new(Instant::now());
     let mut too_many_clicks = false;
     loop {
@@ -556,23 +603,16 @@ pub async fn run(
             continue;
         }
         let mut excluded = exposed_tags(&tracker);
-        sent.seen(&excluded);
+        SENT.lock().seen(&excluded);
         if buy.is_some() {
             if let Some(why) = buy_block() {
                 debug!("[BzPicker] No own buy now: {}", why);
                 continue;
             }
-            excluded.extend(sent.resting(Instant::now()).cloned());
+            excluded.extend(SENT.lock().resting(Instant::now(), REPICK_AFTER).cloned());
         }
         excluded.extend(papers.iter().map(|p| p.pick.tag.clone()));
-        excluded.extend(crate::bazaar_stock::tags());
-        let picks = pick(
-            &quotes,
-            |t| (market::median_mid_24h(t), market::median_spread_24h(t), market::recent_trade(t)),
-            &excluded,
-            crate::bazaar_limit::price(),
-            &cfg,
-        );
+        let picks = pick_now(&quotes, excluded, |_| MAX_UNITS, &cfg);
         if let Some(tx) = &buy {
             // Only what the bazaar search will find under its name, and not
             // what the gate blocks for a day for lack of a way out.
@@ -584,7 +624,7 @@ pub async fn run(
                 continue;
             };
             last_pick = Some(Instant::now());
-            sent.note(&best.tag, Instant::now());
+            SENT.lock().note(&best.tag, Instant::now());
             info!(
                 "[BzPicker] OWN BUY {} ({}) x{} @ {:.1} ({:.2}M): expected {:+.0}k at {:.0}% fill, net margin {:.1}% now, {:.1}% in 24 h, trade {:.1}x, rank {:.0}k; best of {}",
                 best.tag,
@@ -667,8 +707,16 @@ pub fn start(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// For the tests of other modules: the live loop bought this item `times`
+    /// times, and it never became an order.
+    pub(crate) fn note_sent(tag: &str, times: u32) {
+        for _ in 0..times {
+            SENT.lock().note(tag, Instant::now());
+        }
+    }
 
     fn q(bid: f64, ask: f64, sells: f64, buys: f64) -> MarketQuote {
         MarketQuote { best_bid: bid, best_ask: ask, sell_moving_week: sells, buy_moving_week: buys }
@@ -709,7 +757,7 @@ mod tests {
             _ => (Some(105_000.0), Some(1.1), Some(1.0)),
         };
         let excluded: HashSet<String> = ["HELD".to_string()].into_iter().collect();
-        let picks = pick(&quotes, medians, &excluded, 0.005, &cfg);
+        let picks = pick(&quotes, medians, &excluded, |_| MAX_UNITS, 0.005, &cfg);
         let got: Vec<(&str, u64)> = picks.iter().map(|p| (p.tag.as_str(), p.amount)).collect();
         // The book sells 100 times an hour: 55% fill against 50% for the stacks.
         assert_eq!(
@@ -821,7 +869,7 @@ mod tests {
     fn own_buys_rest_and_unknown_names_are_left_alone() {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
-        let resting = |s: &Sent, t| s.resting(t).cloned().collect::<Vec<_>>();
+        let resting = |s: &Sent, t| s.resting(t, REPICK_AFTER).cloned().collect::<Vec<_>>();
         let mut s = Sent::default();
         s.note("A", t0);
         assert_eq!(resting(&s, at(599)), ["A"]);
@@ -830,7 +878,10 @@ mod tests {
         // Sent twice more without ever becoming an order.
         s.note("A", at(700));
         assert!(resting(&s, at(1_400)).is_empty());
+        // Before a break only what never becomes an order rests.
+        assert_eq!(s.resting(at(700), Duration::ZERO).count(), 0);
         s.note("A", at(1_400));
+        assert_eq!(s.resting(at(1_400), Duration::ZERO).count(), 1);
         assert_eq!(resting(&s, at(1_400 + 10_799)), ["A"]);
         assert!(resting(&s, at(1_400 + 10_801)).is_empty());
     }
