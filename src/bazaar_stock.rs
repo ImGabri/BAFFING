@@ -6,7 +6,8 @@
 //! whenever it changes, so a plan needs no restart. Without the file, or with an
 //! empty list, nothing here does anything.
 //!
-//! - **Buying** (`buy_from` to `buy_until`): big buy orders at the top of the book
+//! - **Buying** (`buy_from` to `buy_until`): big buy orders at the top of the book,
+//!   right over the best bid or, with `under_offer`, right under the lowest offer
 //!   ([`next_step`]). What fills stays in the order: an order holds up to 256
 //!   units of goods that don't stack, takes one order slot and no inventory room,
 //!   and goes on filling in rest breaks. One that was outbid while nearly empty
@@ -99,6 +100,11 @@ pub struct Good {
     pub orders: usize,
     /// No order above this price per unit.
     pub max_price: f64,
+    /// Bid right under the lowest offer instead of right over the best bid: for a
+    /// good with a small spread whose best bid is passed within a minute. Swarm I
+    /// got 2 of the 750 units sold in two hours that way (2026-12-26).
+    #[serde(default)]
+    pub under_offer: bool,
     pub buy_from: DateTime<Utc>,
     pub buy_until: DateTime<Utc>,
     pub sell_from: DateTime<Utc>,
@@ -369,12 +375,23 @@ enum Step {
 
 /// The next step for a good, if any. `orders` are its orders in the window,
 /// `outbid_for` how long none of them has been the best bid.
-fn next_step(g: &Good, orders: &[ShownBuy], best_bid: f64, outbid_for: Duration) -> Option<Step> {
-    let mut price = ((best_bid + 0.1) * 10.0).round() / 10.0;
+fn next_step(
+    g: &Good,
+    orders: &[ShownBuy],
+    (best_bid, best_ask): (f64, f64),
+    outbid_for: Duration,
+) -> Option<Step> {
+    let tick = |price: f64| (price * 10.0).round() / 10.0;
+    let (mut price, mut step) = (tick(best_bid + 0.1), 0.1);
+    // Who wants to pass a bid right under the lowest offer has to buy the offers.
+    let under = tick((best_ask - 0.1).min(g.max_price));
+    if g.under_offer && under > price {
+        (price, step) = (under, -0.1);
+    }
     // Never at the price of another own order, for example a full one: a click
     // meant for one of them would empty the other.
     while orders.iter().any(|o| (o.price - price).abs() < EPS) {
-        price = ((price + 0.1) * 10.0).round() / 10.0;
+        price = tick(price + step);
     }
     let filled: u64 = orders.iter().map(|o| o.filled).sum();
     let units = g.units.saturating_sub(filled).min(g.order_units);
@@ -574,7 +591,8 @@ fn next_steps<'a>(
             continue;
         }
         let outbid_for = p.outbid_since.map(|t| t.elapsed()).unwrap_or_default();
-        let Some(step) = next_step(g, &orders, q.best_bid, outbid_for) else { continue };
+        let quotes = (q.best_bid, q.best_ask);
+        let Some(step) = next_step(g, &orders, quotes, outbid_for) else { continue };
         if let Step::TakeDown(o) = &step {
             // The click hands out what the order holds.
             let room = cleanup::refund_needs(&g.name, Some(&g.tag), o.filled);
@@ -662,7 +680,7 @@ mod tests {
     fn orders_follow_the_top_of_the_book_up_to_the_planned_units() {
         let g = &Plan::parse(BOOKS).unwrap().goods[0];
         let next = |orders: &[ShownBuy], bid: f64, outbid_min: u64| {
-            next_step(g, orders, bid, Duration::from_secs(60 * outbid_min))
+            next_step(g, orders, (bid, bid * 1.03), Duration::from_secs(60 * outbid_min))
         };
         let book = |price: f64, filled: u64, units: u64| shown(9, "Fuming Potato Book", price, filled, units);
         let order = |units: u64, price: f64| Some(Step::Order(units, price));
@@ -697,6 +715,34 @@ mod tests {
         assert_eq!(next(&[empty.clone()], 1_400_000.0, 99), None);
         // Down: the next one goes up right away, also with the first still open.
         assert_eq!(next(&[first], 1_326_000.0, 10), order(256, 1_326_000.1));
+    }
+
+    #[test]
+    fn a_good_can_bid_right_under_the_lowest_offer() {
+        let json = BOOKS.replace("\"max_price\": 1400000,", "\"max_price\": 1400000, \"under_offer\": true,");
+        let plan = Plan::parse(&json).unwrap();
+        assert!(plan.goods[0].under_offer && !plan.goods[1].under_offer);
+        let g = &plan.goods[0];
+        let next = |orders: &[ShownBuy], bid: f64, ask: f64, outbid_min: u64| {
+            next_step(g, orders, (bid, ask), Duration::from_secs(60 * outbid_min))
+        };
+        let book = |price: f64, filled: u64, units: u64| shown(9, "Fuming Potato Book", price, filled, units);
+        let order = |units: u64, price: f64| Some(Step::Order(units, price));
+        assert_eq!(next(&[], 1_325_000.0, 1_330_000.0, 0), order(256, 1_329_999.9));
+        // Never over the limit, never below the best bid, never at an offer's price.
+        assert_eq!(next(&[], 1_325_000.0, 1_500_000.0, 0), order(256, 1_400_000.0));
+        assert_eq!(next(&[], 1_400_000.0, 1_500_000.0, 0), None);
+        assert_eq!(next(&[], 1_325_000.0, 1_325_000.2, 0), order(256, 1_325_000.1));
+        // Nobody sells: right over the best bid.
+        assert_eq!(next(&[], 1_325_000.0, 0.0, 0), order(256, 1_325_000.1));
+        // On top it stays, whatever the offers do; outbid as always.
+        let mine = book(1_329_999.9, 3, 256);
+        assert_eq!(next(&[mine.clone()], 1_329_999.9, 1_335_000.0, 0), None);
+        assert_eq!(next(&[mine.clone()], 1_330_000.1, 1_335_000.0, 9), None);
+        assert_eq!(next(&[mine.clone()], 1_330_000.1, 1_335_000.0, 10), Some(Step::TakeDown(mine)));
+        // Next to a full one at the same price: one step lower, not at the offer.
+        let full = book(1_329_999.9, 256, 256);
+        assert_eq!(next(&[full], 1_325_000.0, 1_330_000.0, 0), order(256, 1_329_999.8));
     }
 
     #[test]
