@@ -291,6 +291,13 @@ fn traded(before: f64, now: f64) -> f64 {
     (now - before).max(0.0)
 }
 
+/// Units of a buy order at `price` that filled between two quotes: our part of
+/// what was sold instantly while it was the best bid.
+pub fn paper_fill(last: MarketQuote, now: MarketQuote, price: f64) -> f64 {
+    let top = |q: MarketQuote| f64::from(q.best_bid <= price + EPS);
+    BUY_FLOW_SHARE * (top(last) + top(now)) / 2.0 * traded(last.sell_moving_week, now.sell_moving_week)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Buying,
@@ -343,10 +350,8 @@ impl Paper {
         self.seen += 1;
         match self.phase {
             Phase::Buying => {
-                let top = |q: &MarketQuote| q.best_bid <= self.pick.price + EPS;
-                let share = (f64::from(top(&last)) + f64::from(top(&q))) / 2.0;
-                self.on_top += u32::from(top(&q));
-                self.filled += BUY_FLOW_SHARE * share * traded(last.sell_moving_week, q.sell_moving_week);
+                self.on_top += u32::from(q.best_bid <= self.pick.price + EPS);
+                self.filled += paper_fill(last, q, self.pick.price);
                 let secs = now.saturating_sub(self.placed);
                 let filled = ((self.filled + 1e-6) as u64).min(self.pick.amount);
                 if filled < self.pick.amount && secs < BUY_FOR_SECS {
@@ -474,20 +479,21 @@ fn recommendation(p: &Pick, name: String) -> BazaarFlipRecommendation {
         is_buy_order: true,
         is_sell: Some(false),
         own_pick: true,
+        craft_max: None,
     }
 }
 
 /// The session's clicks, read once a minute over the last hour.
-struct ClickPace(VecDeque<(Instant, u64)>);
+pub(crate) struct ClickPace(VecDeque<(Instant, u64)>);
 
 impl ClickPace {
-    fn new(start: Instant) -> Self {
+    pub(crate) fn new(start: Instant) -> Self {
         Self(VecDeque::from([(start, 0)]))
     }
 
     /// Clicks made in the last hour, with `clicks` in the session so far. Never
     /// scaled up from less: a login makes 250 in its first 20 minutes.
-    fn last_hour(&mut self, now: Instant, clicks: u64) -> u64 {
+    pub(crate) fn last_hour(&mut self, now: Instant, clicks: u64) -> u64 {
         while self.0.front().is_some_and(|(t, _)| now.saturating_duration_since(*t).as_secs() > 3600) {
             self.0.pop_front();
         }

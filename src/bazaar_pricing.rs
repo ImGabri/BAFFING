@@ -111,9 +111,10 @@ fn listed(keys: &[String], name: &str, tag: Option<&str>) -> bool {
             .any(|n| keys.contains(&crate::bazaar_ledger::item_key(n)))
 }
 
-/// On `bazaar_never_sell_items`: no sell path may offer it.
+/// On `bazaar_never_sell_items`, or kept for a craft: no sell path may offer it.
 pub fn never_sell(item_name: &str, item_tag: Option<&str>) -> bool {
     listed(&NEVER_SELL.lock(), item_name, item_tag)
+        || crate::craft_engine::reserved(item_name, item_tag)
 }
 
 /// Configured bazaar sell tax in percent (1.125 on this account).

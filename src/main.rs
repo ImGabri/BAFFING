@@ -375,8 +375,9 @@ static CLAIM_WAITING: AtomicBool = AtomicBool::new(false);
 /// 20-30 s after the countdown; a listing's hold starts up to 9 s before).
 const AH_WINDOW_HOLD_MAX_SECS: u64 = 40;
 
-/// Auction House GUI work that can wait until the AH flip window is over:
-/// buys can't interrupt it, and it needs several seconds of GUI time.
+/// Auction House GUI work and recipe pages, which can wait until the AH flip
+/// window is over: buys can't interrupt it, and it needs several seconds of GUI
+/// time.
 fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) -> bool {
     matches!(
         command_type,
@@ -384,6 +385,7 @@ fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) 
             | frikadellen_baf::types::CommandType::ClaimSoldItem
             | frikadellen_baf::types::CommandType::ClaimPurchasedItem
             | frikadellen_baf::types::CommandType::CancelAuction { .. }
+            | frikadellen_baf::types::CommandType::Supercraft { .. }
     )
 }
 
@@ -404,8 +406,9 @@ fn buy_unit_cap(unstackable: bool, empty_slots: u8, own_pick: Option<u64>) -> u6
     own_pick.map_or(room, |amount| room.min(amount))
 }
 
-/// Apply the bazaar BUY gates (src/bazaar_gates.rs) to a buy recommendation:
-/// returns the price and amount to place, or None (logged).
+/// Apply the bazaar BUY gates (src/bazaar_gates.rs) to a buy recommendation, or
+/// the few that count for a part of the craft engine (`craft_max`): returns the
+/// price and amount to place, or None (logged).
 fn gate_bazaar_buy(
     rec: &frikadellen_baf::types::BazaarFlipRecommendation,
     tracker: &frikadellen_baf::bazaar_tracker::BazaarOrderTracker,
@@ -413,7 +416,8 @@ fn gate_bazaar_buy(
     inventory_json: Option<String>,
     cfg: &frikadellen_baf::bazaar_gates::BuyGateConfig,
 ) -> Option<(f64, u64)> {
-    use frikadellen_baf::bazaar_gates::{decide_buy, is_no_exit, BuyDecision, Exposure};
+    use frikadellen_baf::bazaar_cleanup::stacks_left;
+    use frikadellen_baf::bazaar_gates::{decide_buy, decide_craft_buy, is_no_exit, BuyDecision, Exposure};
     use frikadellen_baf::bazaar_picker as picker;
     let (name, tag) = (rec.item_name.as_str(), rec.item_tag.as_deref());
     let (price, amount) = (rec.price_per_unit, rec.amount);
@@ -453,9 +457,11 @@ fn gate_bazaar_buy(
         held_units: ledger::held_units(name).max(offered),
         avg_cost: ledger::avg_cost(name),
         no_exit: is_no_exit(name),
+        reserved: frikadellen_baf::craft_engine::reserved(name, tag),
     };
     let resolved_tag = tag.map(str::to_string).or_else(|| market::tag_for_name(name));
-    let fresh = market::age().is_some_and(|a| a < Duration::from_secs(300));
+    let max_age = if rec.craft_max.is_some() { 120 } else { 300 };
+    let fresh = market::age().is_some_and(|a| a < Duration::from_secs(max_age));
     let quote = if fresh {
         resolved_tag.as_deref().and_then(market::quote_by_tag)
     } else {
@@ -464,7 +470,11 @@ fn gate_bazaar_buy(
     let median = resolved_tag.as_deref().and_then(market::median_mid_24h);
     let median_spread = resolved_tag.as_deref().and_then(market::median_spread_24h);
     let unstackable = frikadellen_baf::utils::is_unstackable_item(name, resolved_tag.as_deref());
-    let max_units = buy_unit_cap(unstackable, empty_slots, rec.own_pick.then_some(amount));
+    let max_units = if rec.craft_max.is_some() {
+        stacks_left(inventory_json.as_deref()) * if unstackable { 1 } else { 64 }
+    } else {
+        buy_unit_cap(unstackable, empty_slots, rec.own_pick.then_some(amount))
+    };
     if max_units == 0 {
         info!("[BzGate] Not buying {}: no inventory room for unstackable units", name.trim());
         return None;
@@ -472,7 +482,12 @@ fn gate_bazaar_buy(
     let limit = frikadellen_baf::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
     let free_slots = limit.saturating_sub(tracker.order_count());
     let cfg = cfg.for_free_slots(free_slots);
-    match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, &cfg) {
+    let decision = if let Some(most) = rec.craft_max {
+        decide_craft_buy(most, amount, quote, median, exposure, max_units, cfg.max_spike_percent)
+    } else {
+        decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, &cfg)
+    };
+    match decision {
         BuyDecision::Buy { price_per_unit, amount: a } => {
             let outlook = quote.and_then(|q| {
                 let busy = resolved_tag.as_deref().and_then(market::recent_trade);
@@ -483,7 +498,11 @@ fn gate_bazaar_buy(
             info!(
                 "[BzGate] {}: {} x{} @ {:.1} → x{} @ {:.1}{}",
                 name.trim(),
-                if rec.own_pick { "own pick" } else { "Coflnet" },
+                match (rec.craft_max, rec.own_pick) {
+                    (Some(_), _) => "craft",
+                    (None, true) => "own pick",
+                    (None, false) => "Coflnet",
+                },
                 amount,
                 price,
                 a,
@@ -1167,6 +1186,7 @@ async fn main() -> Result<()> {
         &config.bazaar_sell_at_market_items,
         &config.bazaar_never_sell_items,
     );
+    frikadellen_baf::craft_engine::configure(&config);
     {
         // Live bazaar prices/volumes for the buy gates and sell floors
         // (refreshes once a minute, never during the AH flip window).
@@ -2289,6 +2309,9 @@ async fn main() -> Result<()> {
                     // Hypixel's daily limit of bazaar trade.
                     frikadellen_baf::bazaar_limit::observe_chat_line(&clean);
 
+                    // The answer to a recipe page that is locked.
+                    frikadellen_baf::craft_engine::observe_chat_line(&clean);
+
                     // Bazaar ledger: exact cost basis and realised profit from
                     // Hypixel's claim / instasell lines. Runs before the
                     // BazaarOrderCollected event for the same claim (~0.2 s later).
@@ -2300,11 +2323,13 @@ async fn main() -> Result<()> {
                             config_for_events.active_bazaar_webhook_url().is_some(),
                             || bot_client_clone.get_purse(),
                         );
+                        frikadellen_baf::craft_engine::note_ledger_event(&ev);
                     }
 
                     // AH ledger: realised profit when a sale is collected.
                     if let Some(sale) = frikadellen_baf::ah_ledger::observe_chat_line(&clean) {
                         report_ah_collect(&sale, &profit_tracker_events, &chat_tx_events);
+                        frikadellen_baf::craft_engine::note_auction_sale(&sale);
                     }
 
                     // A claimed flip is listed when Coflnet next reads the
@@ -2798,6 +2823,11 @@ async fn main() -> Result<()> {
                             ));
                         }
                     }
+                    // Before the cleanup sells anything: parts of a craft stay,
+                    // and what the last session's click did is counted.
+                    frikadellen_baf::craft_engine::at_login(
+                        bot_client_clone.get_cached_inventory_json().as_deref(),
+                    );
                     // Login bazaar cleanup (armed by the startup workflow).
                     if frikadellen_baf::bazaar_cleanup::is_active() {
                         let queue = command_queue_clone.clone();
@@ -3489,6 +3519,7 @@ async fn main() -> Result<()> {
                     );
                     // Listing fee, relists included.
                     frikadellen_baf::ah_ledger::record_listing(&item_name, starting_bid);
+                    frikadellen_baf::craft_engine::note_listed(&item_name, starting_bid);
                     // Reset the idle-inventory timer so the 30-minute failsafe doesn't fire
                     // while items are being actively listed.
                     *last_auction_listed_at_events.lock().unwrap() = Instant::now();
@@ -4096,6 +4127,16 @@ async fn main() -> Result<()> {
             },
         );
     }
+    // The craft engine (src/craft_engine.rs) buys its parts through the same
+    // channel. It runs with `craft_mode` "off" too, to finish what was begun.
+    frikadellen_baf::craft_engine::start(
+        ingame_name.clone(),
+        config.stealth_enabled,
+        bot_client.clone(),
+        command_queue.clone(),
+        bazaar_tracker.clone(),
+        bz_replay_tx.clone(),
+    );
     {
         let paused = bazaar_flips_paused.clone();
         let queue = command_queue.clone();
@@ -5197,6 +5238,10 @@ async fn main() -> Result<()> {
                                         frikadellen_baf::utils::remove_minecraft_colors(item_raw);
 
                                     frikadellen_baf::listing_guard::note_create_auction(&item_name);
+                                    if frikadellen_baf::craft_engine::lists_itself(&item_name) {
+                                        info!("[createAuction] {} is our own craft: the craft engine lists it", item_name);
+                                        continue;
+                                    }
 
                                     // The item itself, wherever it lies now: tag and
                                     // rarity are read from there, never from another
@@ -5235,12 +5280,23 @@ async fn main() -> Result<()> {
                                         continue;
                                     }
                                     // (buy price, target) for the price floors: only for
-                                    // a single item, Coflnet's price is per item.
-                                    let unit_buy = single
-                                        .then(|| tracked_unit_buy(&flip_tracker_ws, &item_name))
+                                    // a single item, Coflnet's price is per item. Of a
+                                    // crafted one the ledger knows cost and paid listing
+                                    // fees; the tracker only knows a flip's price.
+                                    let crafted = single
+                                        .then(|| frikadellen_baf::ah_ledger::crafted_cost(&item_name))
                                         .flatten();
+                                    let fees_paid = crafted.map_or(0, |(_, fees)| fees);
+                                    let unit_buy = match crafted {
+                                        Some((cost, _)) => Some((cost, 0)),
+                                        None => single
+                                            .then(|| tracked_unit_buy(&flip_tracker_ws, &item_name))
+                                            .flatten(),
+                                    };
                                     let loss_floor = unit_buy.map_or(0, |(buy, _)| {
-                                        frikadellen_baf::new_item_pricing::max_loss_floor(buy)
+                                        frikadellen_baf::new_item_pricing::max_loss_floor(
+                                            buy, fees_paid,
+                                        )
                                     });
                                     let hours_at = move |price: u64| {
                                         frikadellen_baf::new_item_pricing::listing_hours(
@@ -5335,7 +5391,7 @@ async fn main() -> Result<()> {
                                             };
                                             let list_price =
                                                 frikadellen_baf::new_item_pricing::unprofitable_flip_price(
-                                                    price, buy_price, lbin,
+                                                    price, buy_price, 0, lbin,
                                                 );
                                             let crashed =
                                                 frikadellen_baf::new_item_pricing::crash_confirmed(
@@ -5409,16 +5465,20 @@ async fn main() -> Result<()> {
                                     let loss_cap_buy = unit_buy
                                         .map(|(buy_price, _)| buy_price)
                                         .filter(|b| {
-                                            price < frikadellen_baf::new_item_pricing::max_loss_floor(*b)
+                                            price
+                                                < frikadellen_baf::new_item_pricing::max_loss_floor(
+                                                    *b, fees_paid,
+                                                )
                                         })
                                         .filter(|_| {
-                                            is_only_copy(
-                                                &held,
-                                                bot_client_for_ws
-                                                    .get_cached_my_auctions_json()
-                                                    .as_deref(),
-                                                &item_name,
-                                            )
+                                            crafted.is_some()
+                                                || is_only_copy(
+                                                    &held,
+                                                    bot_client_for_ws
+                                                        .get_cached_my_auctions_json()
+                                                        .as_deref(),
+                                                    &item_name,
+                                                )
                                         });
                                     // New items: list under the lowest BIN, not at
                                     // Coflnet's median. Needs HTTP, so it runs in its
@@ -5492,6 +5552,7 @@ async fn main() -> Result<()> {
                                                     frikadellen_baf::new_item_pricing::loss_capped_price(
                                                         list_price,
                                                         loss_cap_buy,
+                                                        fees_paid,
                                                         comparable.as_ref(),
                                                         &item_name,
                                                         &ign,
@@ -5567,6 +5628,7 @@ async fn main() -> Result<()> {
                                                 frikadellen_baf::new_item_pricing::loss_capped_price(
                                                     price,
                                                     loss_cap_buy,
+                                                    fees_paid,
                                                     comparable.as_ref(),
                                                     &item_name,
                                                     &ign,
@@ -6133,16 +6195,18 @@ async fn main() -> Result<()> {
                 // the 5 s after any AH flip (flips cluster; 10 of 13 flips held
                 // up by a listing came outside the window, at :27-:47) and the
                 // 30 s after a countdown when the bazaar doesn't pause. A listing
-                // also doesn't start in the last 9 s before a countdown: it is
-                // never cut off, so it would still run when the flips arrive.
-                let is_listing = matches!(
+                // or a recipe page also doesn't start in the last 9 s before a
+                // countdown: it is never cut off, so it would still run when the
+                // flips arrive.
+                let never_cut_off = matches!(
                     cmd.command_type,
                     frikadellen_baf::types::CommandType::SellToAuction { .. }
+                        | frikadellen_baf::types::CommandType::Supercraft { .. }
                 );
                 let ah_window = || {
                     bazaar_flips_paused_proc.load(Ordering::Relaxed)
                         || frikadellen_baf::stealth::ah_flip_likely_now()
-                        || (is_listing && frikadellen_baf::stealth::countdown_due_now())
+                        || (never_cut_off && frikadellen_baf::stealth::countdown_due_now())
                 };
                 if holds_for_ah_flip_window(&cmd.command_type)
                     && ah_window()
@@ -6354,7 +6418,7 @@ async fn main() -> Result<()> {
                 } = &cmd.command_type
                 {
                     if frikadellen_baf::bazaar_pricing::never_sell(item_name, item_tag.as_deref()) {
-                        info!("[BzNeverSell] {} is on bazaar_never_sell_items — not offered", item_name);
+                        info!("[BzNeverSell] {} is on bazaar_never_sell_items or kept for a craft — not offered", item_name);
                         command_queue_processor.complete_current();
                         rest_unless_critical(&command_queue_processor, 50).await;
                         continue;
@@ -6483,6 +6547,8 @@ async fn main() -> Result<()> {
                     frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }
                     | frikadellen_baf::types::CommandType::BazaarSellOrder { .. } => 20,
                     frikadellen_baf::types::CommandType::SellToAuction { .. } => 15,
+                    // It ends by itself after 15 s at the latest.
+                    frikadellen_baf::types::CommandType::Supercraft { .. } => 20,
                     frikadellen_baf::types::CommandType::PurchaseAuction { ref flip } => {
                         purchase_timeout_secs(flip.purchase_at_ms, now_ms())
                     }
@@ -9167,6 +9233,8 @@ mod tests {
         use frikadellen_baf::types::CommandType;
         assert!(super::holds_for_ah_flip_window(&CommandType::ClaimSoldItem));
         assert!(super::holds_for_ah_flip_window(&CommandType::ClaimPurchasedItem));
+        let page = CommandType::Supercraft { recipe: "CATACOMBS_GOBBLER".into(), click: true };
+        assert!(super::holds_for_ah_flip_window(&page));
         assert!(!super::holds_for_ah_flip_window(&CommandType::SendChat { message: "/cofl delay".into() }));
         assert!(!super::holds_for_ah_flip_window(&CommandType::ManageOrders { cancel_open: false, target_item: None }));
     }

@@ -149,6 +149,9 @@ pub struct AhLot {
     /// When it was bought or last listed.
     #[serde(default)]
     pub touched_unix: u64,
+    /// The craft it comes from (src/craft_engine.rs); `cost` is that of its parts.
+    #[serde(default)]
+    pub job: Option<u64>,
 }
 
 /// Realised results since the profit session started.
@@ -193,6 +196,8 @@ pub struct CollectReport {
     pub cost: Option<u64>,
     /// None when the buy price is unknown.
     pub profit: Option<i64>,
+    /// The craft it came from.
+    pub job: Option<u64>,
 }
 
 /// Lots in purchase order plus the session totals. Pure data: the module-level
@@ -214,6 +219,30 @@ impl Ledger {
             touched_unix: now,
             ..AhLot::default()
         });
+    }
+
+    /// A crafted item. One lot per `job`, so booking it again changes nothing.
+    fn craft(&mut self, name: &str, cost: u64, target: u64, job: u64, now: u64) {
+        if self.lots.iter().any(|l| l.job == Some(job)) {
+            return;
+        }
+        self.buy(name, cost, Some(target), now);
+        if let Some(lot) = self.lots.last_mut() {
+            lot.job = Some(job);
+        }
+    }
+
+    /// Cost and paid listing fees of the open copy that needs the highest price
+    /// to stay within the loss cap. None without a crafted copy.
+    fn crafted_cost(&self, name: &str) -> Option<(u64, u64)> {
+        let key = item_key(name);
+        let same = || self.lots.iter().filter(|l| item_key(&l.name) == key);
+        if !same().any(|l| l.job.is_some()) {
+            return None;
+        }
+        same()
+            .filter_map(|l| Some((l.cost?, l.fees)))
+            .max_by_key(|(cost, fees)| cost - cost * crate::new_item_pricing::MAX_LOSS_PERCENT / 100 + fees)
     }
 
     /// Oldest copy of `key` that satisfies `pred`.
@@ -324,6 +353,7 @@ impl Ledger {
             fees: lot.fees,
             cost: lot.cost,
             profit,
+            job: lot.job,
         }
     }
 
@@ -482,6 +512,18 @@ pub fn record_buy(name: &str, price: u64, target: Option<u64>) {
     mark_dirty();
 }
 
+/// An item was crafted from parts worth `cost`; `target` = the price it should
+/// bring. Call [`flush`] after it.
+pub fn record_craft(name: &str, cost: u64, target: u64, job: u64) {
+    LEDGER.lock().craft(name, cost, target, job, now_unix());
+    mark_dirty();
+}
+
+/// See [`Ledger::crafted_cost`].
+pub fn crafted_cost(name: &str) -> Option<(u64, u64)> {
+    LEDGER.lock().crafted_cost(name)
+}
+
 /// A listing (or relist) went up at `price`. The name in Hypixel's "BIN Auction
 /// started" line wins over `name`, which can be Coflnet's abbreviated spelling.
 pub fn record_listing(name: &str, price: u64) {
@@ -592,6 +634,53 @@ mod tests {
             "You collected 12 coins!",
         ] {
             assert_eq!(parse_chat_line(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_craft_is_one_lot_per_job() {
+        let mut l = Ledger::default();
+        for job in [7, 7, 8] {
+            // Two of one catalyst order cost the same, coin for coin.
+            l.craft("Catacombs Gobbler", 25_767_453, 31_530_000, job, NOW);
+        }
+        assert_eq!(l.lots.iter().map(|l| l.job).collect::<Vec<_>>(), [Some(7), Some(8)]);
+        l.list("Catacombs Gobbler", 31_530_000, NOW);
+        let sale = l.collect("Catacombs Gobbler", 31_214_700);
+        assert_eq!((sale.job.is_some(), sale.fees, sale.cost), (true, 630_600, Some(25_767_453)));
+        assert_eq!(l.lots.len(), 1);
+        l.buy("Hyperion", 900_000_000, None, NOW);
+        assert_eq!(l.collect("Hyperion", 950_000_000).job, None);
+    }
+
+    #[test]
+    fn the_second_copy_keeps_its_floor() {
+        use crate::new_item_pricing::{max_loss_floor, unprofitable_flip_price};
+        let mut l = Ledger::default();
+        l.buy("Catacombs Gobbler", 26_000_000, None, NOW);
+        assert_eq!(l.crafted_cost("Catacombs Gobbler"), None, "a bought flip has its own way");
+        let cost = 25_767_453;
+        l.craft("Catacombs Gobbler", cost, 31_530_000, 7, NOW);
+        l.lots.push(AhLot { name: "Catacombs Gobbler".to_string(), ..AhLot::default() });
+        assert_eq!(l.crafted_cost("§5Catacombs Gobbler"), Some((26_000_000, 0)), "the dearest copy");
+        l.lots.remove(0);
+        assert_eq!(l.crafted_cost("Catacombs Gobbler"), Some((cost, 0)));
+        assert!((max_loss_floor(cost, 0) as i64 - 25_240_000).abs() < 10_000);
+
+        // Each listing goes up at the floor of its time or above, and costs a fee.
+        for price in [31_530_000, 28_377_000, 26_500_000] {
+            l.list("Catacombs Gobbler", price, NOW);
+            let (paid, fees) = l.crafted_cost("Catacombs Gobbler").unwrap();
+            let floor = max_loss_floor(paid, fees);
+            let left = floor - floor * 2 / 100 - floor / 100 - fees;
+            assert!(left as f64 >= 0.95 * paid as f64 - 2.0, "{left} left of {paid}");
+            if price == 28_377_000 {
+                assert!((floor as i64 - 26_470_000).abs() < 10_000, "{floor}");
+                // The crash rule looks at the bare cost: 20% of it is 20.61M.
+                assert_eq!(unprofitable_flip_price(20_000_000, paid, fees, Some(21_000_000)), floor);
+                assert_eq!(unprofitable_flip_price(20_000_000, paid, fees, Some(20_600_000)), 20_000_000);
+            }
+            l.unlist("Catacombs Gobbler");
         }
     }
 

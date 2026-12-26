@@ -74,13 +74,26 @@ pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
     if cap == 0 {
         return None;
     }
-    let stacks = bot_stack_count(
-        inventory_json?,
-        |t| crate::bazaar_market::quote_by_tag(t).is_some(),
-        crate::bazaar_ledger::held_units,
-    );
+    let stacks = bot_stacks(inventory_json?);
     (stacks >= cap).then_some(stacks)
 }
+
+fn bot_stacks(inventory_json: &str) -> usize {
+    bot_stack_count(
+        inventory_json,
+        |t| crate::bazaar_market::quote_by_tag(t).is_some(),
+        crate::bazaar_ledger::held_units,
+    )
+}
+
+/// Slots that bazaar items may still fill before [`at_stack_cap`].
+pub fn stacks_left(inventory_json: Option<&str>) -> u64 {
+    match MAX_INVENTORY_STACKS.load(Ordering::Relaxed) {
+        0 => 36,
+        cap => cap.saturating_sub(inventory_json.map_or(0, bot_stacks)) as u64,
+    }
+}
+
 /// The last order pass before a rest break is running: flip intake is off and
 /// the process restarts right after it, so this is never cleared.
 /// Held sell offers go up at its end (`bazaar_sell_hold`), then the night
@@ -609,6 +622,9 @@ fn bazaar_id_of_slot(slot: &serde_json::Value) -> Option<String> {
 /// [`forced_instasell_ok`] at the live prices; refused while there are none.
 pub fn forced_instasell_ok_now(inventory_json: &str) -> Result<(), String> {
     use crate::bazaar_market::{age, quote_by_tag};
+    if crate::craft_engine::reserves_anything() {
+        return Err("goods are kept for a craft".into());
+    }
     if age().is_none_or(|a| a > Duration::from_secs(300)) {
         return Err("no current bazaar prices".into());
     }
@@ -1308,6 +1324,10 @@ async fn run_inner(
         let Some(tag) = tag_of.get(&norm(name)).cloned().flatten() else {
             continue;
         };
+        // Goods kept for a craft could not go up again.
+        if !*is_buy && crate::craft_engine::reserved(name, Some(&tag)) {
+            continue;
+        }
         let q = quotes[&tag];
         if !is_undercut(*is_buy, *price, &q) {
             if !is_buy {
@@ -1555,6 +1575,41 @@ mod tests {
             ]
         );
         assert!(own_goods("", quote, held).is_empty(), "inventory unreadable");
+    }
+
+    #[test]
+    fn reserved_goods_are_not_sold() {
+        use crate::bazaar_pricing::never_sell;
+        use crate::craft_engine::tests as craft;
+        let inv = craft::run_job(14);
+        let quote = |tag: &str| {
+            let q = Quote { best_bid: 1_839_004.1, best_ask: 1_984_000.0 };
+            ["WITHER_CATALYST", "DEVOURER"].contains(&tag).then_some(q)
+        };
+        let quotes: HashMap<String, Quote> =
+            ["WITHER_CATALYST", "DEVOURER"].map(|t| (t.to_string(), quote(t).unwrap())).into();
+        let kept = || {
+            let paths = [
+                // The lister and the login cleanup, then the offers before a break.
+                bazaar_items_in_inventory(&inv, &quotes).is_empty(),
+                own_goods(&inv, quote, |_| 64).is_empty(),
+                // Every queued sell, by name or by id, then "Sell Inventory Now".
+                never_sell("§5Wither Catalyst", None),
+                never_sell("another name", Some("DEVOURER")),
+                forced_instasell_ok_now(&inv).is_err_and(|why| why.contains("for a craft")),
+            ];
+            assert!(paths.iter().all(|kept| *kept == paths[0]), "{paths:?}");
+            paths[0]
+        };
+        assert!(kept() && !never_sell("Enchanted Titanium", Some("ENCHANTED_TITANIUM")));
+        // After a 9 h break there is only the file. The login comes first.
+        craft::restart();
+        assert!(!kept());
+        crate::craft_engine::at_login(Some(&inv));
+        assert!(kept());
+        // An engine that died frees everything.
+        craft::hang();
+        assert!(!kept());
     }
 
     #[test]

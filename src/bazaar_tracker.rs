@@ -349,10 +349,11 @@ impl BazaarOrderTracker {
             return Some("too few free inventory slots");
         }
         let limit = BAZAAR_ORDER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
-        if self.order_count() + SELL_RESERVED_SLOTS >= limit {
+        let kept = SELL_RESERVED_SLOTS + crate::craft_engine::slots_kept();
+        if self.order_count() + kept >= limit {
             return Some("order slots kept free for sell offers");
         }
-        if self.order_count() + SELL_RESERVED_SLOTS + crate::bazaar_stock::slots_wanted() >= limit {
+        if self.order_count() + kept + crate::bazaar_stock::slots_wanted() >= limit {
             return Some("the next order slot is for goods collected for later");
         }
         if crate::bazaar_limit::stops_buying() {

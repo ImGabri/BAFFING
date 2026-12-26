@@ -379,6 +379,14 @@ pub fn micro_pause_active() -> bool {
     now_unix_ms() < MICRO_PAUSE_UNTIL_MS.load(Ordering::Relaxed)
 }
 
+/// See [`session_end_unix`].
+static SESSION_END_UNIX: AtomicU64 = AtomicU64::new(0);
+
+/// When this session's rest break is due, 0 = not planned yet.
+pub fn session_end_unix() -> u64 {
+    SESSION_END_UNIX.load(Ordering::Relaxed)
+}
+
 /// Unix millis the bazaar last resumed after an AH countdown.
 static BAZAAR_RESUMED_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -693,6 +701,7 @@ impl StealthTracker {
 
     /// Remember when the current online span ends, for [`Self::resume_span_secs`].
     pub fn set_span_end(&mut self, end_unix: u64) {
+        SESSION_END_UNIX.store(end_unix, Ordering::Relaxed);
         self.day.span_end_unix = end_unix;
         self.save();
     }

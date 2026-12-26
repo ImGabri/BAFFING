@@ -124,6 +124,8 @@ pub struct Exposure {
     pub avg_cost: Option<f64>,
     /// Blocked because an earlier lot got no sell recommendation.
     pub no_exit: bool,
+    /// Kept for a craft: more of it could not be sold before the job ends.
+    pub reserved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +221,9 @@ pub fn decide_buy(
     if exposure.no_exit {
         return BuyDecision::Skip("an earlier lot got no sell recommendation (blocked 24 h)".into());
     }
+    if exposure.reserved {
+        return BuyDecision::Skip("it is kept for a craft".into());
+    }
     if exposure.open_buy {
         return BuyDecision::Skip("a buy order for it is already open".into());
     }
@@ -297,13 +302,8 @@ pub fn decide_buy(
             cfg.min_turnover_per_hour / 1e6
         ));
     }
-    if let Some(med) = median_24h {
-        if med > 0.0 && q.mid() > med * (1.0 + cfg.max_spike_percent / 100.0) {
-            return BuyDecision::Skip(format!(
-                "price {:.0}% above its 24 h median",
-                (q.mid() / med - 1.0) * 100.0
-            ));
-        }
+    if let Some(why) = spike(q, median_24h, cfg.max_spike_percent) {
+        return BuyDecision::Skip(why);
     }
     // Size: a share of the hourly instasell volume, at least Coflnet's
     // amount, capped by value and by stacks/slots.
@@ -330,6 +330,44 @@ pub fn decide_buy(
         price_per_unit: (price * 10.0).round() / 10.0,
         amount,
     }
+}
+
+fn spike(q: MarketQuote, median_24h: Option<f64>, max_percent: f64) -> Option<String> {
+    let med = median_24h.filter(|med| *med > 0.0 && q.mid() > med * (1.0 + max_percent / 100.0))?;
+    Some(format!("price {:.0}% above its 24 h median", (q.mid() / med - 1.0) * 100.0))
+}
+
+/// Decide a buy for the craft engine. It has checked what the craft earns, so
+/// margin, turnover, profit, order value, units held and the lists of
+/// [`decide_buy`] don't count. `most` = the highest price of a unit, `amount` =
+/// the units it asked for, `market` = a quote at most 2 min old. The order may
+/// have waited while its job ended: then nothing is kept for it any more.
+pub fn decide_craft_buy(
+    most: f64,
+    amount: u64,
+    market: Option<MarketQuote>,
+    median_24h: Option<f64>,
+    exposure: Exposure,
+    max_units: u64,
+    max_spike_percent: f64,
+) -> BuyDecision {
+    if !exposure.reserved {
+        return BuyDecision::Skip("no craft needs it any more".into());
+    }
+    if exposure.open_buy {
+        return BuyDecision::Skip("a buy order for it is already open".into());
+    }
+    let Some(q) = market.filter(|q| q.best_bid > 0.0 && q.best_ask > 0.0) else {
+        return BuyDecision::Skip("no fresh price, no bids or no offers".into());
+    };
+    let price = ((q.best_bid + 0.1) * 10.0).round() / 10.0;
+    if price > most + 1e-6 {
+        return BuyDecision::Skip(format!("it costs {price:.1}, the craft can pay {most:.1}"));
+    }
+    if let Some(why) = spike(q, median_24h, max_spike_percent) {
+        return BuyDecision::Skip(why);
+    }
+    BuyDecision::Buy { price_per_unit: price, amount: amount.min(max_units) }
 }
 
 #[cfg(test)]
@@ -389,6 +427,45 @@ mod tests {
         assert!(matches!(decide_buy("X", None, 100_000.0, 10, None, None, None, Exposure::default(), 128, &cfg), BuyDecision::Buy { .. }));
         let off = BuyGateConfig { min_order_profit: 0.0, ..cfg };
         assert!(matches!(buy(168_000.0, 110_000.0, Some(1.05), &off), BuyDecision::Buy { .. }));
+    }
+
+    #[test]
+    fn craft_orders_pass_the_gate() {
+        // One unit an hour and 0.6% between bid and ask; 14 of them cost 25.7M.
+        let book = Some(q(1_839_004.1, 1_850_000.0, 168.0));
+        let by_others = |exposure: Exposure, book| {
+            decide_buy("Wither Catalyst", None, 1_839_004.2, 14, book, None, None, exposure, 128, &cfg())
+        };
+        assert!(matches!(by_others(Exposure::default(), book), BuyDecision::Skip(_)));
+        let reserved = Exposure { reserved: true, ..Default::default() };
+        let order = |exposure, most, book, median, max_units| {
+            decide_craft_buy(most, 14, book, median, exposure, max_units, cfg().max_spike_percent)
+        };
+        let part = |most, book, median, open_buy, max_units| {
+            order(Exposure { open_buy, ..reserved }, most, book, median, max_units)
+        };
+        let buy = |amount| BuyDecision::Buy { price_per_unit: 1_839_004.2, amount };
+        assert_eq!(part(1_894_174.1, book, None, false, 128), buy(14));
+        assert_eq!(part(1_839_004.2, book, Some(1_800_000.0), false, 128), buy(14));
+        // One slot under the stack cap, for a part that doesn't stack.
+        assert_eq!(part(1_894_174.1, book, None, false, 1), buy(1));
+        let refused = [
+            ("the craft can pay", part(1_839_004.1, book, None, false, 128)),
+            ("already open", part(1_894_174.1, book, None, true, 128)),
+            ("no fresh price", part(1_894_174.1, None, None, false, 128)),
+            ("no bids", part(1_894_174.1, Some(q(0.0, 1_850_000.0, 168.0)), None, false, 128)),
+            ("no offers", part(1_894_174.1, Some(q(1_839_004.1, 0.0, 168.0)), None, false, 128)),
+            ("24 h median", part(1_894_174.1, book, Some(1_500_000.0), false, 128)),
+            ("no craft needs it", order(Exposure::default(), 1_894_174.1, book, None, 128)),
+        ];
+        for (why, decision) in refused {
+            assert!(matches!(&decision, BuyDecision::Skip(says) if says.contains(why)), "{decision:?}");
+        }
+        // What the craft needs, nobody else buys, however good it looks.
+        let good = Some(q(1_839_004.1, 2_100_000.0, 168_000.0));
+        assert!(matches!(by_others(Exposure::default(), good), BuyDecision::Buy { .. }));
+        let decision = by_others(reserved, good);
+        assert!(matches!(&decision, BuyDecision::Skip(says) if says.contains("for a craft")), "{decision:?}");
     }
 
     #[test]

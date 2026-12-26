@@ -161,6 +161,11 @@ pub struct BazaarFlipRecommendation {
     /// gates may lower its `amount`, never raise it.
     #[serde(skip)]
     pub own_pick: bool,
+
+    /// A part for the craft engine (src/craft_engine.rs) and the most one unit
+    /// may cost: other rules than for goods to resell apply.
+    #[serde(skip)]
+    pub craft_max: Option<f64>,
 }
 
 /// Deserialize a price value that may be either a JSON number or a comma-formatted string
@@ -257,6 +262,7 @@ mod tests {
             BotState::Bazaar,
             BotState::InstaSelling,
             BotState::SellingInventoryBz,
+            BotState::Crafting,
             BotState::CheckingCookie,
             BotState::BuyingCookie,
         ] {
@@ -290,6 +296,8 @@ pub enum BotState {
     CancellingAuction,
     /// Selling whole inventory instantly via /bz → slot 47 → slot 11
     SellingInventoryBz,
+    /// On the recipe page that /viewrecipe opened (src/craft_page.rs)
+    Crafting,
 }
 
 impl BotState {
@@ -427,6 +435,12 @@ pub enum CommandType {
     /// `/visit <friend>` + slot-11 click when `visitfriend` is active, otherwise
     /// the bot's own island via `/is`.
     GoToIsland,
+    /// Open a recipe's page via `/viewrecipe`, read it and, with `click`, press
+    /// "Supercraft" once (src/craft_engine.rs).
+    Supercraft {
+        recipe: String,
+        click: bool,
+    },
 }
 
 impl CommandType {
@@ -450,6 +464,7 @@ impl CommandType {
             CommandType::CancelAuction { .. } => "cancelling auction",
             CommandType::SellInventoryBz => "selling inventory via bazaar",
             CommandType::GoToIsland => "returning to island",
+            CommandType::Supercraft { .. } => "crafting",
         }
     }
 }

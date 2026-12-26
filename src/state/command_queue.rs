@@ -122,7 +122,8 @@ impl CommandQueue {
 
         // Enforce maximum queue size by removing low-priority droppable
         // commands from the back.  Important commands (sell offers, AH
-        // listings and cancels, purchase claims, ManageOrders) are never dropped.
+        // listings and cancels, purchase claims, ManageOrders, recipe pages)
+        // are never dropped.
         while queue.len() > MAX_QUEUE_SIZE {
             // Find the last droppable (non-essential) command
             if let Some(drop_idx) = queue.iter().rposition(|c| {
@@ -137,6 +138,7 @@ impl CommandQueue {
                         // (both were dropped on 12-24).
                         | CommandType::CancelAuction { .. }
                         | CommandType::ClaimPurchasedItem
+                        | CommandType::Supercraft { .. }
                 )
             }) {
                 let dropped = queue.remove(drop_idx).unwrap();
@@ -398,6 +400,13 @@ impl CommandQueue {
         running || self.queue.read().iter().any(same)
     }
 
+    /// Whether an auction listing is queued or running.
+    pub fn has_listing(&self) -> bool {
+        let is = |c: &QueuedCommand| matches!(c.command_type, CommandType::SellToAuction { .. });
+        let running = self.current_command.read().as_ref().is_some_and(is);
+        running || self.queue.read().iter().any(is)
+    }
+
     /// Check if queue is empty
     pub fn is_empty(&self) -> bool {
         self.queue.read().is_empty() && self.current_command.read().is_none()
@@ -579,7 +588,7 @@ mod tests {
         q.start_current().expect("queued");
         assert!(q.has_bazaar_buy("Coal"), "still while it runs");
         q.complete_current();
-        assert!(!q.has_bazaar_buy("Coal"));
+        assert!(!q.has_bazaar_buy("Coal") && !q.has_listing());
     }
 
     #[test]
@@ -631,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_keeps_cancels_and_purchase_claims() {
+    fn a_full_queue_keeps_cancels_purchase_claims_and_recipe_pages() {
         let q = CommandQueue::new();
         q.enqueue(
             CommandType::CancelAuction { item_name: "Squid".into(), starting_bid: 34_300_000 },
@@ -639,6 +648,8 @@ mod tests {
             false,
         );
         q.enqueue(CommandType::ClaimPurchasedItem, CommandPriority::Normal, false);
+        let page = CommandType::Supercraft { recipe: "CATACOMBS_GOBBLER".into(), click: true };
+        q.enqueue(page, CommandPriority::High, false);
         for _ in 0..MAX_QUEUE_SIZE {
             q.enqueue(dummy_manage_orders(), CommandPriority::High, false);
         }
@@ -647,6 +658,7 @@ mod tests {
         let left = q.queue.read();
         assert!(left.iter().any(|c| matches!(c.command_type, CommandType::CancelAuction { .. })));
         assert!(left.iter().any(|c| matches!(c.command_type, CommandType::ClaimPurchasedItem)));
+        assert!(left.iter().any(|c| matches!(c.command_type, CommandType::Supercraft { .. })));
         assert!(!left.iter().any(|c| matches!(c.command_type, CommandType::BazaarBuyOrder { .. })));
     }
 

@@ -24,6 +24,8 @@ pub mod bazaar_tracker;
 pub mod bot;
 pub mod challenge;
 pub mod config;
+pub mod craft_engine;
+pub mod craft_page;
 pub mod gui;
 pub mod handlers;
 pub mod hypixel_ping;

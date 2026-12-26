@@ -26,12 +26,17 @@ use super::human_timing;
 use super::menu_guard::{MenuStep, MenuView};
 use super::sign_text;
 use super::vanilla_stack;
+use crate::craft_engine::{self, Settled, VisitEnd};
+use crate::craft_page::{self, Page};
 use crate::state::CommandQueue;
 use crate::types::{BotState, QueuedCommand};
 use crate::websocket::CoflWebSocket;
 
 mod item_text;
 use item_text::*;
+
+#[cfg(test)]
+mod craft_visit_tests;
 
 /// Scoreboard scores shared between BotClient and BotClientState:
 /// objective_name -> (owner -> (display_text, score))
@@ -765,6 +770,15 @@ fn forget_refunded_sell_offers(clean_message: &str) {
         .lock()
         .retain(|key| !message.contains(key.as_str()));
 }
+
+/// Units of `name` were crafted, so selling it is valid again, also when the
+/// same amount went up moments ago.
+pub fn forget_listed(name: &str) {
+    let key = sell_offer_key(name);
+    RECENT_SELL_OFFERS.lock().remove(&key);
+    LISTED_SINCE_RETURN.lock().remove(&key);
+}
+
 /// When `auction_slot_blocked` is set after exhausting stuck-item retries,
 /// this flag prevents further SellToAuction attempts until it is cleared
 /// (e.g. by a successful ClaimSold cycle that frees the slot).
@@ -5692,6 +5706,11 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bot_state.write() = BotState::CancellingAuction;
         }
         CommandType::SellInventoryBz => {
+            // The button sells everything, the parts of a craft too.
+            if crate::craft_engine::reserves_anything() {
+                warn!("[SellInventoryBz] Not selling the inventory: goods are kept for a craft");
+                return;
+            }
             info!("[SellInventoryBz] Opening /bz to sell inventory instantly");
             *state.bazaar_step.write() = BazaarStep::Initial;
             send_chat_command(bot, "/bz");
@@ -5701,6 +5720,28 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             // Return home — friend's island (/visit + slot 11) when visitfriend
             // is active, else the bot's own island (/is).
             go_to_island(bot, &state.last_window_id).await;
+        }
+        CommandType::Supercraft { recipe, click } => {
+            let plain = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+            let valid = !recipe.is_empty() && recipe.chars().all(plain);
+            // With a menu open the page may not come, and no menu may be taken
+            // for it.
+            if !valid || open_menu_id(bot) != Some(0) || !craft_engine::permit(recipe) {
+                craft_engine::visit_over(recipe, VisitEnd::NotRun);
+                return;
+            }
+            let visit = CraftVisit {
+                bot: bot.clone(),
+                state: state.clone(),
+                recipe: recipe.clone(),
+                generation: state.command_generation.load(Ordering::SeqCst),
+                opened: WINDOWS_OPENED.load(Ordering::SeqCst),
+                asked: std::time::Instant::now(),
+            };
+            *state.bot_state.write() = BotState::Crafting;
+            info!("[Craft] Opening the recipe page of {}", recipe);
+            send_chat_command(bot, &format!("/viewrecipe {recipe}"));
+            tokio::spawn(visit.run(*click));
         }
     }
 }
@@ -8605,27 +8646,43 @@ async fn handle_window_interaction(
                 if *state.last_window_id.read() != window_id {
                     return;
                 }
-                let slots = bot.menu().expect("client inventory unavailable").slots();
+                // After the confirm click Hypixel reopens the bazaar menu, which
+                // lands here too (2026-12-21 it clicked "Woods & Fishes"): with no
+                // "whole inventory" button there is nothing to confirm, whatever
+                // window it is, so just close it. In any other window the button
+                // may still be on its way.
+                let deadline = tokio::time::Instant::now() + CONFIRM_BUTTON_MAX;
+                let (slots, button) = loop {
+                    let slots = bot.menu().expect("client inventory unavailable").slots();
+                    let button = find_slot_by_name(&slots, "whole inventory");
+                    if button.is_some()
+                        || window_title.contains("Bazaar")
+                        || ah_buy_pending(state)
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        break (slots, button);
+                    }
+                    tokio::time::sleep(FLOW_POLL).await;
+                    if *state.last_window_id.read() != window_id {
+                        return;
+                    }
+                };
                 let names: Vec<String> = slots
                     .iter()
                     .enumerate()
                     .take(27)
                     .filter_map(|(i, it)| get_item_display_name_from_slot(it).map(|n| format!("{}={}", i, n)))
                     .collect();
-                // After the confirm click Hypixel reopens the bazaar menu, which
-                // lands here too (2026-12-21 it clicked "Woods & Fishes"): with no
-                // "whole inventory" button and a bazaar title there is nothing to
-                // confirm, so just close it.
-                let confirm = match find_slot_by_name(&slots, "whole inventory") {
-                    Some(s) => s,
-                    None if window_title.contains("Bazaar") => {
-                        debug!("[SellInventoryBz] Bazaar menu reopened after the sale — closing");
-                        send_raw_close(bot, window_id, &state.handlers);
-                        *state.bazaar_step.write() = BazaarStep::Initial;
-                        end_flow(state, BotState::SellingInventoryBz, generation);
-                        return;
-                    }
-                    None => 11,
+                let Some(confirm) = button else {
+                    info!(
+                        "[SellInventoryBz] Nothing to confirm in \"{}\" — closing it (slots: {})",
+                        window_title,
+                        names.join(", ")
+                    );
+                    send_raw_close(bot, window_id, &state.handlers);
+                    *state.bazaar_step.write() = BazaarStep::Initial;
+                    end_flow(state, BotState::SellingInventoryBz, generation);
+                    return;
                 };
                 info!(
                     "[SellInventoryBz] Confirmation window \"{}\" — clicking slot {} (slots: {})",
@@ -9287,8 +9344,17 @@ fn rebuild_cached_window_json(bot: &Client, state: &BotClientState) {
 
     // Read ALL window slots (GUI slots + player inventory in the window)
     let menu = bot.menu().expect("client inventory unavailable");
-    let all_slots = menu.slots();
+    let json = window_json(&bot_state, window_id, &title, &menu.slots());
+    *state.cached_window_json.write() = Some(json);
+}
 
+/// One open window as JSON: every slot, the player's own after the window's.
+fn window_json(
+    bot_state: &str,
+    window_id: u8,
+    title: &str,
+    all_slots: &[azalea_inventory::ItemStack],
+) -> String {
     let mut slots_json: Vec<serde_json::Value> = Vec::with_capacity(all_slots.len());
     for (i, item) in all_slots.iter().enumerate() {
         if item.is_empty() {
@@ -9373,18 +9439,15 @@ fn rebuild_cached_window_json(bot: &Client, state: &BotClientState) {
         }
     }
 
-    let json = serde_json::json!({
+    serde_json::json!({
         "open": true,
         "botState": bot_state,
         "windowId": window_id,
         "title": title,
         "slotCount": all_slots.len(),
         "slots": slots_json,
-    });
-
-    if let Ok(s) = serde_json::to_string(&json) {
-        *state.cached_window_json.write() = Some(s);
-    }
+    })
+    .to_string()
 }
 
 /// Parse auction slots from the "Manage Auctions" / "My Auctions" GUI window
@@ -9831,7 +9894,8 @@ fn refund_has_room(item_name: &str, units: u64, free_slots: usize) -> bool {
 ///   its collect passes must only collect.
 /// - Buy orders: after `bazaar_buy_order_max_minutes` (default 30), not per
 ///   million and not for being outbid (they were cancelled at 5 min before,
-///   while still the best bid).
+///   while still the best bid). A stock order of the craft engine stays longer
+///   (`craft_engine::keeps_order`).
 /// - Sell offers: `bazaar_pricing::sell_relist` — only once
 ///   `bazaar_sell_relist_minutes` old and the market moved, never while
 ///   holding the best offer, never when the floor leaves no lower price. Every
@@ -9849,12 +9913,19 @@ fn order_age_cancel_reason(
     let (is_buy, item_name) = order_identity?;
     let now = unix_now();
     if is_buy {
+        if craft_engine::keeps_order(&item_name) {
+            return None;
+        }
         // No log entry: placed before tracking started, age unknown → leave it.
         let (placed, _) = last_logged_order_info(true, &item_name)?;
         let age = now.saturating_sub(placed.max(0) as u64);
         let max = crate::bazaar_pricing::buy_order_max_secs();
         return crate::bazaar_pricing::buy_order_cancel_due(age, max)
             .then(|| format!("buy order is {} min old (max {} min)", age / 60, max / 60));
+    }
+    // Taken down, goods kept for a craft could not go up again.
+    if craft_engine::reserved(&item_name, None) {
+        return None;
     }
     let Some(offer) = sell_prices(&item_name, unit_price) else {
         // No price on record (orders window lore unreadable): stale rule only.
@@ -10006,7 +10077,8 @@ async fn click_window_slot(
 }
 
 /// Send a click only into the window the client has open at this very moment,
-/// and with `step` only while that menu shows exactly what the step expects.
+/// and with `step` only while that menu shows exactly what the step expects and
+/// still is the one that was read.
 /// Check and click happen under one lock on the client's state. The tracked
 /// `last_window_id` lags the packets by a moment: a window the server closed
 /// or replaced meanwhile still passed that check, and a click into a window
@@ -10017,7 +10089,7 @@ fn send_click_if_open(
     bot: &Client,
     window_id: u8,
     slot: i16,
-    step: Option<&MenuStep>,
+    step: Option<ReadStep>,
 ) -> std::result::Result<(), String> {
     let mut ecs = bot.ecs.write();
     if let Some(why) = click_refusal(&ecs, bot.entity, window_id, step) {
@@ -10032,12 +10104,33 @@ fn send_click_if_open(
     }
 }
 
+/// A click, and every slot of the menu when the bot decided to make it.
+type ReadStep<'a> = (&'a MenuStep<'a>, &'a [azalea_inventory::ItemStack]);
+
+/// Whether a menu still is what it was when the bot read it: the same items in
+/// its own slots, and as many of everything in the player's.
+fn same_menu(now: &[azalea_inventory::ItemStack], read: &[azalea_inventory::ItemStack]) -> bool {
+    let own = window_content_slot_count(now.len());
+    now.len() == read.len()
+        && now[..own] == read[..own]
+        && now[own..].iter().zip(&read[own..]).all(|(a, b)| (a.kind(), a.count()) == (b.kind(), b.count()))
+}
+
+/// The title of the container that is open, without colour codes.
+fn menu_title(inventory: &azalea::entity::inventory::Inventory) -> String {
+    inventory
+        .container_menu_title
+        .as_ref()
+        .map(|t| remove_mc_colors(&t.to_string()))
+        .unwrap_or_default()
+}
+
 /// Why a click into `window_id` must not go out, None when it may.
 fn click_refusal(
     ecs: &bevy_ecs::world::World,
     entity: bevy_ecs::entity::Entity,
     window_id: u8,
-    step: Option<&MenuStep>,
+    step: Option<ReadStep>,
 ) -> Option<String> {
     let Some(inventory) = ecs.get::<azalea::entity::inventory::Inventory>(entity) else {
         return Some("the client has no inventory".to_string());
@@ -10048,7 +10141,7 @@ fn click_refusal(
             id => format!("window {id} is open"),
         });
     }
-    let step = step?;
+    let (step, read) = step?;
     let slots = inventory.menu().slots();
     let item = usize::try_from(step.slot)
         .ok()
@@ -10056,60 +10149,265 @@ fn click_refusal(
         .filter(|item| item.is_present());
     let name = item.map(|i| get_item_display_name_from_slot(i).unwrap_or_default());
     let lore = item.map(get_item_lore_from_slot).unwrap_or_default();
-    let title = inventory
-        .container_menu_title
-        .as_ref()
-        .map(|t| remove_mc_colors(&t.to_string()))
-        .unwrap_or_default();
-    step.refusal(&MenuView {
+    let refusal = step.refusal(&MenuView {
         window_id: inventory.id,
-        title: &title,
+        title: &menu_title(inventory),
         container_slots: window_content_slot_count(slots.len()),
         cursor_empty: !inventory.carried.is_present(),
         item: name.as_deref().map(|n| (n, lore.as_slice())),
+    });
+    refusal.or_else(|| {
+        (!same_menu(&slots, read)).then(|| format!("\"{}\" changed since it was read", step.title))
     })
 }
 
 /// Wait until the open menu matches `step`, pause like a player who reads it,
 /// check again and click once. Returns the window clicked in.
 ///
-/// Gives up without a click after `timeout`, or as soon as the bot is no
-/// longer in `owner` state (an AH buy took over, a disconnect). The caller
-/// then ends its flow: never retry a refused click.
-#[allow(dead_code)] // for the crafting flow, not wired up yet
+/// Gives up without a click after `timeout`, or as soon as the flow that runs
+/// as `owner` (state and command generation) lost the bot, a rest break starts
+/// or an AH buy waits.
+/// The caller then ends its flow: never retry a refused click.
 async fn wait_and_click(
     bot: &Client,
     state: &BotClientState,
-    owner: BotState,
-    step: &MenuStep<'_>,
+    owner: (BotState, u64),
+    step: ReadStep<'_>,
     timeout: std::time::Duration,
 ) -> std::result::Result<u8, String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let lost = || format!("another task took over before \"{}\"", step.item);
-    loop {
-        if *state.bot_state.read() != owner {
-            return Err(lost());
+    let item = step.0.item;
+    let may_go_on = || {
+        let now_state = *state.bot_state.read();
+        let now_generation = state.command_generation.load(Ordering::SeqCst);
+        if !flow_owns_bot(now_state, owner.0, (now_generation, owner.1)) {
+            return Err(format!("another task took over before \"{item}\""));
         }
+        if state.disconnect_requested.load(Ordering::Acquire) {
+            return Err(format!("the bot goes offline before \"{item}\""));
+        }
+        if ah_buy_pending(state) {
+            return Err(format!("an AH buy came before \"{item}\""));
+        }
+        Ok(())
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        may_go_on()?;
         let window_id = *state.last_window_id.read();
         let refusal = click_refusal(&bot.ecs.read(), bot.entity, window_id, Some(step));
         match refusal {
             None => {
-                tokio::time::sleep(human_pause(MENU_READ_PAUSE_MS)).await;
-                if *state.bot_state.read() != owner {
-                    return Err(lost());
+                let click_at = tokio::time::Instant::now() + human_pause(MENU_READ_PAUSE_MS);
+                while tokio::time::Instant::now() < click_at {
+                    tokio::time::sleep_until(click_at.min(tokio::time::Instant::now() + FLOW_POLL)).await;
+                    may_go_on()?;
                 }
-                send_click_if_open(bot, window_id, step.slot, Some(step))?;
+                send_click_if_open(bot, window_id, step.0.slot, Some(step))?;
                 return Ok(window_id);
             }
             Some(why) if tokio::time::Instant::now() >= deadline => return Err(why),
-            Some(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Some(_) => tokio::time::sleep(FLOW_POLL).await,
         }
     }
 }
 
 /// Median time a player takes to find the next button in a menu.
-#[allow(dead_code)]
 const MENU_READ_PAUSE_MS: u64 = 450;
+/// How often a waiting flow looks whether an AH buy came.
+const FLOW_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// Longest a window may take to show the button that sells the whole inventory.
+/// It was there at the first look, after 0.3 s, in 5 of 5 windows.
+const CONFIRM_BUTTON_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+// ── The recipe page ─────────────────────────────────────────────────────────
+
+/// Longest the page may take to open: 0.2 s in the middle, 1.6 s at most in 35
+/// tries.
+const PAGE_OPEN_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+/// Longest until its items are there.
+const PAGE_READ_MAX: std::time::Duration = std::time::Duration::from_millis(1_500);
+/// Longest the last check before the click waits for the page to match.
+const PAGE_MATCH_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+/// Longest look at the inventory after the click, and how often.
+const CRAFT_WATCH_MAX: std::time::Duration = std::time::Duration::from_millis(3_500);
+const CRAFT_WATCH_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The container the client has open, all of it from one look.
+struct OpenWindow {
+    id: u8,
+    title: String,
+    /// Its own slots, then the player's.
+    slots: Vec<azalea_inventory::ItemStack>,
+}
+
+/// None also outside game state, where `bot.menu()` has nothing to show.
+fn open_window(bot: &Client) -> Option<OpenWindow> {
+    let inventory = bot.component::<azalea::entity::inventory::Inventory>().ok()?;
+    let id = u8::try_from(inventory.id).ok().filter(|id| *id != 0)?;
+    Some(OpenWindow { id, title: menu_title(&inventory), slots: inventory.menu().slots() })
+}
+
+/// One visit of the page that `/viewrecipe` opens, with the only click on
+/// "Supercraft" in this program. It ends after 15 s at the latest.
+struct CraftVisit {
+    bot: Client,
+    state: BotClientState,
+    recipe: String,
+    generation: u64,
+    /// [`WINDOWS_OPENED`] and the time, right before the command went out.
+    opened: u64,
+    asked: std::time::Instant,
+}
+
+impl CraftVisit {
+    /// The whole visit: a task of its own, because no window may trigger it.
+    /// `handle_window_interaction` does nothing in `Crafting`, so a second
+    /// window can never cause a second click. The leftover-window closer or the
+    /// next command shuts the page.
+    async fn run(self, click: bool) {
+        let steps = std::panic::AssertUnwindSafe(self.steps(click));
+        let end = futures::FutureExt::catch_unwind(steps).await.unwrap_or_else(|e| {
+            error!("[Craft] Panic on the recipe page: {}", crate::utils::panic_text(&*e));
+            // If the click went out, the engine counts what it did.
+            VisitEnd::NotRun
+        });
+        end_flow(&self.state, BotState::Crafting, self.generation);
+        craft_engine::visit_over(&self.recipe, end);
+    }
+
+    async fn steps(&self, click: bool) -> VisitEnd {
+        let (bot, state, recipe) = (&self.bot, &self.state, self.recipe.as_str());
+
+        // Not even for an AH buy: a second command over an opening window is
+        // how clicks go astray.
+        let deadline = tokio::time::Instant::now() + PAGE_OPEN_MAX;
+        while WINDOWS_OPENED.load(Ordering::SeqCst) == self.opened || self.page().is_none() {
+            if self.lost() {
+                return VisitEnd::GaveWay;
+            }
+            if craft_engine::locked_since(self.asked) {
+                return VisitEnd::Locked;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return VisitEnd::NoPage;
+            }
+            tokio::time::sleep(FLOW_POLL).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + PAGE_READ_MAX;
+        while let Err(why) = self.read() {
+            if self.gives_way() {
+                return VisitEnd::GaveWay;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return why.map_or(VisitEnd::NoPage, VisitEnd::Refused);
+            }
+            tokio::time::sleep(FLOW_POLL).await;
+        }
+        if !click {
+            return VisitEnd::Read;
+        }
+
+        // A player looks at the page first.
+        let look = crate::stealth::lognormal_clamped(1.8, 0.35, 1.2, 3.0);
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(look);
+        loop {
+            if self.gives_way() {
+                return VisitEnd::GaveWay;
+            }
+            if tokio::time::Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(FLOW_POLL).await;
+        }
+
+        // What is read here has to prove itself, and still be there at the click.
+        let (window, page) = match self.read() {
+            Ok(read) => read,
+            Err(_) if self.gives_way() => return VisitEnd::GaveWay,
+            Err(why) => return VisitEnd::Refused(why.unwrap_or("the page is gone".to_string())),
+        };
+        if let Err(why) = craft_engine::about_to_click(recipe, &page, &self.inventory()).await {
+            return VisitEnd::Refused(why);
+        }
+        let step = craft_page::click_step(&page);
+        let owner = (BotState::Crafting, self.generation);
+        let sent = wait_and_click(bot, state, owner, (&step, &window.slots), PAGE_MATCH_MAX).await;
+        if let Err(why) = sent {
+            return if self.gives_way() { VisitEnd::GaveWay } else { VisitEnd::Refused(why) };
+        }
+
+        // Only looking from here on, whatever opens or refreshes.
+        let clicked = tokio::time::Instant::now();
+        let answer_time = std::time::Duration::from_millis(ORDER_CLICK_SETTLE_MAX_MS);
+        while clicked.elapsed() < CRAFT_WATCH_MAX {
+            tokio::time::sleep(CRAFT_WATCH_POLL).await;
+            if self.lost() {
+                break;
+            }
+            let units = craft_page::own_units(&self.inventory());
+            if craft_engine::after_click(recipe, &units) != Settled::Unclear {
+                break;
+            }
+            let other = open_window(bot).filter(|w| !craft_engine::is_page(recipe, &w.title));
+            if let Some(window) = other {
+                craft_engine::other_window(recipe, &window.title);
+            }
+            if clicked.elapsed() >= answer_time && ah_buy_pending(state) {
+                break;
+            }
+        }
+        VisitEnd::Clicked
+    }
+
+    /// The page, if it is what the client has open.
+    fn page(&self) -> Option<OpenWindow> {
+        open_window(&self.bot).filter(|w| craft_engine::is_page(&self.recipe, &w.title))
+    }
+
+    /// Read the page. `Err(None)`: it isn't open, or its items aren't there yet.
+    fn read(&self) -> std::result::Result<(OpenWindow, Page), Option<String>> {
+        let window = self.page().ok_or(None)?;
+        let filled = |slot: usize| window.slots.get(slot).is_some_and(|i| i.is_present());
+        if !filled(craft_page::RESULT_SLOT) || !filled(craft_page::BUTTON_SLOT) {
+            return Err(None);
+        }
+        let json = window_json("Crafting", window.id, &window.title, &window.slots);
+        let page = craft_engine::page_read(&self.recipe, &json).map_err(Some)?;
+        Ok((window, page))
+    }
+
+    /// The inventory right now, right in any open menu.
+    fn inventory(&self) -> String {
+        rebuild_cached_inventory_json(&self.bot, &self.state);
+        self.state.cached_inventory_json.read().clone().unwrap_or_default()
+    }
+
+    /// Whether the bot is no longer this visit's, or no longer in the game.
+    fn lost(&self) -> bool {
+        let now_state = *self.state.bot_state.read();
+        let now_generation = self.state.command_generation.load(Ordering::SeqCst);
+        !flow_owns_bot(now_state, BotState::Crafting, (now_generation, self.generation))
+            || self.state.disconnect_requested.load(Ordering::Acquire)
+            || open_menu_id(&self.bot).is_none()
+    }
+
+    /// Whether to end before the click. For an AH buy the page is closed right
+    /// here, if the client still has it open.
+    fn gives_way(&self) -> bool {
+        if self.lost() {
+            return true;
+        }
+        if !ah_buy_pending(&self.state) {
+            return false;
+        }
+        let tracked = self.state.handlers.current_window_id();
+        if let Some(id) = tracked.filter(|id| open_menu_id(&self.bot) == Some(i32::from(*id))) {
+            send_raw_close(&self.bot, id, &self.state.handlers);
+        }
+        true
+    }
+}
 
 /// Apply the vanilla chat-box rules to an outgoing command, logging when that
 /// changed it: the caller handed over text a real client cannot send, which
@@ -13479,6 +13777,28 @@ mod tests {
     }
 
     #[test]
+    fn a_stock_order_of_the_craft_engine_outlives_the_usual_time() {
+        use std::io::Write;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(bazaar_order_log_path());
+        writeln!(log.unwrap(), "{}|buy|devourer|213950", unix_now() - 3 * 3600).unwrap();
+        let cancel = || order_age_cancel_reason(Some((true, "Devourer".to_string())), 21_395.0, 10);
+        assert!(cancel().unwrap().contains("180 min old"));
+        crate::craft_engine::tests::run_stock_order();
+        assert_eq!(cancel(), None);
+    }
+
+    #[test]
+    fn a_sell_offer_of_a_part_stays_up() {
+        use std::io::Write;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(bazaar_order_log_path());
+        writeln!(log.unwrap(), "{}|sell|wither catalyst|19840000", unix_now() - 3 * 3600).unwrap();
+        let cancel = || order_age_cancel_reason(Some((false, "Wither Catalyst".to_string())), 1_984_000.0, 10);
+        assert!(cancel().unwrap().contains("180 min old"));
+        crate::craft_engine::tests::run_job(9);
+        assert_eq!(cancel(), None);
+    }
+
+    #[test]
     fn a_new_part_does_not_keep_an_older_sell_offer_up() {
         let item = "unit test two parts";
         log_bazaar_order_placed(false, item, 1_000_000.0);
@@ -13923,6 +14243,8 @@ mod tests {
     #[test]
     fn a_click_needs_its_window_open_in_the_client() {
         use azalea::entity::inventory::Inventory;
+        use azalea::registry::builtin::ItemKind;
+        use azalea_inventory::{components::CustomName, ItemStack};
         let mut world = bevy_ecs::world::World::new();
         let entity = world.spawn(Inventory::default()).id();
         let step = MenuStep {
@@ -13933,7 +14255,11 @@ mod tests {
             lore_needs: "",
             lore_forbids: &[],
         };
-        let why = |world: &bevy_ecs::world::World, id, step| click_refusal(world, entity, id, step);
+        let slots = |world: &bevy_ecs::world::World| world.get::<Inventory>(entity).unwrap().menu().slots();
+        let why = |world: &bevy_ecs::world::World, id, step: Option<&MenuStep>| {
+            let read = slots(world);
+            click_refusal(world, entity, id, step.map(|step| (step, read.as_slice())))
+        };
         assert_eq!(why(&world, 7, None).as_deref(), Some("no window is open"));
         assert!(why(&world, 0, Some(&step)).unwrap().contains("no menu is open"));
 
@@ -13950,6 +14276,25 @@ mod tests {
         assert!(why(&world, 8, Some(&other_menu)).unwrap().contains("is open, expected"));
         // The player's own inventory can't be clicked under an open menu.
         assert!(why(&world, 0, None).is_some());
+
+        // Nor does it go out when anything is not as it was read.
+        let stone = |count| ItemStack::new(ItemKind::Stone, count);
+        let button = stone(1).with_component::<CustomName>(CustomName { name: "Supercraft".into() });
+        let put = |world: &mut bevy_ecs::world::World, slot, item| {
+            let mut open = world.get_mut::<Inventory>(entity).unwrap();
+            std::mem::replace(open.menu_mut().slot_mut(slot).unwrap(), item)
+        };
+        put(&mut world, 32, button);
+        put(&mut world, 80, stone(14));
+        let read = slots(&world);
+        let refusal = |world: &bevy_ecs::world::World| click_refusal(world, entity, 8, Some((&step, &read)));
+        assert_eq!(refusal(&world), None);
+        for (slot, item) in [(10, stone(1)), (80, stone(13)), (81, stone(1))] {
+            let before = put(&mut world, slot, item);
+            assert!(refusal(&world).unwrap().contains("changed since it was read"), "slot {slot}");
+            put(&mut world, slot, before);
+        }
+        assert_eq!(refusal(&world), None);
     }
 
     #[test]
@@ -14005,7 +14350,7 @@ mod tests {
     }
 
     /// The click clock is one for the program: tests that use it take turns.
-    static ORDER_CLICK_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    pub(super) static ORDER_CLICK_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     #[test]
     fn manage_orders_yields_to_a_buy_only_at_a_settled_point_and_then_stops_clicking() {

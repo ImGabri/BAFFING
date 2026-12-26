@@ -41,6 +41,8 @@ pub const MAX_LOT_AGE_SECS: u64 = 14 * 24 * 3600;
 const RECENT_SALE_TTL: Duration = Duration::from_secs(30);
 /// Most sell claims kept waiting for a report.
 const RECENT_SALE_CAP: usize = 64;
+/// Crafts remembered, so that booking one again changes nothing.
+const MAX_CRAFTS: usize = 50;
 
 // ── Item keys ───────────────────────────────────────────────────────────────
 
@@ -191,6 +193,9 @@ struct ItemBook {
 pub struct Ledger {
     #[serde(default)]
     items: HashMap<String, ItemBook>,
+    /// The last crafts: job id and cost (src/craft_engine.rs).
+    #[serde(default)]
+    crafts: Vec<(u64, f64)>,
 }
 
 /// What a sale did to the book.
@@ -249,6 +254,42 @@ impl Ledger {
             units_with_cost: count - remaining,
             profit: (count > 0 && remaining == 0).then(|| coins - cost),
         }
+    }
+
+    /// Turn `parts` (name, units) into `result` at their FIFO cost, which is
+    /// returned. A result sold as an auction is None here and goes into the
+    /// auction ledger. The same `job` again changes nothing.
+    pub fn craft(
+        &mut self,
+        job: u64,
+        parts: &[(String, u64)],
+        result: Option<(&str, u64)>,
+        now: u64,
+    ) -> f64 {
+        if let Some((_, cost)) = self.crafts.iter().find(|(id, _)| *id == job) {
+            return *cost;
+        }
+        let cost = parts.iter().map(|(name, units)| self.sell(name, *units, 0.0).cost).sum();
+        if let Some((name, units)) = result {
+            self.buy(name, units, cost / units.max(1) as f64, now);
+        }
+        self.crafts.push((job, cost));
+        self.crafts.drain(..self.crafts.len().saturating_sub(MAX_CRAFTS));
+        cost
+    }
+
+    /// What the oldest `units` of this item cost; they stay in the book.
+    pub fn peek_cost(&self, item_name: &str, units: u64) -> f64 {
+        let mut left = units;
+        self.book(item_name)
+            .into_iter()
+            .flat_map(|b| &b.lots)
+            .map(|lot| {
+                let take = left.min(lot.count);
+                left -= take;
+                take as f64 * lot.price_each
+            })
+            .sum()
     }
 
     /// Drop lots bought more than [`MAX_LOT_AGE_SECS`] before `now`. Returns
@@ -425,6 +466,19 @@ pub fn record_buy_claim(item_name: &str, count: u64, price_each: f64) {
     save(&ledger);
 }
 
+/// Book a craft, see [`Ledger::craft`]. Returns what its parts cost.
+pub fn record_craft(job: u64, parts: &[(String, u64)], result: Option<(&str, u64)>) -> f64 {
+    let mut ledger = LEDGER.lock();
+    let cost = ledger.craft(job, parts, result, now_unix());
+    save(&ledger);
+    cost
+}
+
+/// The book as it is now.
+pub fn snapshot() -> Ledger {
+    LEDGER.lock().clone()
+}
+
 /// Record a sale (sell-offer claim or instasell) of `count` units that paid
 /// `coins` after tax. Returns the realised profit against the FIFO cost of
 /// those units, or None when the cost of some of them is unknown.
@@ -574,6 +628,31 @@ pub fn take_recent_sell_claim(item_name: &str, count: Option<u64>) -> Option<Sal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_craft_is_booked_once() {
+        let mut l = Ledger::default();
+        l.buy("Wither Catalyst", 10, 1_800_000.0, 1);
+        l.buy("Wither Catalyst", 10, 1_900_000.0, 2);
+        l.buy("Devourer", 10, 20_000.0, 1);
+        let parts = [("Wither Catalyst".to_string(), 14), ("Devourer".to_string(), 1)];
+        assert_eq!(l.peek_cost("Wither Catalyst", 14), 25_600_000.0);
+        assert_eq!(l.craft(7, &parts, None, 3), 25_620_000.0);
+        let held = |l: &Ledger| (l.held_units("Wither Catalyst"), l.held_units("Devourer"));
+        assert_eq!(held(&l), (6, 9));
+        // Repeated after a crash.
+        let mut l: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(l.craft(7, &parts, None, 4), 25_620_000.0);
+        assert_eq!(held(&l), (6, 9));
+        // A result for the bazaar enters at what its parts cost.
+        let parts = [("Devourer".to_string(), 4)];
+        assert_eq!(l.craft(8, &parts, Some(("Enchanted Hopper", 2)), 5), 80_000.0);
+        l.craft(8, &parts, Some(("Enchanted Hopper", 2)), 5);
+        assert_eq!((l.held_units("Enchanted Hopper"), l.avg_cost("Enchanted Hopper")), (2, Some(40_000.0)));
+        // Books of before the first craft.
+        let old: Ledger = serde_json::from_str(r#"{"items": {}}"#).unwrap();
+        assert!(old.crafts.is_empty());
+    }
 
     // Real lines from /root/baf/logs (colour-stripped, as logged by [HypixelChat]).
     const BUY_TUNGSTEN: &str =

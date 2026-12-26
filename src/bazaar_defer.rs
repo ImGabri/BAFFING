@@ -114,6 +114,7 @@ fn cut_off_buy(
         is_buy_order: true,
         is_sell: Some(false),
         own_pick: true,
+        craft_max: None,
     }
 }
 
@@ -128,6 +129,10 @@ pub fn hold_cut_off_buy(
     price_per_unit: f64,
     queued_at: Instant,
 ) {
+    // The craft engine orders its parts again by itself.
+    if crate::craft_engine::reserved(item_name, item_tag) {
+        return;
+    }
     info!(
         "[BazaarFlips] BUY {} x{} @ {:.1} gave way to an AH buy — trying again when the AH flip window is over",
         item_name.trim(),
@@ -202,6 +207,7 @@ mod tests {
             is_buy_order: buy,
             is_sell: None,
             own_pick: false,
+            craft_max: None,
         }
     }
 
@@ -246,6 +252,16 @@ mod tests {
         // Older than a minute: gone.
         b.hold(cut_off_buy("X-Large Storage", None, 2, 1.0), t0);
         assert_eq!(b.take_fresh(t0 + MAX_AGE).1, 1);
+    }
+
+    #[test]
+    fn a_cut_off_part_is_left_to_the_craft_engine() {
+        crate::craft_engine::tests::run_job(9);
+        let held = |name: &str| {
+            hold_cut_off_buy(name, None, 5, 1_839_004.2, Instant::now());
+            BUFFER.lock().take_fresh(Instant::now()).0.len()
+        };
+        assert_eq!([held("Wither Catalyst"), held("Glacite Jewel")], [0, 1]);
     }
 
     #[test]

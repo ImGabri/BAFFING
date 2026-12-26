@@ -392,6 +392,22 @@ pub struct Config {
     /// only 3-9% (+0.4 to +0.7M/h).
     #[serde(default = "default_bz_max_clicks_per_hour")]
     pub bazaar_max_clicks_per_hour: u64,
+    /// The craft engine (src/craft_engine.rs): "log" = only log what it would
+    /// craft and how that would have gone, "read" = open recipe pages too,
+    /// without a click, "one" = one real craft, then only read, "on" = buy parts,
+    /// craft and sell, "off" = nothing new, a job that runs is still finished.
+    #[serde(default = "default_craft_mode")]
+    pub craft_mode: String,
+    /// Most coins the parts of one craft may cost.
+    #[serde(default = "default_craft_max_job_coins")]
+    pub craft_max_job_coins: u64,
+    /// Most crafts within 24 hours.
+    #[serde(default = "default_craft_max_per_day")]
+    pub craft_max_per_day: u64,
+    /// Craft only these recipes (product ids of the results). They may bring
+    /// less than others, but never a loss. Empty = all of craft_recipes.json.
+    #[serde(default)]
+    pub craft_only: Vec<String>,
     /// How many buy orders of its own the bot puts up right before a rest break
     /// of 3 h or more and leaves open during it (src/bazaar_night.rs). Shorter
     /// breaks get none. 0 = off.
@@ -821,6 +837,15 @@ fn default_bz_own_picks() -> String {
 fn default_bz_max_clicks_per_hour() -> u64 {
     560
 }
+fn default_craft_mode() -> String {
+    "off".to_string()
+}
+fn default_craft_max_job_coins() -> u64 {
+    45_000_000
+}
+fn default_craft_max_per_day() -> u64 {
+    8
+}
 fn frikadellen_default_bz_skip_items() -> Vec<String> {
     crate::bazaar_gates::default_skip_items()
 }
@@ -942,6 +967,10 @@ impl Default for Config {
             bazaar_min_order_profit_busy: default_bz_min_order_profit_busy(),
             bazaar_own_picks: default_bz_own_picks(),
             bazaar_max_clicks_per_hour: default_bz_max_clicks_per_hour(),
+            craft_mode: default_craft_mode(),
+            craft_max_job_coins: default_craft_max_job_coins(),
+            craft_max_per_day: default_craft_max_per_day(),
+            craft_only: Vec::new(),
             bazaar_night_orders: 0,
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
@@ -1765,6 +1794,9 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.bazaar_own_picks, "log");
         assert_eq!(config.bazaar_max_clicks_per_hour, 560);
         assert_eq!(config.bazaar_night_orders, 0, "off unless asked for");
+        assert_eq!(config.craft_mode, "off");
+        assert_eq!((config.craft_max_job_coins, config.craft_max_per_day), (45_000_000, 8));
+        assert!(config.craft_only.is_empty());
         let config: Config = toml::from_str(
             "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4",
         )

@@ -237,6 +237,7 @@ impl BazaarFlipHandler {
             is_buy_order,
             is_sell: None,
             own_pick: false,
+            craft_max: None,
         })
     }
 
@@ -302,6 +303,7 @@ impl BazaarFlipHandler {
                 is_buy_order,
                 is_sell: None,
                 own_pick: false,
+                craft_max: None,
             }));
         }
 
@@ -348,6 +350,7 @@ impl BazaarFlipHandler {
             is_buy_order,
             is_sell: None,
             own_pick: false,
+            craft_max: None,
         }))
     }
 

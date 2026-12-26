@@ -2159,6 +2159,22 @@ pub async fn send_webhook_maintenance_over(ingame_name: &str, reason: &str, webh
     post_embed(webhook_url, payload).await;
 }
 
+/// Send a webhook when the craft engine needs the owner: a recipe page it can't
+/// read, a surprise, or a halt.
+pub async fn send_webhook_craft_alarm(ingame_name: &str, reason: &str, webhook_url: &str) {
+    let payload = serde_json::json!({
+        "embeds": [{
+            "title": "🔨 Craft Engine",
+            "description": reason,
+            "color": 0xe67e22u32,
+            "footer": {
+                "text": format!("BAF • {}", ingame_name)
+            }
+        }]
+    });
+    post_embed(webhook_url, payload).await;
+}
+
 /// Send a webhook when a friend's island refuses the bot's visit (guest visits
 /// disabled). The `visitfriend` option is ignored for the rest of the session
 /// and the bot flips on its own island instead.

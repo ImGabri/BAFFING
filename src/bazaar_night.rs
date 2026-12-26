@@ -869,6 +869,14 @@ fn free_order_slots(tracker: &BazaarOrderTracker) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn parts_kept_for_a_craft_are_not_bought_for_the_night() {
+        let may = || may_buy("WITHER_CATALYST", "Wither Catalyst", &Owned::default());
+        assert!(may());
+        crate::craft_engine::tests::run_job(9);
+        assert!(!may());
+    }
+
     /// `flow` = units an hour on both sides of the book.
     fn q(bid: f64, ask: f64, flow: f64) -> MarketQuote {
         MarketQuote {

@@ -22,7 +22,7 @@
 //! 1.1x that median go down to it. Backtest: +0.25M per listing over the
 //! lowest-BIN rule alone (backtest/profit3/sellprice.md).
 
-use once_cell::sync::Lazy;
+use once_cell::sync::{Lazy, OnceCell};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -69,12 +69,18 @@ async fn pace_within(max: Duration) -> bool {
     true
 }
 
-fn client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .user_agent("frikadellen-baf")
-        .build()
-        .ok()
+/// Built once: that takes some ms of a thread the buy path may need. Each
+/// request opens a connection of its own.
+fn client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceCell<reqwest::Client> = OnceCell::new();
+    let build = || {
+        reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .user_agent("frikadellen-baf")
+            .pool_max_idle_per_host(0)
+            .build()
+    };
+    CLIENT.get_or_try_init(build).ok()
 }
 
 /// Whether the item's lowest BIN is a fair reference for this exact item.
@@ -148,9 +154,10 @@ pub const MAX_LOSS_PERCENT: u64 = 5;
 pub const CRASH_PERCENT: u64 = 20;
 
 /// Lowest listing price that loses at most [`MAX_LOSS_PERCENT`] of
-/// `buy_price` after the listing fee and the claim tax.
-pub fn max_loss_floor(buy_price: u64) -> u64 {
-    proceeds_at_least(buy_price - buy_price * MAX_LOSS_PERCENT / 100)
+/// `buy_price` after the listing fee and the claim tax. `fees_paid` = earlier
+/// listings of it that count as well: crafted goods; 0 for bought flips.
+pub fn max_loss_floor(buy_price: u64, fees_paid: u64) -> u64 {
+    proceeds_at_least(buy_price - buy_price * MAX_LOSS_PERCENT / 100 + fees_paid)
 }
 
 /// From this price up a listing stays up [`LONG_LISTING_HOURS`].
@@ -191,12 +198,17 @@ pub fn crash_confirmed(buy_price: u64, lbin: Option<u64>) -> bool {
 
 /// Listing price under the user's loss cap: Coflnet's `price`, raised to
 /// [`max_loss_floor`], except when `lbin` (if known) shows the item crashed
-/// ([`crash_confirmed`]); then Coflnet's price as it is.
-pub fn unprofitable_flip_price(price: u64, buy_price: u64, lbin: Option<u64>) -> u64 {
+/// ([`crash_confirmed`], without `fees_paid`); then Coflnet's price as it is.
+pub fn unprofitable_flip_price(
+    price: u64,
+    buy_price: u64,
+    fees_paid: u64,
+    lbin: Option<u64>,
+) -> u64 {
     if crash_confirmed(buy_price, lbin) {
         price
     } else {
-        price.max(max_loss_floor(buy_price))
+        price.max(max_loss_floor(buy_price, fees_paid))
     }
 }
 
@@ -249,11 +261,11 @@ pub async fn new_item_lbin(tag: &str, ingame_name: &str, max_age_days: u64) -> O
     if !FIRST_SEEN.lock().contains_key(tag) {
         pace().await;
     }
-    let age = age_days(&client, tag).await?;
+    let age = age_days(client, tag).await?;
     if age > max_age_days as i64 {
         return None;
     }
-    Some((foreign_lbin(&client, tag, ingame_name).await?, age))
+    Some((foreign_lbin(client, tag, ingame_name).await?, age))
 }
 
 /// The lowest BIN of a single item of `tag` from other sellers, any age.
@@ -263,7 +275,7 @@ pub async fn lowest_bin(tag: &str, ingame_name: &str) -> Option<u64> {
         return None;
     }
     let client = client()?;
-    foreign_lbin(&client, tag, ingame_name).await
+    foreign_lbin(client, tag, ingame_name).await
 }
 
 async fn foreign_lbin(client: &reqwest::Client, tag: &str, ingame_name: &str) -> Option<u64> {
@@ -443,7 +455,7 @@ pub async fn comparable_lbin(
         return None;
     }
     let client = client()?;
-    let own = own_uuid(&client, ingame_name).await;
+    let own = own_uuid(client, ingame_name).await;
     let mut url = format!("{}/auctions/tag/{}/active/bin?Rarity={}", API, tag, rarity);
     if want.stars > 0 {
         url.push_str(&format!("&Stars={}", want.stars));
@@ -487,6 +499,8 @@ type Upgrades = BTreeMap<String, u32>;
 /// One sale from Coflnet's sold list of a tag.
 #[derive(Debug, Clone)]
 struct Sale {
+    /// See [`crate::ah_ledger::item_key`].
+    name: String,
     price: u64,
     /// Unix time it sold.
     end: i64,
@@ -654,6 +668,32 @@ fn own_item(inventory_json: &str, slot: u64) -> Option<(Option<String>, Upgrades
     Some((uuid, costly_upgrades(&flat, &enchantments)))
 }
 
+/// An auction's flat attributes and its costly upgrades. A sold list calls the
+/// `field` "flattenedNbt", the active BINs "flatNbt".
+fn row_attributes(
+    row: &serde_json::Value,
+    field: &str,
+) -> (serde_json::Map<String, serde_json::Value>, Upgrades) {
+    let attributes =
+        row.get(field).and_then(|n| n.as_object()).cloned().unwrap_or_default();
+    let enchantments: Vec<(String, u32)> = row
+        .get("enchantments")
+        .and_then(|e| e.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|e| {
+                    Some((
+                        e.get("type")?.as_str()?.to_string(),
+                        e.get("level")?.as_u64()? as u32,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let upgrades = costly_upgrades(&attributes, &enchantments);
+    (attributes, upgrades)
+}
+
 /// The single-item BIN sales since `since` (unix time) in a sold-list
 /// response. Rows that can't be read are left out.
 fn parse_sales(json: &serde_json::Value, since: i64) -> Vec<Sale> {
@@ -674,35 +714,19 @@ fn parse_sales(json: &serde_json::Value, since: i64) -> Vec<Sale> {
             if price == 0 || end < since {
                 return None;
             }
-            let attributes = row
-                .get("flattenedNbt")
-                .and_then(|n| n.as_object())
-                .cloned()
-                .unwrap_or_default();
-            let enchantments: Vec<(String, u32)> = row
-                .get("enchantments")
-                .and_then(|e| e.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|e| {
-                            Some((
-                                e.get("type")?.as_str()?.to_string(),
-                                e.get("level")?.as_u64()? as u32,
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let (attributes, upgrades) = row_attributes(row, "flattenedNbt");
+            let name = row.get("itemName")?.as_str()?;
             Some(Sale {
+                name: crate::ah_ledger::item_key(name),
                 price,
                 end,
                 rarity: row.get("tier")?.as_str()?.to_string(),
-                variant: Variant::of(row.get("itemName")?.as_str()?),
+                variant: Variant::of(name),
                 uuid: attributes
                     .get("uuid")
                     .and_then(|u| u.as_str())
                     .map(str::to_string),
-                upgrades: costly_upgrades(&attributes, &enchantments),
+                upgrades,
             })
         })
         .collect()
@@ -794,7 +818,7 @@ fn sold_median_price(
             under.max(undercut_price(l, COMPARABLE_UNDERCUT_PERCENT, 0).min(median + median / 10))
         });
         return match buy_price {
-            Some(buy) => unprofitable_flip_price(under, buy, lbin).min(coflnet_price),
+            Some(buy) => unprofitable_flip_price(under, buy, 0, lbin).min(coflnet_price),
             None => live,
         };
     }
@@ -807,12 +831,12 @@ fn sold_median_price(
     live.max(wanted)
 }
 
-/// The recent sales of `tag`, from the cache or with one request. `None` when
-/// that fails or takes too long.
-async fn recent_sales(tag: &str) -> Option<Arc<Vec<Sale>>> {
+/// The recent sales of `tag`, from the cache when they are under `max_age`
+/// old, else with one request. `None` when that fails or takes too long.
+async fn recent_sales(tag: &str, max_age: Duration) -> Option<Arc<Vec<Sale>>> {
     let cached = SALES.lock().get(tag).cloned();
     if let Some((at, sales)) = cached {
-        if at.elapsed() < SOLD_CACHE_TTL {
+        if at.elapsed() < max_age {
             return Some(sales);
         }
     }
@@ -855,7 +879,7 @@ async fn sold_median(
         return None;
     }
     let (own_uuid, ours) = own_item(inventory_json, *slot)?;
-    let Some(sales) = recent_sales(tag).await else {
+    let Some(sales) = recent_sales(tag, SOLD_CACHE_TTL).await else {
         tracing::warn!("[createAuction] {}: the recent sales of {} could not be read, price unchanged", item_name, tag);
         return None;
     };
@@ -932,18 +956,19 @@ pub async fn raise_to_market(
 pub async fn loss_capped_price(
     price: u64,
     buy_price: Option<u64>,
+    fees_paid: u64,
     comparable: Option<&(String, String)>,
     item_name: &str,
     ingame_name: &str,
 ) -> u64 {
-    let Some(buy_price) = buy_price.filter(|b| price < max_loss_floor(*b)) else {
+    let Some(buy_price) = buy_price.filter(|b| price < max_loss_floor(*b, fees_paid)) else {
         return price;
     };
     let lbin = match comparable {
         Some((tag, rarity)) => comparable_lbin(tag, item_name, rarity, ingame_name).await,
         None => None,
     };
-    let capped = unprofitable_flip_price(price, buy_price, lbin);
+    let capped = unprofitable_flip_price(price, buy_price, fees_paid, lbin);
     tracing::info!(
         "[createAuction] Loss cap: {} listed at {} instead of {} (bought {}, lowest comparable BIN {:?}{})",
         item_name,
@@ -956,6 +981,172 @@ pub async fn loss_capped_price(
     capped
 }
 
+// ── Prices for the craft engine (src/craft_engine.rs) ────────
+
+/// Newest plain sales that count.
+const PLAIN_SALES: usize = 50;
+/// Sales read this recently are not asked for again.
+const PLAIN_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// What plain copies of an item sold for, and what others ask for one now.
+/// Plain = the item's own name and rarity, no costly upgrade, a single piece.
+/// All 0 when none was sold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlainSales {
+    /// Of the newest [`PLAIN_SALES`] BIN sales within 72 h.
+    pub median: u64,
+    /// Their 10th percentile.
+    pub p10: u64,
+    /// None when nobody else offers one.
+    pub lowest_bin: Option<u64>,
+    /// The lower rate of those sales and of the last 24 h.
+    pub per_hour: f64,
+    pub last_24h: u32,
+}
+
+/// `bins` = the active BINs of the tag. A single BIN far under the usual sales
+/// is somebody's mistake and soon gone: then the next one counts.
+fn plain_sales_from(
+    sales: &[Sale],
+    bins: &serde_json::Value,
+    own_uuid: &str,
+    name: &str,
+    rarity: Option<&str>,
+    now: i64,
+) -> Option<PlainSales> {
+    let key = crate::ah_ledger::item_key(name);
+    let is_plain = |name: &str, tier: &str, upgrades: &Upgrades| {
+        name == key && rarity.is_none_or(|r| r.eq_ignore_ascii_case(tier)) && upgrades.is_empty()
+    };
+    let mut plain: Vec<&Sale> = sales
+        .iter()
+        .filter(|s| (now - SOLD_WINDOW_SECS..=now + 600).contains(&s.end))
+        .filter(|s| is_plain(&s.name, &s.rarity, &s.upgrades))
+        .collect();
+    plain.sort_by_key(|s| std::cmp::Reverse(s.end));
+    let last_24h = plain.iter().filter(|s| now - s.end < 86_400).count();
+    plain.truncate(PLAIN_SALES);
+    let Some(oldest) = plain.last() else { return Some(PlainSales::default()) };
+    let hours = (now - oldest.end).max(60) as f64 / 3600.0;
+    let mut prices: Vec<u64> = plain.iter().map(|s| s.price).collect();
+    prices.sort_unstable();
+    let p10 = prices[(prices.len() - 1) / 10];
+
+    let mut asked: Vec<u64> = bins
+        .as_array()?
+        .iter()
+        .filter(|b| {
+            let text = |key: &str| b.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            let upgrades = row_attributes(b, "flatNbt").1;
+            is_plain(&crate::ah_ledger::item_key(text("itemName")), text("tier"), &upgrades)
+        })
+        .filter_map(|b| lowest_foreign_bin(&serde_json::json!([b]), Some(own_uuid)))
+        .collect();
+    asked.sort_unstable();
+    let too_cheap = asked.iter().filter(|p| **p * 10 < p10 * 9).count();
+    Some(PlainSales {
+        median: median(&prices)?,
+        p10,
+        lowest_bin: asked.get(usize::from(too_cheap == 1)).copied(),
+        per_hour: (prices.len() as f64 / hours).min(last_24h as f64 / 24.0),
+        last_24h: last_24h as u32,
+    })
+}
+
+/// Wait until nobody is waiting for a turn: a listing goes before the craft
+/// engine, whose prices are never urgent.
+async fn after_the_others() {
+    loop {
+        let wait = NEXT_REQUEST.lock().saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The craft engine's turn.
+async fn engine_turn() {
+    after_the_others().await;
+    pace().await;
+}
+
+/// One request to Coflnet in this module's turn, `None` when it fails.
+async fn fetch(path: &str) -> Option<serde_json::Value> {
+    let client = client()?;
+    engine_turn().await;
+    let response = client.get(format!("{API}/{path}")).send().await.ok()?;
+    let body = response.error_for_status().ok()?.bytes().await.ok()?;
+    // Some answers are over 100 KB: not on a thread the buy path may need.
+    tokio::task::spawn_blocking(move || serde_json::from_slice(&body).ok()).await.ok()?
+}
+
+/// [`PlainSales`] of an item now, `None` on any failure.
+pub async fn plain_sales(
+    tag: &str,
+    name: &str,
+    rarity: Option<&str>,
+    ingame_name: &str,
+) -> Option<PlainSales> {
+    if !tag_is_comparable(tag) {
+        return None;
+    }
+    after_the_others().await;
+    let sales = recent_sales(tag, PLAIN_CACHE_TTL).await?;
+    // Without it our own listing would look like another seller's.
+    let own = own_uuid(client()?, ingame_name).await?;
+    let filter = rarity.map_or_else(String::new, |r| format!("?Rarity={r}"));
+    let bins = fetch(&format!("auctions/tag/{tag}/active/bin{filter}")).await?;
+    plain_sales_from(&sales, &bins, &own, name, rarity, chrono::Utc::now().timestamp())
+}
+
+fn day_low_from(hours: &serde_json::Value) -> Option<u64> {
+    let lows = hours.as_array()?.iter().rev().take(24);
+    median(&lows.filter_map(|h| Some(h.get("min")?.as_f64()? as u64)).collect::<Vec<_>>())
+}
+
+/// Median of the lowest BINs of the newest 24 hours with sales.
+pub async fn day_low(tag: &str) -> Option<u64> {
+    if !tag_is_comparable(tag) {
+        return None;
+    }
+    day_low_from(&fetch(&format!("item/price/{tag}/history/week")).await?)
+}
+
+fn offer_medians_from(rows: &serde_json::Value, now: i64) -> Option<(f64, f64)> {
+    let offers: Vec<(i64, f64)> = rows
+        .as_array()?
+        .iter()
+        .filter_map(|r| {
+            let at = r.get("timestamp")?.as_str()?.trim_end_matches('Z');
+            let at = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+            Some((at.and_utc().timestamp(), r.get("buy")?.as_f64().filter(|p| *p > 0.0)?))
+        })
+        .collect();
+    let median_of = |days: i64| {
+        let mut prices: Vec<f64> =
+            offers.iter().filter(|(at, _)| now - at <= days * 86_400).map(|(_, p)| *p).collect();
+        prices.sort_by(f64::total_cmp);
+        prices.get(prices.len() / 2).copied()
+    };
+    Some((median_of(1)?, median_of(7)?))
+}
+
+/// Median of a bazaar good's lowest sell offer over 24 h and over 7 days.
+pub async fn offer_medians(tag: &str) -> Option<(f64, f64)> {
+    if !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let rows = fetch(&format!("bazaar/{tag}/history/week")).await?;
+    offer_medians_from(&rows, chrono::Utc::now().timestamp())
+}
+
+/// Coflnet's price of every item, about 5% off: good for a first choice.
+pub async fn bulk_prices() -> Option<HashMap<String, u64>> {
+    let prices = fetch("prices/neu").await?;
+    Some(prices.as_object()?.iter().filter_map(|(tag, p)| Some((tag.clone(), p.as_f64()? as u64))).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,12 +1157,12 @@ mod tests {
         assert_eq!(listing_hours(39_999_999, 30_000_000, 48), 48);
         assert_eq!(listing_hours(LONG_LISTING_FROM, 0, 48), LONG_LISTING_HOURS);
         // Listed at the 5% loss floor: no cut left, so no new fee every 2 days.
-        let floor = max_loss_floor(20_000_000);
+        let floor = max_loss_floor(20_000_000, 0);
         assert_eq!(listing_hours(floor, floor, 48), LONG_LISTING_HOURS);
         assert_eq!(listing_hours(floor + 1, floor, 48), 48);
         // Crashed (the floor is lifted) or too cheap for it to pay.
         assert_eq!(listing_hours(floor - 1, floor, 48), 48);
-        let cheap = max_loss_floor(1_000_000);
+        let cheap = max_loss_floor(1_000_000, 0);
         assert_eq!(listing_hours(cheap, cheap, 48), 48);
         // A longer configured length is never shortened.
         assert_eq!(listing_hours(50_000_000, 0, 336), 336);
@@ -1002,21 +1193,21 @@ mod tests {
     #[test]
     fn unprofitable_flips_list_at_most_five_percent_under_cost_unless_crashed() {
         // 10M buy: keep >= 9.5M after the 2% fee and 1% tax.
-        let floor = max_loss_floor(10_000_000);
+        let floor = max_loss_floor(10_000_000, 0);
         let proceeds = floor - listing_fee(floor) - floor / 100;
         assert!((9_490_000..=9_510_000).contains(&proceeds), "{floor} -> {proceeds}");
         assert!(floor < break_even_price(10_000_000));
         // Coflnet says 8M: raised to the floor.
-        assert_eq!(unprofitable_flip_price(8_000_000, 10_000_000, None), floor);
-        assert_eq!(unprofitable_flip_price(8_000_000, 10_000_000, Some(9_000_000)), floor);
+        assert_eq!(unprofitable_flip_price(8_000_000, 10_000_000, 0, None), floor);
+        assert_eq!(unprofitable_flip_price(8_000_000, 10_000_000, 0, Some(9_000_000)), floor);
         // Coflnet above the floor: kept.
-        assert_eq!(unprofitable_flip_price(11_000_000, 10_000_000, None), 11_000_000);
+        assert_eq!(unprofitable_flip_price(11_000_000, 10_000_000, 0, None), 11_000_000);
         // Crashed (lowest BIN more than 20% under the buy): Coflnet's price.
         assert!(crashed(7_900_000, 10_000_000));
         assert!(!crashed(8_000_000, 10_000_000));
-        assert_eq!(unprofitable_flip_price(7_500_000, 10_000_000, Some(7_900_000)), 7_500_000);
+        assert_eq!(unprofitable_flip_price(7_500_000, 10_000_000, 0, Some(7_900_000)), 7_500_000);
         // Coflnet still values it higher: its price, not the lowest BIN's.
-        assert_eq!(unprofitable_flip_price(8_500_000, 10_000_000, Some(7_900_000)), 8_500_000);
+        assert_eq!(unprofitable_flip_price(8_500_000, 10_000_000, 0, Some(7_900_000)), 8_500_000);
     }
 
     #[test]
@@ -1227,7 +1418,7 @@ mod tests {
             22_540_000
         );
         // Coflnet 37.6M, bought at 26M: the 5% loss floor holds ...
-        let floor = max_loss_floor(26_000_000);
+        let floor = max_loss_floor(26_000_000, 0);
         assert!(floor > 25_000_000 && floor < 26_000_000, "{floor}");
         let price = |lbin| sold_median_price(37_600_000, 37_600_000, 23_000_000, true, Some(26_000_000), lbin);
         assert_eq!(price(None), floor);
@@ -1305,6 +1496,127 @@ mod tests {
         assert_eq!(get(Some(25_000_000)).map(|(_, n)| n), Some(4));
         assert_eq!(get(None).map(|(_, n)| n), Some(5));
         assert!(!clearly_better(&none, ours));
+    }
+
+    #[test]
+    fn the_web_client_is_built_once() {
+        assert!(std::ptr::eq(client().unwrap(), client().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_listing_goes_before_the_craft_engine() {
+        // The engine asks without a pause.
+        let engine = tokio::spawn(async {
+            loop {
+                engine_turn().await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A listing with three answers of 0.3 s: 2.5 s when nobody else asks.
+        let start = Instant::now();
+        for _ in 0..3 {
+            pace().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let took = start.elapsed();
+        engine.abort();
+        // It waits for one turn of the engine at most.
+        assert!(took < Duration::from_millis(4_300), "{took:?}");
+    }
+
+    /// Sales of a Catacombs Gobbler, one every 10 minutes, the newest first.
+    fn gobblers(prices: &[u64], now: i64) -> Vec<Sale> {
+        let sale = |(i, price): (usize, &u64)| Sale {
+            name: crate::ah_ledger::item_key("Catacombs Gobbler"),
+            price: *price,
+            end: now - 600 * i as i64,
+            rarity: "EPIC".to_string(),
+            variant: Variant::of("Catacombs Gobbler"),
+            uuid: None,
+            upgrades: Upgrades::new(),
+        };
+        prices.iter().enumerate().map(sale).collect()
+    }
+
+    fn plain(sales: &[Sale], bins: serde_json::Value, now: i64) -> Option<PlainSales> {
+        plain_sales_from(sales, &bins, "own", "Catacombs Gobbler", Some("EPIC"), now)
+    }
+
+    #[test]
+    fn plain_sales_only() {
+        let now = unix("2026-12-26T02:00:00");
+        let mut sales = gobblers(&[31_000_000; 11], now);
+        let odd = |change: &dyn Fn(&mut Sale)| {
+            let mut sale = sales[0].clone();
+            sale.price = 60_000_000;
+            change(&mut sale);
+            sale
+        };
+        let others = [
+            odd(&|s| s.rarity = "LEGENDARY".to_string()),
+            odd(&|s| s.name = "strong catacombs gobbler".to_string()),
+            odd(&|s| s.upgrades = [("ultimate_chimera".to_string(), 5)].into()),
+            odd(&|s| s.end = now - SOLD_WINDOW_SECS - 1),
+        ];
+        sales.extend(others);
+        let bins = serde_json::json!([
+            {"startingBid": 20_000_000, "tier": "EPIC", "itemName": "Catacombs Gobbler", "auctioneerId": "own"},
+            {"startingBid": 21_000_000, "tier": "LEGENDARY", "itemName": "Catacombs Gobbler", "auctioneerId": "a"},
+            {"startingBid": 22_000_000, "tier": "EPIC", "itemName": "Catacombs Gobbler", "auctioneerId": "a", "count": 2},
+            {"startingBid": 23_000_000, "tier": "EPIC", "itemName": "Catacombs Gobbler", "auctioneerId": "a",
+             "flatNbt": {"rarity_upgrades": "1"}},
+            {"startingBid": 31_540_000, "tier": "EPIC", "itemName": "Catacombs Gobbler", "auctioneerId": "b"}
+        ]);
+        let p = plain(&sales, bins, now).unwrap();
+        assert_eq!((p.median, p.p10, p.lowest_bin, p.last_24h), (31_000_000, 31_000_000, Some(31_540_000), 11));
+        // 11 in the last 100 minutes, but no more in the whole day.
+        assert!((p.per_hour - 11.0 / 24.0).abs() < 1e-9, "{}", p.per_hour);
+        // Many sales a day: the newest 50 set the pace when it slows down.
+        let mut slow = gobblers(&[31_000_000; 60], now);
+        slow.iter_mut().for_each(|s| s.end -= 3 * 3600);
+        let p = plain(&slow, serde_json::json!([]), now).unwrap();
+        assert_eq!((p.lowest_bin, p.last_24h), (None, 60));
+        assert!((p.per_hour - 2.5).abs() < 1e-9, "{}", p.per_hour);
+        // None sold is an answer: only a failed request is asked for again soon.
+        assert_eq!(plain(&[], serde_json::json!([]), now), Some(PlainSales::default()));
+        assert_eq!(plain(&sales, serde_json::json!({"error": "x"}), now), None);
+    }
+
+    #[test]
+    fn lone_cheap_bin_is_skipped() {
+        let now = unix("2026-12-26T02:00:00");
+        let sales = gobblers(&[30_000_000, 31_000_000, 32_000_000], now);
+        let lowest = |prices: &[u64]| {
+            let bin = |p: &u64| serde_json::json!({"startingBid": p, "tier": "EPIC", "itemName": "Catacombs Gobbler"});
+            plain(&sales, prices.iter().map(bin).collect(), now).unwrap().lowest_bin
+        };
+        assert_eq!(lowest(&[26_900_000, 31_000_000]), Some(31_000_000));
+        assert_eq!(lowest(&[31_000_000, 27_000_000]), Some(27_000_000), "90% of the 10th percentile");
+        assert_eq!(lowest(&[25_000_000, 26_000_000, 31_000_000]), Some(25_000_000), "the market fell");
+        assert_eq!(lowest(&[25_000_000]), None);
+    }
+
+    #[test]
+    fn history_of_a_day_and_a_week() {
+        // The newest 24 rows count, those without sales left out.
+        let hour = |min: u64| serde_json::json!({"min": min, "max": 9, "time": "x"});
+        let mut hours: Vec<serde_json::Value> = vec![hour(90_000_000); 100];
+        hours.extend((1..=24).map(|i| hour(i * 1_000_000)));
+        assert_eq!(day_low_from(&hours.into()), Some(13_000_000));
+        assert_eq!(day_low_from(&serde_json::json!([])), None);
+        let now = unix("2026-12-26T02:00:00");
+        let row = |time: &str, buy: f64| serde_json::json!({"timestamp": time, "buy": buy, "sell": 1.0});
+        let rows = serde_json::json!([
+            row("2026-12-26T00:00:00.000Z", 30.0),
+            row("2026-12-25T12:00:00", 28.0),
+            row("2026-12-25T02:00:00Z", 26.0),
+            row("2026-12-24T00:00:00Z", 10.0),
+            row("2026-12-23T00:00:00Z", 11.0),
+            row("2026-12-22T00:00:00Z", 0.0),
+            row("2026-12-01T00:00:00Z", 99.0)
+        ]);
+        assert_eq!(offer_medians_from(&rows, now), Some((28.0, 26.0)));
+        assert_eq!(offer_medians_from(&rows, now + 3 * 86_400), None, "nothing of today");
     }
 
     #[test]
