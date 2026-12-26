@@ -244,8 +244,13 @@ pub fn paced_max_break_secs(
 /// minimum, and nearly every nap lasted exactly the minimum (73% in a
 /// simulation of the live settings). Such naps are drawn from ±30% around the
 /// minimum instead (14–26 min for 20): the same offline time on average.
-pub fn draw_nap_secs(min_break: u64, max_nap: u64) -> u64 {
-    if max_nap <= min_break * 135 / 100 {
+///
+/// With `median` > 0 (`stealth_nap_median_minutes`) naps are as uneven as a
+/// person's: mostly short, now and then an hour. The night evens out the day.
+pub fn draw_nap_secs(min_break: u64, max_nap: u64, median: u64) -> u64 {
+    if median > 0 {
+        lognormal_clamped(median as f64, 0.65, 5.0 * 60.0, 75.0 * 60.0).round() as u64
+    } else if max_nap <= min_break * 135 / 100 {
         sample_range(min_break * 7 / 10, min_break * 13 / 10)
     } else {
         sample_range(min_break, max_nap)
@@ -956,7 +961,7 @@ mod tests {
     #[test]
     fn tight_naps_vary_around_the_minimum() {
         let min = 20 * 60;
-        let naps: Vec<u64> = (0..4000).map(|_| draw_nap_secs(min, min)).collect();
+        let naps: Vec<u64> = (0..4000).map(|_| draw_nap_secs(min, min, 0)).collect();
         assert!(naps.iter().all(|n| (14 * 60..=26 * 60).contains(n)));
         let mean = naps.iter().sum::<u64>() as f64 / naps.len() as f64;
         assert!((mean - min as f64).abs() < 20.0, "mean {mean}");
@@ -964,8 +969,18 @@ mod tests {
         assert!(exact < naps.len() / 4, "{exact} naps of 20 min");
         // With room above the minimum nothing changes.
         for _ in 0..500 {
-            assert!((min..=3600).contains(&draw_nap_secs(min, 3600)));
+            assert!((min..=3600).contains(&draw_nap_secs(min, 3600, 0)));
         }
+    }
+
+    #[test]
+    fn mixed_naps_are_mostly_short_and_sometimes_long() {
+        let mut naps: Vec<u64> = (0..4000).map(|_| draw_nap_secs(1200, 1200, 14 * 60)).collect();
+        naps.sort_unstable();
+        assert!(naps[0] >= 5 * 60 && naps[3999] <= 75 * 60);
+        assert!((13 * 60..=15 * 60).contains(&naps[2000]), "median {}", naps[2000]);
+        let long = naps.iter().filter(|n| **n > 30 * 60).count();
+        assert!((280..=680).contains(&long), "{long} of 4000 over 30 min");
     }
 
     #[test]
@@ -1192,8 +1207,8 @@ mod tests {
     /// Run the scheduler's span/break loop (same calls, same order as main.rs)
     /// over `days` simulated days and return each day's (wake-up unix, online
     /// seconds).
-    fn simulate(name: &str, start_unix: u64, days: usize) -> Vec<(u64, u64)> {
-        let path = temp_path(&format!("sim-{name}"));
+    fn simulate(name: &str, start_unix: u64, days: usize, nap_median: u64) -> Vec<(u64, u64)> {
+        let path = temp_path(&format!("sim-{name}-{nap_median}"));
         let _ = std::fs::remove_file(&path);
         let (min_s, max_s, min_b, max_b) = (60 * 60, 300 * 60, 30 * 60, 180 * 60);
         // The live setting: 660 min, drawn to 10-12 h a day.
@@ -1224,7 +1239,7 @@ mod tests {
                     day.remaining_secs(),
                     (min_s + max_s) / 2,
                 );
-                let short = draw_nap_secs(min_b, hi);
+                let short = draw_nap_secs(min_b, hi, nap_median);
                 let remaining = day.remaining_secs();
                 match plan_break(now, night, day.day_is_over(min_s), short, min_s, min_b, remaining) {
                     BreakPlan::Short(secs) => now += secs,
@@ -1251,9 +1266,9 @@ mod tests {
 
     #[test]
     fn simulated_days_last_24h_and_wake_at_the_same_clock_time() {
-        for name in NAMES {
+        for (name, nap_median) in NAMES.iter().flat_map(|n| [(*n, 0), (*n, 14 * 60)]) {
             // Start 2026-12-19 14:30 UTC, the live break's end.
-            let days = simulate(name, 1_797_690_590, 22);
+            let days = simulate(name, 1_797_690_590, 22, nap_median);
             // Skip the first (partial) day.
             let wakes: Vec<u64> = days[1..].iter().map(|d| d.0).collect();
             let base = night_base_secs(name);

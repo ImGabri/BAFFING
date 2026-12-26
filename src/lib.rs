@@ -4,6 +4,7 @@
 //! Rust port of the original TypeScript implementation using the Azalea framework.
 
 pub mod ah_claims;
+pub mod ah_hold;
 pub mod ah_ledger;
 pub mod ah_slot_swap;
 pub mod auction_ownership;

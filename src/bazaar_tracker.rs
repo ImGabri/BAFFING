@@ -403,7 +403,10 @@ impl BazaarOrderTracker {
     ///
     /// Duplicate same-item orders are handled by counting occurrences: if the
     /// in-game window shows 2 "Coal" buy orders, at most 2 tracked "Coal" buy
-    /// orders are kept.
+    /// orders are kept. A kept one whose price the window doesn't show takes over
+    /// amount and price of one that is not tracked: a cancel removes the oldest
+    /// order of an item here, which may be another one than in the game. The
+    /// window's amounts count for all of them.
     ///
     /// Returns the number of stale tracker entries removed.
     pub fn reconcile_with_ingame(&self, ingame_orders: &[(String, bool, u64, f64)]) -> usize {
@@ -440,7 +443,7 @@ impl BazaarOrderTracker {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut added = 0usize;
+        let (mut added, mut corrected) = (0usize, 0usize);
 
         // Prune expired cancel suppressions, then snapshot the still-active set
         // so we don't re-add orders the user just cancelled (the in-game snapshot
@@ -468,9 +471,34 @@ impl BazaarOrderTracker {
             if suppressed.contains(key) {
                 continue;
             }
-            let tracked = kept_counts.get(key).copied().unwrap_or(0);
             let needed = data_entries.len();
-            for &(amount, price) in data_entries.iter().skip(tracked) {
+            let mut untracked = data_entries.clone();
+            let mut wrong: Vec<&mut TrackedBazaarOrder> = Vec::new();
+            for o in orders.iter_mut().filter(|o| {
+                o.is_buy_order == key.1 && normalize_for_match(&o.item_name) == key.0
+            }) {
+                match untracked.iter().position(|(_, p)| (p - o.price_per_unit).abs() < 0.15) {
+                    // A sell offer covers everything in the inventory, often more
+                    // than was asked for.
+                    Some(i) => match untracked.remove(i).0 {
+                        0 => {} // the window's amount line could not be read
+                        amount => {
+                            corrected += usize::from(o.amount != amount);
+                            o.amount = amount;
+                        }
+                    },
+                    None => wrong.push(o),
+                }
+            }
+            for o in wrong {
+                let (amount, price) = untracked.remove(0);
+                // 0 = the window's price line could not be read.
+                if price > 0.0 {
+                    corrected += usize::from(o.price_per_unit != price);
+                    (o.amount, o.price_per_unit) = (amount, price);
+                }
+            }
+            for (amount, price) in untracked {
                 // Use title case for the item name from the first matching ingame order
                 let display_name = ingame_orders
                     .iter()
@@ -491,11 +519,11 @@ impl BazaarOrderTracker {
         }
 
         drop(orders);
-        if removed > 0 || added > 0 {
-            if added > 0 {
+        if removed > 0 || added > 0 || corrected > 0 {
+            if added > 0 || corrected > 0 {
                 debug!(
-                    "[BazaarTracker] Added {} in-game orders not previously tracked",
-                    added
+                    "[BazaarTracker] {} in-game orders not tracked yet, {} with another price or amount",
+                    added, corrected
                 );
             }
             self.save_orders_to_disk();
@@ -1173,6 +1201,37 @@ mod tests {
         let removed = tracker.reconcile_with_ingame(&ingame);
         assert_eq!(removed, 0);
         assert_eq!(tracker.get_orders().len(), 3);
+    }
+
+    #[test]
+    fn reconcile_corrects_the_price_when_the_wrong_order_of_an_item_was_removed() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        for price in [800_000.1, 801_000.1] {
+            tracker.add_order("Swarm I".into(), 150, price, true);
+        }
+        // The game cancelled the second one, the tracker forgot the first.
+        tracker.remove_order("Swarm I", true);
+        tracker.add_order("Swarm I".into(), 120, 802_000.1, true);
+        let ingame = [("Swarm I".to_string(), true, 150, 800_000.1), ("Swarm I".to_string(), true, 120, 802_000.1)];
+        assert_eq!(tracker.reconcile_with_ingame(&ingame), 0);
+        let mut shown: Vec<(u64, f64)> =
+            tracker.get_orders().iter().map(|o| (o.amount, o.price_per_unit)).collect();
+        shown.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(shown, [(150, 800_000.1), (120, 802_000.1)]);
+        // A price line that could not be read changes nothing.
+        tracker.reconcile_with_ingame(&[("Swarm I".to_string(), true, 0, 0.0), ("Swarm I".to_string(), true, 0, 0.0)]);
+        assert_eq!(tracker.get_orders().iter().filter(|o| o.price_per_unit > 1.0).count(), 2);
+    }
+
+    #[test]
+    fn reconcile_corrects_the_amount_of_a_sell_offer() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        tracker.add_order("Fuming Potato Book".into(), 13, 1_377_611.3, false);
+        let shown = |amount| [("Fuming Potato Book".to_string(), false, amount, 1_377_611.3)];
+        tracker.reconcile_with_ingame(&shown(126));
+        assert_eq!(tracker.get_orders()[0].amount, 126);
+        tracker.reconcile_with_ingame(&shown(0));
+        assert_eq!(tracker.get_orders()[0].amount, 126, "an unreadable line changes nothing");
     }
 
     #[test]

@@ -2268,6 +2268,8 @@ const CONFIG_SCHEMA = [
     {key:'stealth_min_break_minutes', group:'stealth', type:'number', label:'Min offline gap (minutes)', min:1,
      help:'On a tight day the gaps vary around this value by up to 30%, so they are not all exactly this long.'},
     {key:'stealth_max_break_minutes', group:'stealth', type:'number', label:'Max offline gap (minutes)', min:1},
+    {key:'stealth_nap_median_minutes', group:'stealth', type:'number', label:'Uneven offline gaps, median (minutes)', min:0,
+     help:'0 = off. 14 gives gaps of 5 to 75 minutes, mostly short, like a person; the two limits above are then ignored.'},
     {key:'stealth_daily_online_minutes', group:'stealth', type:'number', label:'Daily online budget (minutes)', min:0,
      help:'0 = no cap. Once the budget is used the bot logs off until its fixed nightly window ends; the real allowance is redrawn every day, ±9% (660 = 10–12 h).'},
 

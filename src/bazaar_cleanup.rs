@@ -88,9 +88,32 @@ pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
 pub static PRE_BREAK: AtomicBool = AtomicBool::new(false);
 /// Cancels Hypixel confirmed in chat ("[Bazaar] Cancelled! ...") so far.
 pub static CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
-/// Those of them that were buy orders. A late line of a sell offer must not
-/// count as the cancel of a buy order: another one would go up next to it.
-pub static BUY_CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
+/// The coins of the last cancelled buy orders, newest last. They tell which order
+/// it was: the late line of another one must not count, or a new order would go
+/// up next to the one that is still there.
+static BUY_REFUNDS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+
+/// "[Bazaar] Cancelled! Refunded 31,800,007 coins from cancelling Buy Order!"
+pub fn note_buy_refund(line: &str) {
+    let coins = line
+        .split_once("Refunded ")
+        .and_then(|(_, rest)| rest.split_once(" coins from cancelling Buy Order"))
+        .and_then(|(coins, _)| coins.replace(',', "").parse::<f64>().ok());
+    if let Some(coins) = coins {
+        let mut refunds = BUY_REFUNDS.lock();
+        if refunds.len() >= 32 {
+            refunds.remove(0);
+        }
+        refunds.push(coins);
+    }
+}
+
+/// Whether the coins are the open rest of an order at this price: whole units,
+/// to the coin (all 740 real cancels of December that could be checked).
+fn refund_is_of(coins: f64, price: f64) -> bool {
+    let units = (coins / price).round();
+    price > 0.0 && units >= 1.0 && (units * price - coins).abs() <= 1.5
+}
 
 /// Whether order management goes on during the AH flip window: the login
 /// cleanup and the pre-break pass do.
@@ -1122,8 +1145,8 @@ pub(crate) async fn cancel_order(
     price: f64,
     timeout: Duration,
 ) -> bool {
-    let confirmed = if is_buy { &BUY_CANCELS_CONFIRMED } else { &CANCELS_CONFIRMED };
-    let before = confirmed.load(Ordering::SeqCst);
+    let before = CANCELS_CONFIRMED.load(Ordering::SeqCst);
+    BUY_REFUNDS.lock().clear();
     run_cmd_or_drop(
         queue,
         CommandType::ManageOrders {
@@ -1137,7 +1160,12 @@ pub(crate) async fn cancel_order(
         timeout,
     )
     .await;
-    confirmed.load(Ordering::SeqCst) != before
+    if is_buy {
+        // 0 = the window's price line could not be read.
+        BUY_REFUNDS.lock().iter().any(|coins| price <= 0.0 || refund_is_of(*coins, price))
+    } else {
+        CANCELS_CONFIRMED.load(Ordering::SeqCst) != before
+    }
 }
 
 /// Open the orders window (collect-only pass) and wait for its snapshot.
@@ -1441,6 +1469,18 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refund_tells_which_buy_order_was_cancelled() {
+        // Real lines of 12-26: 24 x 1,325,000.3.
+        assert!(refund_is_of(31_800_007.0, 1_325_000.3));
+        assert!(!refund_is_of(12_539_889.0, 1_325_000.3));
+        assert!(!refund_is_of(31_800_007.0, 1_325_000.4 + 0.1));
+        assert!(!refund_is_of(0.0, 1_325_000.3) && !refund_is_of(5.0, 0.0));
+        note_buy_refund("[Bazaar] Cancelled! Refunded 28x Coal from cancelling Sell Offer!");
+        note_buy_refund("[Bazaar] Cancelled! Refunded 98,765,432 coins from cancelling Buy Order!");
+        assert!(BUY_REFUNDS.lock().contains(&98_765_432.0));
+    }
 
     #[test]
     fn search_hits_must_name_the_same_book() {

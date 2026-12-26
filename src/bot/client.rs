@@ -3666,9 +3666,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             if clean_message.starts_with("[Bazaar] Cancelled!") {
                 ORDER_CANCELLED_AT_MS.store(mono_ms().max(1), Ordering::SeqCst);
                 crate::bazaar_cleanup::CANCELS_CONFIRMED.fetch_add(1, Ordering::SeqCst);
-                if clean_message.contains("cancelling Buy Order") {
-                    crate::bazaar_cleanup::BUY_CANCELS_CONFIRMED.fetch_add(1, Ordering::SeqCst);
-                }
+                crate::bazaar_cleanup::note_buy_refund(&clean_message);
             }
             crate::bazaar_night::note_chat(&clean_message);
 

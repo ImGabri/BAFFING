@@ -152,6 +152,8 @@ With `bazaar_instasell_leftovers = true`, stacks above the cap are instasold wit
 
 In a replay of 13 December nights 4 orders made about 8M a night and 8 orders about 14M; about half of the orders filled at all. About one night in 25 lost coins, 10M at worst. No real night has confirmed that yet, so start with 4. Log lines start with `[BzNight]`.
 
+**Auction items kept until a set time** (`src/ah_hold.rs`, `ah_hold.json` next to the program, no file = off). For items that get dearer at a known time, such as level 100 Bat pets before a Spooky Festival: `[{"tag": "PET_BAT", "until": "2026-12-28T21:30:00Z"}]`. Until then the bot ignores Coflnet's requests to list them. Listing by hand in the web panel still works. The file is read again when it changes.
+
 **Goods bought now and sold later** (`src/bazaar_stock.rs`, `bazaar_stock.json` next to the program, no file = off). For goods that get dearer at a known time, such as dungeon loot after the start of the mayor Aatrox. The file is read again whenever it changes, no restart needed:
 
 ```json
@@ -577,6 +579,7 @@ The bot rewrites the file only when a setting changes (that drops comments). A s
 | `stealth_max_session_minutes` | integer | `300` | Maximum online span in minutes |
 | `stealth_min_break_minutes` | integer | `30` | Minimum offline gap in minutes. When the day is so tight that every gap would be this short, gaps vary ±30% around it instead |
 | `stealth_max_break_minutes` | integer | `180` | Maximum offline gap in minutes |
+| `stealth_nap_median_minutes` | integer | `0` | Median offline gap in minutes, for gaps as uneven as a person's: 5 to 75 minutes, mostly short (14 gives an average of about 17). `0` = the two limits above decide. Needs a daily cap (`stealth_daily_online_minutes`) |
 | `stealth_daily_online_minutes` | integer | `600` | Online allowance per day before logging off for the night (`0` = no cap) |
 
 ### Proxy

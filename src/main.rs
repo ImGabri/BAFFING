@@ -5217,6 +5217,23 @@ async fn main() -> Result<()> {
                                             Some(h) => (Some(h.slot as u64), h.count == 1),
                                             None => (None, false),
                                         };
+                                    // Bought to be sold at a better time (ah_hold.json).
+                                    // Coflnet asks again about every 20 s.
+                                    let own_tag = own_slot.zip(inventory_json.as_deref()).and_then(
+                                        |(slot, inv)| frikadellen_baf::ah_hold::tag_at(inv, slot),
+                                    );
+                                    if let Some(until) = own_tag
+                                        .as_deref()
+                                        .and_then(frikadellen_baf::ah_hold::held_until)
+                                    {
+                                        info!(
+                                            "[AhHold] Not listing \"{}\" at {} before {}",
+                                            item_name,
+                                            price,
+                                            until.format("%m-%d %H:%M")
+                                        );
+                                        continue;
+                                    }
                                     // (buy price, target) for the price floors: only for
                                     // a single item, Coflnet's price is per item.
                                     let unit_buy = single
@@ -8055,6 +8072,7 @@ async fn main() -> Result<()> {
             let max_break = config.humanization_max_break_minutes.max(min_break + 1);
             (min_interval, max_interval, min_break, max_break)
         };
+        let nap_median = config.stealth_nap_median_minutes;
         if stealth {
             info!(
                 "[Stealth] Session pacing: {}-{}m online, {}-{}m offline, daily budget {}m ±9%{}",
@@ -8199,7 +8217,11 @@ async fn main() -> Result<()> {
                             guard.remaining_secs(),
                             (min_interval + max_interval) * 30,
                         );
-                        let nap = frikadellen_baf::stealth::draw_nap_secs(min_break * 60, max_nap);
+                        let nap = frikadellen_baf::stealth::draw_nap_secs(
+                            min_break * 60,
+                            max_nap,
+                            nap_median * 60,
+                        );
                         let plan = frikadellen_baf::stealth::plan_break(
                             now,
                             night,
