@@ -125,6 +125,26 @@ pub fn fill_chance(instasells_per_hour: f64, amount: u64) -> f64 {
     0.55 * p * p
 }
 
+/// What an order looks like when it is placed, for the log: expected profit,
+/// chance to fill, net margins. Empty without an offer to undercut. An order
+/// that is tried again after an AH buy logs it again.
+pub fn outlook(q: MarketQuote, median_spread: Option<f64>, price: f64, amount: u64, tax_percent: f64) -> String {
+    if q.best_ask <= 0.1 || price <= 0.0 {
+        return String::new();
+    }
+    // As in the buy gate: from this order's own price, which may be over the
+    // top bid.
+    let now = (q.best_ask - 0.1) * (1.0 - tax_percent / 100.0) / price - 1.0;
+    let median = median_spread.map(|m| net_margin(m, tax_percent));
+    format!(
+        ": expected {:+.0}k at {:.0}% fill, net margin {:.1}% now, {} in 24 h",
+        expected_profit(price, amount, now, median) / 1e3,
+        fill_chance(q.instasells_per_hour(), amount) * 100.0,
+        now * 100.0,
+        median.map_or_else(|| "?".to_string(), |m| format!("{:.1}%", m * 100.0)),
+    )
+}
+
 /// What the live gates and the rule say to a product, None when it is not
 /// bought. The product needs a day's median margin (at least an hour of
 /// history): without it one wide minute would win.
@@ -670,6 +690,16 @@ mod tests {
         let r = recommendation(&paper(3).pick, "Legion V".into());
         assert!(r.effective_is_buy_order() && r.own_pick);
         assert_eq!((r.item_name.as_str(), r.item_tag.as_deref(), r.amount), ("Legion V", Some("X"), 3));
+    }
+
+    #[test]
+    fn the_outlook_names_profit_fill_and_margins() {
+        // Bought at 1,000, 1,100 asked: 8.8% after 1.125% tax.
+        let q = q(1_000.0, 1_100.0, 168_000.0, 168_000.0);
+        let line = outlook(q, Some(1.05), 1_000.0, 100, 1.125);
+        assert!(line.starts_with(": expected +4k at "), "{line}");
+        assert!(line.contains("net margin 8.8% now, 3.8% in 24 h"), "{line}");
+        assert!(outlook(q, None, 1_000.0, 100, 1.125).ends_with("? in 24 h"));
     }
 
     #[test]

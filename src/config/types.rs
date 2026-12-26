@@ -404,6 +404,12 @@ pub struct Config {
     #[serde(default = "default_max_items_in_inventory")]
     pub max_items_in_inventory: u64,
 
+    /// Never buy an auction that costs more than this many coins; 0 = no
+    /// limit. Coflnet's own `maxCost` does not hold for flips that match one of
+    /// its whitelist entries (with 1.1B set there, it sent a 1.8B drill).
+    #[serde(default)]
+    pub max_auction_price: u64,
+
     #[serde(default)]
     pub auto_cookie: u64,
 
@@ -917,6 +923,7 @@ impl Default for Config {
             bazaar_own_picks: default_bz_own_picks(),
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
+            max_auction_price: 0,
             auto_cookie: 0,
             auto_cookie_prompted: false,
             use_cofl_chat: true,

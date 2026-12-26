@@ -387,6 +387,17 @@ impl CommandQueue {
             .any(|c| matches!(c.command_type, CommandType::ClaimSoldItem))
     }
 
+    /// Whether a bazaar buy order for this item is queued or being placed.
+    pub fn has_bazaar_buy(&self, item_name: &str) -> bool {
+        let key = crate::bazaar_ledger::item_key(item_name);
+        let same = |c: &QueuedCommand| {
+            matches!(&c.command_type, CommandType::BazaarBuyOrder { item_name, .. }
+                if crate::bazaar_ledger::item_key(item_name) == key)
+        };
+        let running = self.current_command.read().as_ref().is_some_and(same);
+        running || self.queue.read().iter().any(same)
+    }
+
     /// Check if queue is empty
     pub fn is_empty(&self) -> bool {
         self.queue.read().is_empty() && self.current_command.read().is_none()
@@ -549,6 +560,17 @@ mod tests {
                 other => other.display_name().to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_bazaar_buy_is_known_by_its_item_until_it_is_done() {
+        let q = CommandQueue::new();
+        q.enqueue(dummy_bazaar_buy(), CommandPriority::Normal, false);
+        assert!(q.has_bazaar_buy("§fcoal") && !q.has_bazaar_buy("Coal Block"));
+        q.start_current().expect("queued");
+        assert!(q.has_bazaar_buy("Coal"), "still while it runs");
+        q.complete_current();
+        assert!(!q.has_bazaar_buy("Coal"));
     }
 
     #[test]

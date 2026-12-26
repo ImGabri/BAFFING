@@ -454,12 +454,19 @@ fn gate_bazaar_buy(
     let cfg = cfg.for_free_slots(limit.saturating_sub(tracker.order_count()));
     match decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, &cfg) {
         BuyDecision::Buy { price_per_unit, amount: a } => {
-            if a != amount || (price_per_unit - price).abs() > 0.01 {
-                info!(
-                    "[BzGate] {}: {} x{} @ {:.1} → x{} @ {:.1}",
-                    name.trim(), if rec.own_pick { "own pick" } else { "Coflnet" }, amount, price, a, price_per_unit
-                );
-            }
+            // One line per order: the fill model is fitted from these.
+            info!(
+                "[BzGate] {}: {} x{} @ {:.1} → x{} @ {:.1}{}",
+                name.trim(),
+                if rec.own_pick { "own pick" } else { "Coflnet" },
+                amount,
+                price,
+                a,
+                price_per_unit,
+                quote.map_or_else(String::new, |q| frikadellen_baf::bazaar_picker::outlook(
+                    q, median_spread, price_per_unit, a, cfg.tax_percent
+                ))
+            );
             Some((price_per_unit, a))
         }
         BuyDecision::Skip(why) => {
@@ -3937,6 +3944,7 @@ async fn main() -> Result<()> {
     let enable_ah_flips_ws = enable_ah_flips.clone();
     let enable_bazaar_flips_ws = enable_bazaar_flips.clone();
     let bazaar_pauses_for_ah = config.bazaar_pause_for_ah_flips;
+    let max_auction_price = config.max_auction_price;
     let flip_intake_paused_ws = flip_intake_paused.clone();
     let flip_diag_ws = flip_diag.clone();
     let chat_tx_ws = chat_tx.clone();
@@ -4167,6 +4175,21 @@ async fn main() -> Result<()> {
                         continue;
                     }
 
+                    // The owner's price cap, whatever Coflnet's lists say.
+                    if max_auction_price > 0 && flip.starting_bid > max_auction_price {
+                        info!(
+                            "[AH] Not buying {} for {}: over max_auction_price {}",
+                            flip.item_name,
+                            format_coins(flip.starting_bid as i64),
+                            format_coins(max_auction_price as i64)
+                        );
+                        flip_diag_ws.record_drop(
+                            frikadellen_baf::state::FlipDropReason::OverMaxPrice,
+                            &flip.item_name,
+                        );
+                        continue;
+                    }
+
                     // A full inventory is no reason to skip a flip: what it buys
                     // waits in the AH collect bin until there is room.
 
@@ -4346,6 +4369,17 @@ async fn main() -> Result<()> {
                     if effective_is_buy && bot_client_for_ws.is_inventory_near_full() {
                         info!(
                             "[BazaarFlips] Not buying {} — inventory near full",
+                            bazaar_flip.item_name
+                        );
+                        continue;
+                    }
+
+                    // The tracker knows an order only once it is up.
+                    if effective_is_buy
+                        && command_queue_clone.has_bazaar_buy(&bazaar_flip.item_name)
+                    {
+                        info!(
+                            "[BazaarFlips] Not buying {}: a buy order for it is already on its way",
                             bazaar_flip.item_name
                         );
                         continue;
@@ -5103,6 +5137,14 @@ async fn main() -> Result<()> {
                                     let unit_buy = single
                                         .then(|| tracked_unit_buy(&flip_tracker_ws, &item_name))
                                         .flatten();
+                                    let loss_floor = unit_buy.map_or(0, |(buy, _)| {
+                                        frikadellen_baf::new_item_pricing::max_loss_floor(buy)
+                                    });
+                                    let hours_at = move |price: u64| {
+                                        frikadellen_baf::new_item_pricing::listing_hours(
+                                            price, loss_floor, duration,
+                                        )
+                                    };
 
                                     // Was the ORIGINAL flip unprofitable at the time of
                                     // purchase? We compare the COFL target price
@@ -5229,7 +5271,7 @@ async fn main() -> Result<()> {
                                                 CommandType::SellToAuction {
                                                     item_name,
                                                     starting_bid: list_price,
-                                                    duration_hours: duration,
+                                                    duration_hours: hours_at(list_price),
                                                     item_slot,
                                                     item_id,
                                                     // COFL createAuction prices ONE item
@@ -5367,7 +5409,7 @@ async fn main() -> Result<()> {
                                             let cmd = CommandType::SellToAuction {
                                                 item_name,
                                                 starting_bid: list_price,
-                                                duration_hours: duration,
+                                                duration_hours: hours_at(list_price),
                                                 item_slot,
                                                 item_id,
                                                 priced_count: 1,
@@ -5444,7 +5486,7 @@ async fn main() -> Result<()> {
                                                 CommandType::SellToAuction {
                                                     item_name,
                                                     starting_bid,
-                                                    duration_hours: duration,
+                                                    duration_hours: hours_at(starting_bid),
                                                     item_slot,
                                                     item_id,
                                                     // COFL createAuction prices ONE item
@@ -5461,7 +5503,7 @@ async fn main() -> Result<()> {
                                             CommandType::SellToAuction {
                                                 item_name,
                                                 starting_bid,
-                                                duration_hours: duration,
+                                                duration_hours: hours_at(starting_bid),
                                                 item_slot,
                                                 item_id,
                                                 // COFL createAuction prices ONE item
@@ -6454,6 +6496,23 @@ async fn main() -> Result<()> {
                                     cmd.command_type, cmd.priority,
                                     next.command_type, next.priority,
                                 );
+                                if let frikadellen_baf::types::CommandType::BazaarBuyOrder {
+                                    item_name,
+                                    item_tag,
+                                    amount,
+                                    price_per_unit,
+                                } = &cmd.command_type
+                                {
+                                    if bot_client_clone.cut_off_before_confirm() {
+                                        frikadellen_baf::bazaar_defer::hold_cut_off_buy(
+                                            item_name,
+                                            item_tag.as_deref(),
+                                            *amount,
+                                            *price_per_unit,
+                                            cmd.queued_at,
+                                        );
+                                    }
+                                }
                                 interrupted = true;
                                 break;
                             }
@@ -8955,7 +9014,7 @@ mod tests {
         );
         std::fs::write(&path, stale).expect("write stale");
         assert!(restore_flip_tracker(&path, "tester").is_empty());
-        const { assert!(MAX_TRACKED_FLIP_AGE_SECS >= 6 * 24 * 60 * 60) };
+        const { assert!(MAX_TRACKED_FLIP_AGE_SECS >= 14 * 24 * 60 * 60) };
 
         let _ = std::fs::remove_file(&path);
     }

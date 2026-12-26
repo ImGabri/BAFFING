@@ -94,7 +94,9 @@ pub fn note_claim_started() {
 /// The bot listed an auction that ends at `end_ms`.
 pub fn note_listing(end_ms: i64) {
     let mut s = STATE.lock();
-    s.listing_ends.retain(|end| *end > end_ms - 7 * 24 * 3_600_000);
+    // Longer than the longest listing: with 7 days, a 7-day listing dropped the
+    // ends of those that had just expired and were still unclaimed.
+    s.listing_ends.retain(|end| *end > end_ms - 21 * 24 * 3_600_000);
     if s.listing_ends.len() < 200 {
         s.listing_ends.push(end_ms);
     }

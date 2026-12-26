@@ -30,10 +30,12 @@ pub enum FlipDropReason {
     StartupState,
     /// Inventory is full — the bot is in selling mode.
     InventoryFull,
+    /// The auction costs more than the configured `max_auction_price`.
+    OverMaxPrice,
 }
 
 impl FlipDropReason {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 
     fn index(self) -> usize {
         match self {
@@ -43,6 +45,7 @@ impl FlipDropReason {
             FlipDropReason::StartupInProgress => 3,
             FlipDropReason::StartupState => 4,
             FlipDropReason::InventoryFull => 5,
+            FlipDropReason::OverMaxPrice => 6,
         }
     }
 
@@ -55,6 +58,7 @@ impl FlipDropReason {
             FlipDropReason::StartupInProgress => "the startup workflow is still running",
             FlipDropReason::StartupState => "the bot is still starting up",
             FlipDropReason::InventoryFull => "the inventory is full (selling mode)",
+            FlipDropReason::OverMaxPrice => "the auction costs more than max_auction_price",
         }
     }
 
@@ -69,6 +73,7 @@ impl FlipDropReason {
             }
             FlipDropReason::StartupState => "waiting for the bot to reach the island",
             FlipDropReason::InventoryFull => "the bot is selling to free space, then it resumes",
+            FlipDropReason::OverMaxPrice => "raise max_auction_price in the config to buy it",
         }
     }
 }

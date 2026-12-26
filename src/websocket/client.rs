@@ -1368,6 +1368,10 @@ mod tests {
     use super::*;
     use crate::types::Flip;
 
+    /// `COFL_LOGGED_IN` and `COFL_AUTH_LINK_SHOWN` are process-wide and the
+    /// tests run in parallel: a test that touches them holds this lock.
+    static AUTH_FLAGS: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
     const ENTRY: &str = "wss://sky.coflnet.com/modsocket?player=x&SId=y";
     const US: &str = "wss://sky-us.coflnet.com/modsocket";
 
@@ -1583,6 +1587,7 @@ mod tests {
     /// `COFL_*` latches, which parallel tests would race over.
     #[test]
     fn test_cofl_flip_confirms_auth_only_when_no_signin_was_requested() {
+        let _auth = AUTH_FLAGS.lock();
         let cofl_flip = serde_json::json!({
             "type": "flip",
             "data": serde_json::json!({
@@ -1638,6 +1643,7 @@ mod tests {
     /// state applies to the new one and silently stops receiving flips.
     #[test]
     fn region_switch_resets_stale_auth_state() {
+        let _auth = AUTH_FLAGS.lock();
         COFL_LOGGED_IN.store(true, Ordering::Relaxed);
         COFL_AUTH_LINK_SHOWN.store(true, Ordering::Relaxed);
 
@@ -1655,6 +1661,7 @@ mod tests {
     /// the single-emission behavior the forwarder relies on.
     #[test]
     fn test_auth_event_fires_only_on_first_socket_to_observe_auth() {
+        let _auth = AUTH_FLAGS.lock();
         COFL_AUTH_LINK_SHOWN.store(false, Ordering::Relaxed);
         COFL_LOGGED_IN.store(false, Ordering::Relaxed);
         let (tx_primary, mut rx_primary) = mpsc::unbounded_channel();

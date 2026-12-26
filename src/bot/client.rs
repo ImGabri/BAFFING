@@ -2114,6 +2114,12 @@ impl BotClient {
         true
     }
 
+    /// Whether the bazaar order that just gave way to an AH buy was certainly
+    /// not placed: it never reached its confirm screen.
+    pub fn cut_off_before_confirm(&self) -> bool {
+        !ORDER_CONFIRMING.load(Ordering::SeqCst)
+    }
+
     /// Returns true if the bazaar daily sell value limit has been hit.
     pub fn is_bazaar_daily_limit(&self) -> bool {
         self.bazaar_daily_limit.load(Ordering::Relaxed)
@@ -4600,6 +4606,9 @@ pub const ORDER_CLICK_SETTLE_MAX_MS: u64 = 500;
 static SIGN_OPEN_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Longest a buy waits for an open sign: typing takes 1 to 3 s.
 const SIGN_SETTLE_MAX_MS: u64 = 4_000;
+/// The bazaar order being placed has reached its confirm screen. Cut off from
+/// then on it may be placed all the same, so it must not be tried again.
+static ORDER_CONFIRMING: AtomicBool = AtomicBool::new(false);
 
 /// When Hypixel last confirmed a bazaar cancel in chat (`mono_ms`, 0 = never).
 static ORDER_CANCELLED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5359,6 +5368,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_price_per_unit.write() = *price_per_unit;
             *state.bazaar_is_buy_order.write() = true;
             *state.bazaar_step.write() = BazaarStep::Initial;
+            ORDER_CONFIRMING.store(false, Ordering::SeqCst);
 
             // Always by name. The bazaar search does not know product ids: all
             // 212 logged id searches with several words matched only goods in
@@ -5421,6 +5431,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bazaar_price_per_unit.write() = price_per_unit;
             *state.bazaar_is_buy_order.write() = false;
             *state.bazaar_step.write() = BazaarStep::Initial;
+            ORDER_CONFIRMING.store(false, Ordering::SeqCst);
 
             // Use itemTag when available, else the title-cased itemName without
             // colour codes.
@@ -6576,6 +6587,7 @@ async fn handle_window_interaction(
             // no fixed delay. If it never populates, abort rather than click an
             // empty slot.
             if current_step == BazaarStep::SetPrice {
+                ORDER_CONFIRMING.store(true, Ordering::SeqCst);
                 *state.bazaar_step.write() = BazaarStep::Confirm;
                 // Clear rejection flag before clicking so we only capture the
                 // response to *this* placement attempt.

@@ -35,10 +35,10 @@ use tracing::{debug, info, warn};
 /// executable / in the logs dir, like the bazaar tracker's state).
 const OWN_LISTINGS_FILE: &str = "own_auctions.json";
 
-/// How long a recorded listing stays relevant. Hypixel's longest auction is 48h
-/// and an unclaimed one sits around for a while after that, so a week is a
-/// comfortable margin while keeping the file small.
-const LISTING_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// How long a recorded listing stays relevant. Hypixel's longest auction is
+/// 14 days (the bot lists dear goods for 7) and an unclaimed one sits around
+/// for a while after that.
+const LISTING_TTL_SECS: u64 = 21 * 24 * 60 * 60;
 
 /// Hard cap on retained listings, in case something goes very wrong upstream.
 const MAX_LISTINGS: usize = 2000;

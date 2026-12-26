@@ -78,10 +78,10 @@ pub(crate) fn save_profit_stats(
     }
 }
 
-/// How long a bought-but-unsold flip stays in the persisted tracker. Hypixel
-/// auctions run at most 6 days, so anything older than this can never produce a
-/// sale we would still want to attribute.
-pub(crate) const MAX_TRACKED_FLIP_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+/// How long a bought-but-unsold flip stays in the persisted tracker. Dear goods
+/// are listed for 7 days and again after that, and without the buy price a
+/// relisting has no loss floor, so this outlives two such listings.
+pub(crate) const MAX_TRACKED_FLIP_AGE_SECS: u64 = 21 * 24 * 60 * 60;
 
 /// A bought-but-unsold flip persisted in `flip_tracker.json`.
 ///

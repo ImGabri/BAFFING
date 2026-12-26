@@ -40,6 +40,10 @@ impl DeferBuffer {
             crate::bazaar_ledger::item_key(&rec.item_name),
             rec.effective_is_buy_order(),
         );
+        // An older one (a cut-off order) never replaces a newer tip.
+        if self.held.get(&key).is_some_and(|(held_at, _)| *held_at > at) {
+            return;
+        }
         self.held.insert(key, (at, rec));
         while self.held.len() > MAX_HELD {
             let Some(oldest) = self
@@ -90,6 +94,49 @@ pub fn hold(rec: BazaarFlipRecommendation, at: Instant) {
         rec.price_per_unit
     );
     BUFFER.lock().hold(rec, at);
+}
+
+/// The recommendation for a buy order an AH purchase cut off before its confirm
+/// screen. Its amount was decided already, so like an own pick it is never
+/// raised.
+fn cut_off_buy(
+    item_name: &str,
+    item_tag: Option<&str>,
+    amount: u64,
+    price_per_unit: f64,
+) -> BazaarFlipRecommendation {
+    BazaarFlipRecommendation {
+        item_name: item_name.to_string(),
+        item_tag: item_tag.map(str::to_string),
+        amount,
+        price_per_unit,
+        total_price: None,
+        is_buy_order: true,
+        is_sell: Some(false),
+        own_pick: true,
+    }
+}
+
+/// Try a cut-off buy order again when the AH flip window is over: it was gone
+/// for good (28 orders from 12-22 to 12-25), and an own pick does not come
+/// back like Coflnet's. `queued_at` counts for [`MAX_AGE`], and every BUY gate
+/// runs again, so an order that is open after all is not doubled.
+pub fn hold_cut_off_buy(
+    item_name: &str,
+    item_tag: Option<&str>,
+    amount: u64,
+    price_per_unit: f64,
+    queued_at: Instant,
+) {
+    info!(
+        "[BazaarFlips] BUY {} x{} @ {:.1} gave way to an AH buy — trying again when the AH flip window is over",
+        item_name.trim(),
+        amount,
+        price_per_unit
+    );
+    BUFFER
+        .lock()
+        .hold(cut_off_buy(item_name, item_tag, amount, price_per_unit), queued_at);
 }
 
 /// Random wait after the window ends before the held recommendations go out
@@ -177,6 +224,28 @@ mod tests {
         assert_eq!(fresh[1].1.price_per_unit, 101.0);
         assert_eq!(fresh[1].0, t0 + Duration::from_secs(5));
         assert!(b.is_empty(), "taken");
+    }
+
+    #[test]
+    fn a_cut_off_buy_waits_like_a_recommendation_and_is_never_raised() {
+        let t0 = Instant::now();
+        let mut b = DeferBuffer::default();
+        let r = cut_off_buy("X-Large Storage", Some("XLARGE_ENCHANTED_CHEST"), 2, 2_300_005.8);
+        assert!(r.effective_is_buy_order() && r.own_pick);
+        assert_eq!(r.item_tag.as_deref(), Some("XLARGE_ENCHANTED_CHEST"));
+        b.hold(r, t0);
+        // Coflnet's newer tip for the same item wins.
+        b.hold(rec("X-Large Storage", true, 2_310_000.0), t0 + Duration::from_secs(9));
+        let (fresh, expired) = b.take_fresh(t0 + Duration::from_secs(30));
+        assert_eq!((fresh.len(), expired), (1, 0));
+        assert_eq!(fresh[0].1.price_per_unit, 2_310_000.0);
+        // Also when the older order is cut off after it came in.
+        b.hold(rec("X-Large Storage", true, 2_310_000.0), t0 + Duration::from_secs(9));
+        b.hold(cut_off_buy("X-Large Storage", None, 2, 2_300_005.8), t0);
+        assert_eq!(b.take_fresh(t0 + Duration::from_secs(30)).0[0].1.price_per_unit, 2_310_000.0);
+        // Older than a minute: gone.
+        b.hold(cut_off_buy("X-Large Storage", None, 2, 1.0), t0);
+        assert_eq!(b.take_fresh(t0 + MAX_AGE).1, 1);
     }
 
     #[test]

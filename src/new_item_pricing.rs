@@ -153,6 +153,29 @@ pub fn max_loss_floor(buy_price: u64) -> u64 {
     proceeds_at_least(buy_price - buy_price * MAX_LOSS_PERCENT / 100)
 }
 
+/// From this price up a listing stays up [`LONG_LISTING_HOURS`].
+pub const LONG_LISTING_FROM: u64 = 40_000_000;
+/// 7 days, the longest the panel offers too (Hypixel takes 14).
+pub const LONG_LISTING_HOURS: u64 = 168;
+
+/// Goods at their loss floor stay up longer only from this price: a new
+/// listing of cheaper ones costs about as much as the longer one.
+pub const LONG_LISTING_AT_FLOOR_FROM: u64 = 2_000_000;
+
+/// How long a listing at `price` stays up; `hours` is Coflnet's answer (the
+/// configured length). The listing fee is due per listing, 7 days cost only
+/// ~20k coins more than 2, and listing a dear item again costs 2-2.5% of its
+/// price. So dear goods, and goods listed at their loss floor (`loss_floor`,
+/// 0 = unknown: nothing left to cut), stay up longer. Goods under it have
+/// crashed and must follow the market.
+pub fn listing_hours(price: u64, loss_floor: u64, hours: u64) -> u64 {
+    if price >= LONG_LISTING_FROM || (price == loss_floor && price >= LONG_LISTING_AT_FLOOR_FROM) {
+        hours.max(LONG_LISTING_HOURS)
+    } else {
+        hours
+    }
+}
+
 /// Whether a price is more than [`CRASH_PERCENT`] under the buy price.
 pub fn crashed(lbin: u64, buy_price: u64) -> bool {
     (lbin as u128) * 100 < (buy_price as u128) * (100 - CRASH_PERCENT) as u128
@@ -936,6 +959,23 @@ pub async fn loss_capped_price(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dear_goods_and_goods_at_the_floor_stay_up_longer() {
+        assert_eq!(listing_hours(5_000_000, 0, 48), 48);
+        assert_eq!(listing_hours(39_999_999, 30_000_000, 48), 48);
+        assert_eq!(listing_hours(LONG_LISTING_FROM, 0, 48), LONG_LISTING_HOURS);
+        // Listed at the 5% loss floor: no cut left, so no new fee every 2 days.
+        let floor = max_loss_floor(20_000_000);
+        assert_eq!(listing_hours(floor, floor, 48), LONG_LISTING_HOURS);
+        assert_eq!(listing_hours(floor + 1, floor, 48), 48);
+        // Crashed (the floor is lifted) or too cheap for it to pay.
+        assert_eq!(listing_hours(floor - 1, floor, 48), 48);
+        let cheap = max_loss_floor(1_000_000);
+        assert_eq!(listing_hours(cheap, cheap, 48), 48);
+        // A longer configured length is never shortened.
+        assert_eq!(listing_hours(50_000_000, 0, 336), 336);
+    }
 
     #[test]
     fn age_comes_from_the_first_history_day() {
