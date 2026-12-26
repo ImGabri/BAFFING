@@ -417,6 +417,10 @@ fn gate_bazaar_buy(
     use frikadellen_baf::bazaar_picker as picker;
     let (name, tag) = (rec.item_name.as_str(), rec.item_tag.as_deref());
     let (price, amount) = (rec.price_per_unit, rec.amount);
+    if frikadellen_baf::bazaar_stock::leaves_alone(name) {
+        info!("[BzGate] Not buying {}: it is collected for later in orders of its own", name.trim());
+        return None;
+    }
     // The user's cap: at most `bazaar_max_inventory_stacks` (6) inventory
     // slots of bazaar items; at the cap, sell those before buying more.
     if let Some(stacks) = frikadellen_baf::bazaar_cleanup::at_stack_cap(inventory_json.as_deref()) {
@@ -3586,12 +3590,20 @@ async fn main() -> Result<()> {
                         true,
                     );
                     // Remove from tracker (best match by amount, not the newest).
+                    // An order of goods collected for later hands out what fits and
+                    // stays; the next look at the window tells when it is gone.
                     let tracked_before = bazaar_tracker_events.order_count();
-                    let order_data = bazaar_tracker_events.remove_collected_order(
-                        &item_name,
-                        is_buy_order,
-                        claimed_amount,
-                    );
+                    let order_data = if is_buy_order
+                        && frikadellen_baf::bazaar_stock::sells_now(&item_name)
+                    {
+                        None
+                    } else {
+                        bazaar_tracker_events.remove_collected_order(
+                            &item_name,
+                            is_buy_order,
+                            claimed_amount,
+                        )
+                    };
                     if bazaar_tracker_events.order_count() < tracked_before {
                         frikadellen_baf::bazaar_sell_hold::note_freed();
                     }
@@ -3990,6 +4002,19 @@ async fn main() -> Result<()> {
         min_order_profit_busy: config.bazaar_min_order_profit_busy as f64,
         skip_items: config.bazaar_buy_skip_items.clone(),
     });
+    // Goods bought now and sold at a better time (src/bazaar_stock.rs). The plan
+    // must be known before the first look at the orders window.
+    frikadellen_baf::bazaar_stock::reload();
+    {
+        let (purse, window, limit) = (bot_client.clone(), bot_client.clone(), bot_client.clone());
+        tokio::spawn(frikadellen_baf::bazaar_stock::run(frikadellen_baf::bazaar_stock::Context {
+            queue: command_queue.clone(),
+            tracker: bazaar_tracker.clone(),
+            purse: Box::new(move || purse.get_purse()),
+            in_ah_window: Box::new(move || window.bazaar_flips_paused.load(Ordering::Relaxed)),
+            at_limit: Box::new(move || limit.is_bazaar_at_limit() || limit.is_bazaar_daily_limit()),
+        }));
+    }
     // Accumulator for `/cofl bz l` output: (total_profit, flip_count, last_update).
     // Reset when "Last Completed Bazaar Flips" header is seen; each parsed flip
     // line adds to the total.  A debounce task displays the summary after 2s idle.
@@ -4014,6 +4039,7 @@ async fn main() -> Result<()> {
         let queue = command_queue.clone();
         frikadellen_baf::bazaar_picker::start(
             &config.bazaar_own_picks,
+            config.bazaar_max_clicks_per_hour,
             (*bz_gate_cfg).clone(),
             bazaar_tracker.clone(),
             config.stealth_enabled.then(|| ingame_name.clone()),
@@ -4038,6 +4064,36 @@ async fn main() -> Result<()> {
                 })
             },
             bz_replay_tx.clone(),
+        );
+    }
+    // Buy orders of our own that stay open during a long break
+    // (src/bazaar_night.rs); the pre-break pass places them.
+    {
+        use frikadellen_baf::bazaar_cleanup as cleanup;
+        let tracker = bazaar_tracker.clone();
+        let bot = bot_client.clone();
+        let bot_purse = bot_client.clone();
+        let bot_inv = bot_client.clone();
+        frikadellen_baf::bazaar_night::configure(
+            config.bazaar_night_orders,
+            (*bz_gate_cfg).clone(),
+            bazaar_tracker.clone(),
+            move || bot_purse.get_purse(),
+            move || bot_inv.get_cached_inventory_json(),
+            move || {
+                tracker.buy_block_reason(bot.empty_slot_count()).or_else(|| {
+                    // No check for a short pause: it doesn't count before a break.
+                    if bot.is_bazaar_at_limit() || bot.is_bazaar_daily_limit() {
+                        Some("a bazaar limit is reached")
+                    } else if bot.is_inventory_full()
+                        || cleanup::at_stack_cap(bot.get_cached_inventory_json().as_deref()).is_some()
+                    {
+                        Some("too many bazaar goods in the inventory")
+                    } else {
+                        None
+                    }
+                })
+            },
         );
     }
     {
@@ -4519,6 +4575,14 @@ async fn main() -> Result<()> {
                     if !cofl_authenticated_ws.load(Ordering::Relaxed) {
                         debug!(
                             "Skipping cancelOrder — Coflnet not yet authenticated: {}",
+                            order.item_name
+                        );
+                        continue;
+                    }
+
+                    if is_buy && frikadellen_baf::bazaar_stock::leaves_alone(&order.item_name) {
+                        info!(
+                            "[BzStock] Not cancelling the buy order of {} for Coflnet: collected for later",
                             order.item_name
                         );
                         continue;
@@ -6015,12 +6079,10 @@ async fn main() -> Result<()> {
                 // The login bazaar cleanup must run even while AH flips arrive
                 // (it already holds back all but huge ones).
                 // The pre-break pass runs during it too, and then no BUY order
-                // may go up any more: it would stay open while offline.
-                let buy_before_break = matches!(
-                    cmd.command_type,
-                    frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }
-                ) && frikadellen_baf::bazaar_cleanup::PRE_BREAK
-                    .load(Ordering::Relaxed);
+                // may go up any more: it would stay open while offline. Only the
+                // night orders of a long break are meant to.
+                let buy_before_break =
+                    frikadellen_baf::bazaar_night::blocked_before_break(&cmd.command_type);
                 if buy_before_break || should_drop_bazaar_command_during_ah_pause(
                     &cmd.command_type,
                     bazaar_flips_paused_proc.load(Ordering::Relaxed)

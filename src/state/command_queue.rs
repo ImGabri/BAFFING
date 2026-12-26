@@ -405,6 +405,15 @@ impl CommandQueue {
 
     /// Returns true if a command with the given ID is still queued or currently executing.
     /// Used by the startup workflow to wait until a specific enqueued command has completed.
+    /// Take a command that has not started out of the queue. False when it runs
+    /// already or is not there.
+    pub fn remove_queued(&self, id: &Uuid) -> bool {
+        let mut queue = self.queue.write();
+        let before = queue.len();
+        queue.retain(|c| c.id != *id);
+        queue.len() < before
+    }
+
     pub fn contains_command_id(&self, id: &Uuid) -> bool {
         if let Some(ref cur) = *self.current_command.read() {
             if cur.id == *id {

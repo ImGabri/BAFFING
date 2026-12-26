@@ -60,9 +60,6 @@ const MIN_PICK_PROFIT: f64 = 500_000.0;
 const MIN_RANK: f64 = 150_000.0;
 /// Coins of sell offers put up per coin bought (a relist counts again).
 const OFFERED_PER_BOUGHT: f64 = 1.5;
-/// No own picks while the last hour of play had more clicks than this. The bot
-/// makes about 460 an hour, 12 of them per buy order.
-const MAX_CLICKS_PER_HOUR: u64 = 560;
 /// The same item is not picked again within this long.
 const REPICK_AFTER: Duration = Duration::from_secs(600);
 /// After this many own buys of an item in a row that never became an order (a
@@ -506,6 +503,7 @@ impl ClickPace {
 /// the next refresh. `ign` = the account whose nights the bot keeps, if it
 /// does. The paper orders are lost with a restart; those lines are then missing.
 pub async fn run(
+    max_clicks: u64,
     cfg: BuyGateConfig,
     tracker: std::sync::Arc<BazaarOrderTracker>,
     ign: Option<String>,
@@ -534,7 +532,7 @@ pub async fn run(
         let now = unix_now();
         crate::bazaar_limit::tick(crate::stealth::play_hours_today(ign.as_deref(), now));
         let clicks = pace.last_hour(Instant::now(), crate::bot::click_fingerprint().0);
-        if (clicks > MAX_CLICKS_PER_HOUR) != too_many_clicks {
+        if (clicks > max_clicks) != too_many_clicks {
             too_many_clicks = !too_many_clicks;
             info!(
                 "[BzPicker] {} clicks in the last hour: own picks {}",
@@ -561,6 +559,7 @@ pub async fn run(
             excluded.extend(sent.resting(Instant::now()).cloned());
         }
         excluded.extend(papers.iter().map(|p| p.pick.tag.clone()));
+        excluded.extend(crate::bazaar_stock::tags());
         let picks = pick(
             &quotes,
             |t| (market::median_mid_24h(t), market::median_spread_24h(t), market::recent_trade(t)),
@@ -631,8 +630,10 @@ pub async fn run(
 pub type BuySender = tokio::sync::mpsc::UnboundedSender<(Instant, BazaarFlipRecommendation)>;
 
 /// Start [`run`] once per process if the config says so.
+/// `max_clicks` is `bazaar_max_clicks_per_hour`.
 pub fn start(
     own_picks: &str,
+    max_clicks: u64,
     cfg: BuyGateConfig,
     tracker: std::sync::Arc<BazaarOrderTracker>,
     ign: Option<String>,
@@ -647,14 +648,14 @@ pub fn start(
         Mode::Off => {}
         Mode::Log => {
             info!("[BzPicker] Own bazaar picks: log only, no orders are placed");
-            tokio::spawn(run(cfg, tracker, ign, buy_block, None));
+            tokio::spawn(run(max_clicks, cfg, tracker, ign, buy_block, None));
         }
         Mode::On => {
             info!(
                 "[BzPicker] Own bazaar picks: on, one buy order per {} min while order slots are free",
                 PICK_EVERY.as_secs() / 60
             );
-            tokio::spawn(run(cfg, tracker, ign, buy_block, Some(buy)));
+            tokio::spawn(run(max_clicks, cfg, tracker, ign, buy_block, Some(buy)));
         }
     }
 }

@@ -386,6 +386,17 @@ pub struct Config {
     /// log what it would order and how that would have gone, "off" = nothing.
     #[serde(default = "default_bz_own_picks")]
     pub bazaar_own_picks: String,
+    /// No own picks while the last hour of play had more clicks than this; a buy
+    /// order takes 12 with everything that follows. Busiest hours so far: 716
+    /// and 651. In the simulation 560 stops the picks 28-41% of the time, 650
+    /// only 3-9% (+0.4 to +0.7M/h).
+    #[serde(default = "default_bz_max_clicks_per_hour")]
+    pub bazaar_max_clicks_per_hour: u64,
+    /// How many buy orders of its own the bot puts up right before a rest break
+    /// of 3 h or more and leaves open during it (src/bazaar_night.rs). Shorter
+    /// breaks get none. 0 = off.
+    #[serde(default)]
+    pub bazaar_night_orders: usize,
 
     /// Only claim auctions this account listed itself. On a co-op profile the
     /// "Manage Auctions" GUI also lists what your co-op members put up, and
@@ -801,6 +812,9 @@ fn default_bz_min_order_profit_busy() -> u64 {
 fn default_bz_own_picks() -> String {
     "log".to_string()
 }
+fn default_bz_max_clicks_per_hour() -> u64 {
+    560
+}
 fn frikadellen_default_bz_skip_items() -> Vec<String> {
     crate::bazaar_gates::default_skip_items()
 }
@@ -921,6 +935,8 @@ impl Default for Config {
             bazaar_min_order_profit: default_bz_min_order_profit(),
             bazaar_min_order_profit_busy: default_bz_min_order_profit_busy(),
             bazaar_own_picks: default_bz_own_picks(),
+            bazaar_max_clicks_per_hour: default_bz_max_clicks_per_hour(),
+            bazaar_night_orders: 0,
             only_claim_own_auctions: false,
             max_items_in_inventory: default_max_items_in_inventory(),
             max_auction_price: 0,
@@ -1740,10 +1756,15 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.bazaar_min_order_profit, 250_000);
         assert_eq!(config.bazaar_min_order_profit_busy, 500_000);
         assert_eq!(config.bazaar_own_picks, "log");
-        let config: Config =
-            toml::from_str("bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"").unwrap();
+        assert_eq!(config.bazaar_max_clicks_per_hour, 560);
+        assert_eq!(config.bazaar_night_orders, 0, "off unless asked for");
+        let config: Config = toml::from_str(
+            "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4",
+        )
+        .unwrap();
         assert_eq!(config.bazaar_min_order_profit, 0);
         assert_eq!(config.bazaar_own_picks, "off");
+        assert_eq!(config.bazaar_night_orders, 4);
     }
 
     #[test]

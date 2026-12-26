@@ -352,6 +352,9 @@ impl BazaarOrderTracker {
         if self.order_count() + SELL_RESERVED_SLOTS >= limit {
             return Some("order slots kept free for sell offers");
         }
+        if self.order_count() + SELL_RESERVED_SLOTS + crate::bazaar_stock::slots_wanted() >= limit {
+            return Some("the next order slot is for goods collected for later");
+        }
         if crate::bazaar_limit::stops_buying() {
             return Some("what is left of Hypixel's daily bazaar limit is for selling");
         }

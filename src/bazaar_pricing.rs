@@ -43,7 +43,8 @@ pub const MIN_RECOMMENDATION_DROP: f64 = 0.005;
 /// Market-move relists allowed per offer lot; after that only the stale rule.
 /// 3 until 2026-12-25: offers past it then sat undercut for up to 2 h, 42 of
 /// 521 slot-hours in 3 days, while a 4th relist still sold out in 53% of cases.
-pub const MAX_MARKET_RELISTS: u32 = 6;
+/// 12 instead of 6 with a relist every 20 min: +0.2 to +0.4M/h in simulation.
+pub const MAX_MARKET_RELISTS: u32 = 12;
 /// Prices of one offer, as we typed it and as the orders window shows it,
 /// differ by at most this.
 const SAME_PRICE: f64 = 0.15;
@@ -237,7 +238,9 @@ static CRASH_LOGGED: Lazy<Mutex<HashMap<String, std::time::Instant>>> =
 /// `price.max(floor)`, and don't cancel an offer to relist it when the new
 /// price would not be lower than the current one after the floor.
 ///
-/// Items on `bazaar_sell_at_market_items` have no floor.
+/// Items on `bazaar_sell_at_market_items` have no floor. Goods collected for
+/// later (`bazaar_stock`) skip the break-even hours: they are claimed bit by bit,
+/// and every claim would start those hours anew while the price falls.
 pub fn sell_floor(item_name: &str, tax_rate_percent: f64) -> Option<f64> {
     if listed(&AT_MARKET.lock(), item_name, None) {
         return None;
@@ -246,9 +249,13 @@ pub fn sell_floor(item_name: &str, tax_rate_percent: f64) -> Option<f64> {
     if !(cost.is_finite() && cost > 0.0) {
         return None;
     }
-    let age = crate::bazaar_ledger::oldest_lot_unix(item_name)
-        .map(|t| now_secs().saturating_sub(t))
-        .unwrap_or(0);
+    let age = if crate::bazaar_stock::sells_now(item_name) {
+        BREAK_EVEN_HOLD_SECS
+    } else {
+        crate::bazaar_ledger::oldest_lot_unix(item_name)
+            .map(|t| now_secs().saturating_sub(t))
+            .unwrap_or(0)
+    };
     let ask = fresh_quote(item_name, None).map(|q| q.best_ask);
     let key = crate::bazaar_ledger::item_key(item_name);
     // Without a quote nothing is known: a crash under way stays under way.

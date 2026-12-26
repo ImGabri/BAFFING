@@ -13,9 +13,16 @@ const UNSTACKABLE_ITEM_NAMES: &[&str] = &["enchanted book"];
 /// Item tag prefixes that indicate unstackable items.
 const UNSTACKABLE_TAG_PREFIXES: &[&str] = &["ENCHANTMENT_"];
 
-/// Bazaar goods seen lying one per slot in the bot's own inventory.
-const UNSTACKABLE_TAGS: &[&str] =
-    &["FUMING_POTATO_BOOK", "JADERALD", "PRECURSOR_GEAR", "SCORCHED_POWER_CRYSTAL"];
+/// Bazaar goods seen lying one per slot in the bot's own inventory. The Hot
+/// Potato Book by its order book (2026-12-26): never an order over 256 units,
+/// Hypixel's limit for goods that don't stack, and 13 of exactly 256.
+const UNSTACKABLE_TAGS: &[&str] = &[
+    "FUMING_POTATO_BOOK",
+    "HOT_POTATO_BOOK",
+    "JADERALD",
+    "PRECURSOR_GEAR",
+    "SCORCHED_POWER_CRYSTAL",
+];
 
 /// More of them, found while running (`note_unstackable`) and kept in
 /// `bazaar_unstackable.json` next to the program. Tests never touch the file.
@@ -236,7 +243,13 @@ mod tests {
 
     #[test]
     fn goods_seen_one_per_slot_are_unstackable() {
-        for tag in ["FUMING_POTATO_BOOK", "FLAWLESS_AMBER_GEM", "PERFECT_RUBY_GEM", "PRECURSOR_GEAR"] {
+        for tag in [
+            "FUMING_POTATO_BOOK",
+            "HOT_POTATO_BOOK",
+            "FLAWLESS_AMBER_GEM",
+            "PERFECT_RUBY_GEM",
+            "PRECURSOR_GEAR",
+        ] {
             assert!(is_unstackable_item("x", Some(tag)), "{tag}");
         }
         for tag in ["FINE_RUBY_GEM", "GLACITE_JEWEL", "FLAWLESS_THING"] {

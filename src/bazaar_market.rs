@@ -5,7 +5,7 @@
 //! Refreshed once a minute, and never inside the AH flip window (parsing the
 //! 3.6 MB response costs CPU the buy path would otherwise get). Everything here
 //! is read-only for callers: `quote_by_name` / `quote_by_tag` /
-//! `median_mid_24h` / `median_spread_24h`.
+//! `median_mid_24h` / `median_spread_24h` / `day_medians`.
 //! See research-speed.md and /root/backtest/bazaar/strategy-research.md.
 
 use std::collections::{HashMap, HashSet};
@@ -266,6 +266,60 @@ fn median_of_samples(v: &[(u64, f64)]) -> Option<f64> {
     }
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     Some(xs[xs.len() / 2])
+}
+
+/// Medians of the last 24 h of one product.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DayMedians {
+    pub mid: f64,
+    /// Of [`MarketQuote::spread_ratio`].
+    pub spread: f64,
+    /// Of the highest buy order.
+    pub bid: f64,
+}
+
+/// The medians of a product whose samples cover a whole day, else None: the
+/// oldest is at least 23 h old and no more than half of them are missing.
+pub fn day_medians(tag: &str) -> Option<DayMedians> {
+    let h = HISTORY.read();
+    day_medians_of(h.mids.get(tag)?, h.spreads.get(tag)?, now_secs())
+}
+
+fn day_medians_of(mids: &[(u64, f64)], spreads: &[(u64, f64)], now: u64) -> Option<DayMedians> {
+    let whole_day = |v: &[(u64, f64)]| {
+        v.first().is_some_and(|(t, _)| now.saturating_sub(*t) >= HISTORY_SPAN_SECS - 3600)
+            && v.len() as u64 >= HISTORY_SPAN_SECS / HISTORY_STEP_SECS / 2
+    };
+    if !whole_day(mids) || !whole_day(spreads) {
+        return None;
+    }
+    let mid = median_of_samples(mids)?;
+    Some(DayMedians {
+        mid,
+        spread: median_of_samples(spreads)?,
+        // Bids are not stored, they follow from the two others. Where they
+        // don't, the median mid price stands in: a little above the bid, so a
+        // limit measured against it is a little looser.
+        bid: median_of_samples(&bids_of(mids, spreads)).unwrap_or(mid),
+    })
+}
+
+/// The best bid at every mid sample, worked out with the spread sample nearest
+/// in time. The two are sampled a few minutes apart for most products; none
+/// within a step means no bid.
+fn bids_of(mids: &[(u64, f64)], spreads: &[(u64, f64)]) -> Vec<(u64, f64)> {
+    mids.iter()
+        .filter_map(|&(t, mid)| {
+            let next = spreads.partition_point(|(s, _)| *s < t);
+            let (_, ratio) = spreads[next.saturating_sub(1)..]
+                .iter()
+                .take(2)
+                .min_by_key(|(s, _)| s.abs_diff(t))
+                .filter(|(s, _)| s.abs_diff(t) <= HISTORY_STEP_SECS)?;
+            // mid = (ask + bid) / 2, ratio = (ask - 0.1) / (bid + 0.1).
+            Some((t, 2.0 * mid / (ratio + 1.0) - 0.1))
+        })
+        .collect()
 }
 
 /// Every product's quote and when they were fetched (for the own-pick
@@ -577,6 +631,38 @@ mod tests {
         assert!(add_samples(&mut h, &quotes, 200_000));
         assert_eq!(h.spreads["A"].len(), 1);
         assert_eq!(MarketQuote { best_bid: 5.0, ..Default::default() }.spread_ratio(), None);
+    }
+
+    #[test]
+    fn day_medians_need_a_whole_day_and_find_the_bid() {
+        let now = 200_000;
+        // 143 samples, the oldest 23.8 h old; the spreads 3 min later. The
+        // price rises over the day, the offers stay 10% over the bids.
+        let bid = |i: u64| 100_000.0 + 100.0 * i as f64;
+        let ask = |i: u64| 0.1 + (bid(i) + 0.1) * 1.1;
+        let at = |i: u64| now - 100 - (142 - i) * HISTORY_STEP_SECS;
+        let mids: Vec<(u64, f64)> = (0..143).map(|i| (at(i), (ask(i) + bid(i)) / 2.0)).collect();
+        let spreads: Vec<(u64, f64)> = (0..143).map(|i| (at(i) + 180, 1.1)).collect();
+        let day = day_medians_of(&mids, &spreads, now).unwrap();
+        assert!((day.bid - bid(71)).abs() < 0.01, "{day:?}");
+        assert!((day.mid - (ask(71) + bid(71)) / 2.0).abs() < 0.01);
+        assert_eq!(day.spread, 1.1);
+        // Too young, too many gaps, or no spreads: no day.
+        assert_eq!(day_medians_of(&mids[10..], &spreads, now), None);
+        assert_eq!(day_medians_of(&mids, &spreads[10..], now), None);
+        let gaps: Vec<(u64, f64)> = mids.iter().step_by(3).copied().collect();
+        assert_eq!(day_medians_of(&gaps, &spreads, now), None);
+        assert_eq!(day_medians_of(&mids, &[], now), None);
+        // A bid needs a spread from about the same time...
+        assert_eq!(bids_of(&mids, &spreads).len(), 143);
+        assert!(bids_of(&mids, &[]).is_empty());
+        assert!(bids_of(&[(5_000, 10.0)], &[(4_399, 1.1), (5_601, 1.1)]).is_empty());
+        assert_eq!(bids_of(&[(5_000, 10.0)], &[(4_400, 1.0)]), vec![(5_000, 9.9)]);
+        // ...without one the mid price stands in.
+        let apart: Vec<(u64, f64)> = (0..143).map(|i| (at(i) - 20_000, 1.1)).collect();
+        let rare: Vec<(u64, f64)> = mids.iter().map(|(t, m)| (t + 100_000, *m)).collect();
+        let day = day_medians_of(&rare, &apart, now + 100_000).unwrap();
+        assert_eq!(day.bid, day.mid);
     }
 
     #[test]

@@ -3666,7 +3666,11 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             if clean_message.starts_with("[Bazaar] Cancelled!") {
                 ORDER_CANCELLED_AT_MS.store(mono_ms().max(1), Ordering::SeqCst);
                 crate::bazaar_cleanup::CANCELS_CONFIRMED.fetch_add(1, Ordering::SeqCst);
+                if clean_message.contains("cancelling Buy Order") {
+                    crate::bazaar_cleanup::BUY_CANCELS_CONFIRMED.fetch_add(1, Ordering::SeqCst);
+                }
             }
+            crate::bazaar_night::note_chat(&clean_message);
 
             // Detect bazaar order limit ("You reached your maximum of XY Bazaar orders!")
             // and clear it when an order fills ("Claimed ... coins from ...").
@@ -7631,8 +7635,10 @@ async fn handle_window_interaction(
                 let mut part_sells: Vec<usize> = Vec::new();
                 let mut part_buys: Vec<(usize, String)> = Vec::new();
                 // Every sell offer the window shows (processed ones included),
-                // as (item, unit price), and how many orders it showed at all.
+                // as (item, unit price), the same for buy orders, and how many
+                // orders it showed at all.
                 let mut live_sells: Vec<(String, f64)> = Vec::new();
+                let mut live_buys: Vec<crate::bazaar_night::ShownBuy> = Vec::new();
                 let mut orders_seen = 0usize;
 
                 for (i, item) in slots.iter().enumerate() {
@@ -7653,7 +7659,13 @@ async fn handle_window_interaction(
                         if is_order_claimable_from_lore(&lore) {
                             let partly = parse_filled_amount_from_lore(&lore)
                                 .is_some_and(|(filled, total)| filled < total);
-                            if !partly || crate::bazaar_cleanup::ignores_ah_window() {
+                            if !partly
+                                || crate::bazaar_cleanup::ignores_ah_window()
+                                || (shown_is_buy
+                                    && crate::bazaar_stock::sells_now(&clean_order_item_name(
+                                        &name, &identity,
+                                    )))
+                            {
                                 claimable_seen += 1;
                             } else if shown_is_buy {
                                 let price = parse_unit_price_from_lore(&lore).unwrap_or(0.0);
@@ -7671,6 +7683,18 @@ async fn handle_window_interaction(
                                 item_key,
                                 parse_unit_price_from_lore(&lore).unwrap_or(0.0),
                             ));
+                        } else {
+                            let claimable = is_order_claimable_from_lore(&lore);
+                            let units = parse_order_amount_from_lore(&lore).unwrap_or(0);
+                            live_buys.push(crate::bazaar_night::ShownBuy {
+                                slot: i,
+                                name: clean_order_item_name(&name, &identity),
+                                price: parse_unit_price_from_lore(&lore).unwrap_or(0.0),
+                                units,
+                                filled: parse_filled_amount_from_lore(&lore)
+                                    .map_or(if claimable { units } else { 0 }, |(f, _)| f),
+                                claimable,
+                            });
                         }
                         if persistent_processed.read().contains(&name_key) {
                             continue;
@@ -7712,8 +7736,14 @@ async fn handle_window_interaction(
 
                 // Keep the persisted sell-offer records in line with the
                 // window. An empty read (window not filled yet) proves nothing.
+                // Buy orders to leave alone, by slot: filled night orders whose
+                // goods don't fit now, and goods collected for later.
+                let mut leave: Vec<usize> = Vec::new();
                 if orders_seen > 0 {
                     sync_sell_offers_with_window(&live_sells);
+                    let free = count_empty_player_slots(bot);
+                    leave = crate::bazaar_night::note_window(&live_buys, free);
+                    leave.extend(crate::bazaar_stock::note_window(&live_buys, &live_sells, free));
                 }
 
                 let total_orders = sell_orders.len() + buy_orders.len();
@@ -7731,8 +7761,16 @@ async fn handle_window_interaction(
                     std::time::Instant::now(),
                 );
                 claimable_seen += part_buys.len() - held_buys.len();
+                // Those of them that were counted above.
+                claimable_seen -= live_buys
+                    .iter()
+                    .filter(|b| b.claimable && leave.contains(&b.slot) && !held_buys.contains(&b.slot))
+                    .count();
                 for order in sell_orders.iter_mut().chain(buy_orders.iter_mut()) {
-                    if part_sells.contains(&order.0) || held_buys.contains(&order.0) {
+                    if part_sells.contains(&order.0)
+                        || held_buys.contains(&order.0)
+                        || leave.contains(&order.0)
+                    {
                         order.4 = false;
                     }
                 }
@@ -7799,7 +7837,9 @@ async fn handle_window_interaction(
                 let cancel_due = |o: &OrderEntry| {
                     // Only what is not sold yet comes back.
                     let unsold = o.6.saturating_sub(o.5.unwrap_or(0));
-                    !o.4 && order_age_cancel_reason(o.2.clone(), o.7, cancel_mins).is_some()
+                    // A click on a filled order claims it.
+                    !o.4 && !leave.contains(&o.0)
+                        && order_age_cancel_reason(o.2.clone(), o.7, cancel_mins).is_some()
                         && (o.2.as_ref().is_some_and(|(is_buy, _)| *is_buy)
                             || refund_has_room(&clean_order_item_name(&o.1, &o.2), unsold, free_slots))
                 };
@@ -7833,6 +7873,8 @@ async fn handle_window_interaction(
                         .collect();
                     match target.price_per_unit {
                         // Price given: pick the candidate whose unit price is closest.
+                        // Goods collected for later: only that very order, a click
+                        // on another one would claim what it holds.
                         Some(tgt_price) => candidates
                             .into_iter()
                             .min_by(|a, b| {
@@ -7840,10 +7882,19 @@ async fn handle_window_interaction(
                                 let db = (b.7 - tgt_price).abs();
                                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                             })
+                            .filter(|o| {
+                                (o.7 - tgt_price).abs() < 0.05
+                                    || !target.is_buy
+                                    || !crate::bazaar_stock::leaves_alone(&target.item_name)
+                            })
                             .cloned(),
                         // No price: first same-item, same-side order (legacy behaviour).
                         None => candidates.into_iter().next().cloned(),
                     }
+                } else if crate::bazaar_night::is_placing() {
+                    // Only a look, on the way into a long break: claimed goods
+                    // or a cancelled offer would lie here unsold all night.
+                    None
                 } else if !cancel_open {
                     // Always try claimable sell orders first (yield coins, no
                     // inventory space needed).
@@ -7880,7 +7931,7 @@ async fn handle_window_interaction(
                     sell_orders
                         .into_iter()
                         .next()
-                        .or_else(|| buy_orders.into_iter().next())
+                        .or_else(|| buy_orders.into_iter().find(|o| !leave.contains(&o.0)))
                 };
 
                 match chosen_order {

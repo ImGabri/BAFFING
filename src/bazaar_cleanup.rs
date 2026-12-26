@@ -83,10 +83,14 @@ pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
 }
 /// The last order pass before a rest break is running: flip intake is off and
 /// the process restarts right after it, so this is never cleared.
-/// Held sell offers go up at its end (`bazaar_sell_hold`).
+/// Held sell offers go up at its end (`bazaar_sell_hold`), then the night
+/// orders (`bazaar_night`).
 pub static PRE_BREAK: AtomicBool = AtomicBool::new(false);
 /// Cancels Hypixel confirmed in chat ("[Bazaar] Cancelled! ...") so far.
 pub static CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
+/// Those of them that were buy orders. A late line of a sell offer must not
+/// count as the cancel of a buy order: another one would go up next to it.
+pub static BUY_CANCELS_CONFIRMED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether order management goes on during the AH flip window: the login
 /// cleanup and the pre-break pass do.
@@ -533,14 +537,16 @@ fn learn_unstackable(inventory_json: &str, is_product: impl Fn(&str) -> bool) {
 /// Slots that stay free when a sell offer is cancelled and its goods come back.
 const REFUND_RESERVE: u64 = 3;
 
-/// Free slots a sell offer's goods need to come back when it is cancelled.
+/// Free slots a sell offer's goods need to come back when it is cancelled. No
+/// reserve for goods collected for later: a claim of theirs takes every free
+/// slot, so with a reserve an undercut offer of 31 books could never come back.
 pub fn refund_needs(name: &str, tag: Option<&str>, units: u64) -> u64 {
     let slots = if crate::utils::is_unstackable_item(name, tag) {
         units
     } else {
         units.div_ceil(64)
     };
-    slots + REFUND_RESERVE
+    slots + if crate::bazaar_stock::sells_now(name) { 0 } else { REFUND_RESERVE }
 }
 
 /// Whether the goods of a cancelled sell offer fit back into the inventory.
@@ -554,6 +560,14 @@ fn refund_fits(inventory_json: &str, name: &str, tag: &str, units: u64) -> bool 
 fn book_enchantments(slot: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
     let data = slot.get("nbt")?.get("minecraft:custom_data")?;
     data.get("ExtraAttributes").unwrap_or(data).get("enchantments")?.as_object()
+}
+
+/// The bazaar IDs of what lies in the inventory (slots 9..=44), one per slot.
+/// None when the inventory is unreadable.
+pub(crate) fn bazaar_ids_in_inventory(inventory_json: &str) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(inventory_json).ok()?;
+    let slots = v.get("slots")?.as_array()?;
+    Some(slots.iter().skip(9).take(36).filter_map(bazaar_id_of_slot).collect())
 }
 
 /// The bazaar ID of the goods in an inventory slot. An enchanted book carries
@@ -580,13 +594,14 @@ pub fn forced_instasell_ok_now(inventory_json: &str) -> Result<(), String> {
     forced_instasell_ok(inventory_json, quote, |id| {
         let name = crate::bazaar_market::display_name(id);
         crate::bazaar_pricing::never_sell(name.as_deref().unwrap_or(id), Some(id))
+            || crate::bazaar_stock::holds(id)
     })
 }
 
 /// Whether the last resort against a full inventory, "Sell Inventory Now", may
 /// go out. The button sells every bazaar good in the inventory to the best buy
 /// order, so a single good far below its offers, one that is never to be sold
-/// (`keep`, by product id), or a book that can't be read, forbids it. `quote`
+/// like that (`keep`, by product id), or a book that can't be read, forbids it. `quote`
 /// knows every product of the bazaar: what it doesn't know, and a book with
 /// several enchantments, the button leaves alone.
 fn forced_instasell_ok(
@@ -619,7 +634,7 @@ fn forced_instasell_ok(
     for (id, count) in units {
         let Some(q) = quote(&id) else { continue };
         if keep(&id) {
-            return Err(format!("{id} is on bazaar_never_sell_items"));
+            return Err(format!("{id} is never sold like that"));
         }
         let loss = (q.best_ask - q.best_bid).max(0.0) * count as f64;
         if q.best_bid < FORCED_INSTASELL_RATIO * q.best_ask && loss > FORCED_INSTASELL_LOSS {
@@ -681,10 +696,11 @@ const SETTLE_HELD: Duration = Duration::from_secs(30);
 /// One last look at the orders window before a rest break: collects what has
 /// filled and refreshes the order list the web panel shows during the break.
 /// Before a break of 15 min or more it also cancels the BUY orders and looks
-/// again whether they are gone. Last, the bazaar lots waiting for a sell offer
+/// again whether they are gone. Then the bazaar lots waiting for a sell offer
 /// go up as far as slots allow. At most about 25 + 60 (110 with 19 orders) + 30 s; skipped when
 /// bazaar flips are off (the bot then never touches the orders window on its
-/// own).
+/// own). Before a break of 3 h or more a few BUY orders of the bot's own follow,
+/// meant to fill during it (`bazaar_night`, 90 s at most).
 pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
     if !BAZAAR_FLIPS_ON.load(Ordering::Relaxed) || !IN_GAME.load(Ordering::Relaxed) {
         return;
@@ -753,6 +769,10 @@ pub async fn pre_break_refresh(queue: &CommandQueue, break_secs: u64) {
         warn!("[BzCleanup] {} buy order(s) still open going into the break", open);
     }
     crate::bazaar_sell_hold::settle_before_break(SETTLE_HELD).await;
+    // Without a read of the orders window the open orders are unknown.
+    if let Some((orders, _)) = seen.filter(|_| break_secs >= crate::bazaar_night::MIN_BREAK_SECS) {
+        crate::bazaar_night::place(queue, &orders).await;
+    }
 }
 
 /// Time for cancelling `orders` BUY orders before a break: 60 s, more from ten on.
@@ -760,13 +780,73 @@ fn cancel_time(orders: usize) -> Duration {
     Duration::from_secs((15 + 5 * orders as u64).max(60))
 }
 
-/// The BUY orders of an orders-window read.
+/// The BUY orders of an orders-window read that have to come down before a break.
+/// A completely filled one that waits for inventory room is no longer open, and
+/// goods collected for later go on filling (`bazaar_stock`).
 fn open_buys(seen: &Option<(Vec<IngameOrder>, usize)>) -> Vec<IngameOrder> {
     seen.iter()
         .flat_map(|(orders, _)| orders.iter())
-        .filter(|o| o.1)
+        .filter(|o| o.1 && !crate::bazaar_night::filled_and_waiting(&o.0, o.3, o.2))
+        .filter(|o| !crate::bazaar_stock::leaves_order(&o.0, o.3, o.2))
         .cloned()
         .collect()
+}
+
+/// Offer the bot's own goods that lie in the inventory, the most valuable lot
+/// first, none later than `until`. True when at least one was sent.
+///
+/// For the way into a long break: what the last looks claimed has no offer, and
+/// nobody else makes one (Coflnet's recommendations are off by then,
+/// [`inventory_lister`] waits 45 s or more).
+pub(crate) async fn offer_own_goods(queue: &CommandQueue, inventory_json: &str, until: Instant) -> bool {
+    let quote = |tag: &str| {
+        crate::bazaar_market::quote_by_tag(tag)
+            .map(|q| Quote { best_bid: q.best_bid, best_ask: q.best_ask })
+    };
+    let mut sent = false;
+    for (it, price) in own_goods(inventory_json, quote, crate::bazaar_ledger::held_units) {
+        if Instant::now() > until {
+            warn!("[BzCleanup] No time left to offer {} x{} before the break", it.name, it.count);
+            break;
+        }
+        info!("[BzCleanup] Sell offer {} x{} @ {:.1} before the break", it.name, it.count, price);
+        run_cmd(
+            queue,
+            CommandType::BazaarSellOrder {
+                item_name: it.name.clone(),
+                item_tag: Some(it.tag.clone()),
+                amount: it.count,
+                price_per_unit: price,
+            },
+            Duration::from_secs(20),
+        )
+        .await;
+        sent = true;
+    }
+    sent
+}
+
+/// The goods in the inventory that the bot bought ([`lister_may_list`]), each
+/// with its offer price, the most valuable lot first. The sell command raises a
+/// price under the item's floor by itself.
+fn own_goods(
+    inventory_json: &str,
+    quote: impl Fn(&str) -> Option<Quote>,
+    held_units: impl Fn(&str) -> u64,
+) -> Vec<(InvItem, f64)> {
+    let quotes: HashMap<String, Quote> = bazaar_ids_in_inventory(inventory_json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|tag| quote(&tag).map(|q| (tag, q)))
+        .collect();
+    let mut goods: Vec<(InvItem, f64)> = bazaar_items_in_inventory(inventory_json, &quotes)
+        .into_iter()
+        .filter(|i| lister_may_list(i.count, held_units(&i.name)))
+        .filter_map(|i| sell_offer_price(&quotes[&i.tag], false).map(|p| (i, p)))
+        .collect();
+    let value = |(i, p): &(InvItem, f64)| p * i.count as f64;
+    goods.sort_by(|a, b| value(b).total_cmp(&value(a)));
+    goods
 }
 
 // ── Inventory watch ─────────────────────────────────────────────────────────
@@ -889,18 +969,7 @@ pub async fn inventory_lister(
         let Some(inv) = inventory() else { continue };
         learn_unstackable(&inv, |t| crate::bazaar_market::quote_by_tag(t).is_some());
         let quotes: HashMap<String, Quote> = {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&inv) else { continue };
-            let tags: Vec<String> = v
-                .get("slots")
-                .and_then(|s| s.as_array())
-                .map(|a| {
-                    a.iter()
-                        .enumerate()
-                        .filter(|(i, _)| (9..=44).contains(i))
-                        .filter_map(|(_, x)| bazaar_id_of_slot(x))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let Some(tags) = bazaar_ids_in_inventory(&inv) else { continue };
             tags.into_iter()
                 .filter_map(|t| {
                     crate::bazaar_market::quote_by_tag(&t)
@@ -1015,7 +1084,7 @@ pub fn lister_may_list(inventory_units: u64, held: u64) -> bool {
 /// Enqueue a command and wait until the queue has finished it. Interruptible:
 /// a huge AH flip (Critical) takes over at once; the step it cut short is
 /// then simply not done (an unsold stack ends up in the instasell).
-async fn run_cmd(queue: &CommandQueue, cmd: CommandType, timeout: Duration) -> bool {
+pub(crate) async fn run_cmd(queue: &CommandQueue, cmd: CommandType, timeout: Duration) -> bool {
     let id = queue.enqueue(cmd, CommandPriority::High, true);
     let deadline = Instant::now() + timeout;
     while queue.contains_command_id(&id) {
@@ -1027,18 +1096,35 @@ async fn run_cmd(queue: &CommandQueue, cmd: CommandType, timeout: Duration) -> b
     true
 }
 
+/// The same, but a command that cannot start within `timeout` is taken back:
+/// later it would go out with a price of now. One that runs is waited for (the
+/// queue ends it after 20 s).
+pub(crate) async fn run_cmd_or_drop(queue: &CommandQueue, cmd: CommandType, timeout: Duration) {
+    let id = queue.enqueue(cmd, CommandPriority::High, true);
+    let deadline = Instant::now() + timeout;
+    while queue.contains_command_id(&id) {
+        if Instant::now() >= deadline && queue.remove_queued(&id) {
+            warn!("[Bazaar] A command could not start within {} s: dropped", timeout.as_secs());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 /// Cancel one order and wait for it. True only when Hypixel confirmed a cancel
 /// in chat meanwhile: the command also "finishes" when it was dropped, cut
-/// short by a buy, or when the click was ignored.
-async fn cancel_order(
+/// short by a buy, or when the click was ignored. A click on an order that holds
+/// goods claims them and cancels nothing.
+pub(crate) async fn cancel_order(
     queue: &CommandQueue,
     item_name: &str,
     is_buy: bool,
     price: f64,
     timeout: Duration,
 ) -> bool {
-    let before = CANCELS_CONFIRMED.load(Ordering::SeqCst);
-    run_cmd(
+    let confirmed = if is_buy { &BUY_CANCELS_CONFIRMED } else { &CANCELS_CONFIRMED };
+    let before = confirmed.load(Ordering::SeqCst);
+    run_cmd_or_drop(
         queue,
         CommandType::ManageOrders {
             cancel_open: true,
@@ -1051,11 +1137,11 @@ async fn cancel_order(
         timeout,
     )
     .await;
-    CANCELS_CONFIRMED.load(Ordering::SeqCst) != before
+    confirmed.load(Ordering::SeqCst) != before
 }
 
 /// Open the orders window (collect-only pass) and wait for its snapshot.
-async fn visit_orders(
+pub(crate) async fn visit_orders(
     queue: &CommandQueue,
     timeout: Duration,
 ) -> Option<(Vec<IngameOrder>, usize)> {
@@ -1201,6 +1287,17 @@ async fn run_inner(
             }
             continue;
         }
+        if *is_buy && crate::bazaar_night::waits_for_room(name, *price, *amount) {
+            info!(
+                "[BzCleanup] Leaving the filled buy order {} x{}: no room for its goods yet",
+                name, amount
+            );
+            continue;
+        }
+        if *is_buy && crate::bazaar_stock::leaves_order(name, *price, *amount) {
+            info!("[BzCleanup] Leaving the buy order {} x{}: collected for later", name, amount);
+            continue;
+        }
         // An undercut sell offer already at its floor would only be relisted
         // at the same price, losing its place in the queue.
         if !is_buy && sell_floor(name).is_some_and(|f| f >= *price - EPS) {
@@ -1248,6 +1345,8 @@ async fn run_inner(
     // 4. Sell what is in the inventory now: offers first, the rest instantly.
     tokio::time::sleep(Duration::from_secs(2)).await; // let cancelled items arrive
     let inv = inventory().ok_or("inventory not available")?;
+    // The lister, which does this in the daytime, has not looked yet.
+    learn_unstackable(&inv, |t| quotes.contains_key(t));
     let items = bazaar_items_in_inventory(&inv, &quotes);
     let limit = crate::bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
     let open_now = orders.len().saturating_sub(cancelled);
@@ -1378,6 +1477,47 @@ mod tests {
     }
 
     #[test]
+    fn before_a_long_break_the_bots_own_goods_go_on_offer() {
+        // 2026-12-23 02:01: books and jewels claimed in the pre-break pass.
+        let mut slots: Vec<_> = (9..24).map(|i| (i, "FUMING_POTATO_BOOK", 1)).collect();
+        slots.extend([
+            (24, "GLACITE_JEWEL", 5),
+            (25, "USERS_OWN", 64),
+            (26, "MIXED", 64),
+            (27, "MIXED", 1),
+            (28, "NO_SPREAD", 64),
+            (29, "NOT_ON_THE_BAZAAR", 1),
+        ]);
+        let quote = |tag: &str| match tag {
+            "FUMING_POTATO_BOOK" => Some(Quote { best_bid: 1_300_000.0, best_ask: 1_400_000.0 }),
+            "GLACITE_JEWEL" => Some(Quote { best_bid: 50_000.0, best_ask: 60_000.0 }),
+            "NO_SPREAD" => Some(Quote { best_bid: 100.0, best_ask: 100.1 }),
+            "NOT_ON_THE_BAZAAR" => None,
+            _ => Some(Quote { best_bid: 1_000_000.0, best_ask: 2_000_000.0 }),
+        };
+        // Units the bot bought and has not sold, those on offer included.
+        let held = |name: &str| match name {
+            "FUMING_POTATO_BOOK" => 19,
+            "GLACITE_JEWEL" => 5,
+            "MIXED" => 64, // one of the 65 is the user's
+            "USERS_OWN" => 0,
+            _ => 64,
+        };
+        let goods: Vec<_> = own_goods(&inventory_of(&slots), quote, held)
+            .into_iter()
+            .map(|(i, price)| (i.tag, i.count, price))
+            .collect();
+        assert_eq!(
+            goods,
+            [
+                ("FUMING_POTATO_BOOK".to_string(), 15, 1_399_999.9),
+                ("GLACITE_JEWEL".to_string(), 5, 59_999.9),
+            ]
+        );
+        assert!(own_goods("", quote, held).is_empty(), "inventory unreadable");
+    }
+
+    #[test]
     fn a_cancelled_offer_must_fit_back() {
         let books: Vec<_> = (9..40).map(|i| (i, "FUMING_POTATO_BOOK", 1)).collect();
         let full = inventory_of(&books); // 31 of 36 slots
@@ -1460,7 +1600,7 @@ mod tests {
         assert!(ok("").is_err());
         // On the owner's never-sell list: the button would sell it too.
         let kept = inventory_of(&[(9, "KEPT_GOOD", 1), (10, "FUMING_POTATO_BOOK", 1)]);
-        assert!(ok(&kept).unwrap_err().contains("bazaar_never_sell_items"));
+        assert!(ok(&kept).unwrap_err().contains("never sold like that"));
 
         let book = |enchants: serde_json::Value| {
             let mut v = vec![serde_json::Value::Null; 46];

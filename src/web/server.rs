@@ -149,6 +149,9 @@ struct CancelAuctionPayload {
 struct CancelBzOrderPayload {
     item_name: String,
     is_buy_order: bool,
+    /// Tells several orders of the same item apart.
+    #[serde(default)]
+    price_per_unit: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1673,7 +1676,7 @@ async fn cancel_bz_order(
             target_item: Some(crate::types::BazaarOrderTarget {
                 item_name: payload.item_name,
                 is_buy: payload.is_buy_order,
-                price_per_unit: None,
+                price_per_unit: payload.price_per_unit,
             }),
         },
         CommandPriority::Critical,

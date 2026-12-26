@@ -1101,10 +1101,10 @@ async function claimBzOrders() {
     await fetch('/api/claim_bz_orders', {method:'POST'});
 }
 
-async function cancelBzOrder(itemName, isBuyOrder) {
+async function cancelBzOrder(itemName, isBuyOrder, price) {
     const orderType = isBuyOrder ? 'BUY' : 'SELL';
     if (!confirm('Cancel ' + orderType + ' order for "' + itemName + '"?')) return;
-    await fetch('/api/cancel_bz_order', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({item_name: itemName, is_buy_order: isBuyOrder})});
+    await fetch('/api/cancel_bz_order', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({item_name: itemName, is_buy_order: isBuyOrder, price_per_unit: price})});
     fetchBazaarOrders();
 }
 
@@ -1360,7 +1360,7 @@ function renderBazaarOrders(orders) {
         const cancelBtn = document.createElement('button');
         cancelBtn.className = 'btn-x';
         cancelBtn.textContent = 'Cancel';
-        cancelBtn.addEventListener('click', () => cancelBzOrder(o.item_name, o.is_buy_order));
+        cancelBtn.addEventListener('click', () => cancelBzOrder(o.item_name, o.is_buy_order, o.price_per_unit));
         tr.lastElementChild.appendChild(cancelBtn);
         tbody.appendChild(tr);
     });
@@ -2206,6 +2206,10 @@ const CONFIG_SCHEMA = [
      help:'Counts while fewer than 6 of the order slots are free. The higher of the two minimums applies. 0 = no extra minimum. Applies after a restart.'},
     {key:'bazaar_own_picks', group:'bazaar', type:'text', label:'Own bazaar picks (off / log / on)', ph:'log',
      help:'on: buy the bot\'s own picks next to Coflnet\'s while order slots are free. log: only write to the log what it would buy, and how it would have gone. Applies after a restart.'},
+    {key:'bazaar_max_clicks_per_hour', group:'bazaar', type:'number', label:'Own picks: max clicks per hour', min:0, step:10,
+     help:'No own picks while the last hour of play had more clicks than this. A buy order takes about 12 with everything that follows. Applies after a restart.'},
+    {key:'bazaar_night_orders', group:'bazaar', type:'number', label:'Night buy orders (0 = off)', min:0, step:1,
+     help:'Up to this many buy orders of the bot\'s own go up right before a break of 3 h or more and stay open during it. Shorter breaks get none. Applies after a restart.'},
     {key:'bazaar_max_inventory_stacks', group:'bazaar', type:'number', label:'Max bazaar stacks in inventory', min:0, step:1,
      help:'At this many inventory slots of bazaar items the bot stops placing buy orders and puts the stacks up for sale after 2 minutes instead of 10. 0 = no cap.'},
     {key:'bazaar_instasell_leftovers', group:'bazaar', type:'bool', label:'Instasell bazaar leftovers',
