@@ -8,11 +8,11 @@
 //! a short rest break (`bazaar_night`) are picked by the same rule.
 //!
 //! Rule ([`pick`]): every product that passes the live BUY gates
-//! (`bazaar_gates`: skip list, margin, turnover, spike, order size), without
-//! an open order or unsold units; the best by [`rank`] wins, at most one per
-//! [`PICK_EVERY`]. Expected profit is the order value times the lower of the
-//! margin now and the 24 h median. Ranked by that alone the paper picks were
-//! single expensive units that trade once an hour: 38 of 307 filled.
+//! (`bazaar_gates`: skip list, margin, turnover, spike, weekly level, order
+//! size), without an open order or unsold units; the best by [`rank`] wins, at
+//! most one per [`PICK_EVERY`]. Expected profit is the order value times the
+//! lower of the margin now and the 24 h median. Ranked by that alone the paper
+//! picks were single expensive units that trade once an hour: 38 of 307 filled.
 //!
 //! Log lines, all `[BzPicker]`:
 //! - `OWN BUY <id> ...` a pick sent on to be bought (`"on"`);
@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::bazaar_gates::{decide_buy, expected_profit, net_margin, BuyDecision, BuyGateConfig, Exposure};
-use crate::bazaar_market::{self as market, MarketQuote};
+use crate::bazaar_market::{self as market, MarketQuote, Usual};
 use crate::bazaar_tracker::BazaarOrderTracker;
 use crate::types::BazaarFlipRecommendation;
 
@@ -210,12 +210,10 @@ impl std::fmt::Display for Outlook {
 /// bought. The product needs a day's median margin (at least an hour of
 /// history): without it one wide minute would win. `room` = the most units of it
 /// that may be bought.
-#[allow(clippy::too_many_arguments)]
 fn judge(
     tag: &str,
     q: MarketQuote,
-    median_mid: Option<f64>,
-    median_spread: f64,
+    usual: Usual,
     busy: Option<f64>,
     room: u64,
     limit_price: f64,
@@ -224,6 +222,7 @@ fn judge(
     if room == 0 {
         return None;
     }
+    let median_spread = usual.spread?;
     let bid = q.best_bid + 0.1;
     let book = tag.starts_with("ENCHANTMENT_");
     // Sized on the slower side of the book: what is bought must sell too.
@@ -235,8 +234,7 @@ fn judge(
         bid,
         1,
         Some(q),
-        median_mid,
-        Some(median_spread),
+        usual,
         Exposure::default(),
         max_units,
         cfg,
@@ -263,13 +261,13 @@ fn judge(
     })
 }
 
-/// Everything the rule would order now, best first. `history` gives a
-/// product's 24 h median mid and spread and its [`market::recent_trade`]; it
-/// is only asked for products that pass the cheap checks. `room` = the most
-/// units of a product that may be bought.
+/// Everything the rule would order now, best first. `history` gives what is
+/// usual for a product and its [`market::recent_trade`]; it is only asked for
+/// products that pass the cheap checks. `room` = the most units of a product
+/// that may be bought.
 pub fn pick(
     quotes: &HashMap<String, MarketQuote>,
-    history: impl Fn(&str) -> (Option<f64>, Option<f64>, Option<f64>),
+    history: impl Fn(&str) -> (Usual, Option<f64>),
     excluded: &HashSet<String>,
     room: impl Fn(&str) -> u64,
     limit_price: f64,
@@ -284,8 +282,8 @@ pub fn pick(
                 && !excluded.contains(*tag)
         })
         .filter_map(|(tag, q)| {
-            let (mid, spread, busy) = history(tag);
-            judge(tag, *q, mid, spread?, busy, room(tag), limit_price, cfg)
+            let (usual, busy) = history(tag);
+            judge(tag, *q, usual, busy, room(tag), limit_price, cfg)
         })
         .filter(|p| p.expected_profit >= MIN_PICK_PROFIT && p.rank >= MIN_RANK)
         .collect();
@@ -495,7 +493,7 @@ fn pick_now(
     excluded.extend(crate::bazaar_stock::tags());
     pick(
         quotes,
-        |t| (market::median_mid_24h(t), market::median_spread_24h(t), market::recent_trade(t)),
+        |t| (market::usual(t), market::recent_trade(t)),
         &excluded,
         room,
         crate::bazaar_limit::price(),
@@ -722,6 +720,11 @@ pub(crate) mod tests {
         MarketQuote { best_bid: bid, best_ask: ask, sell_moving_week: sells, buy_moving_week: buys }
     }
 
+    /// The medians of a day.
+    fn usual(mid: f64, spread: f64) -> Usual {
+        Usual { mid: Some(mid), spread: Some(spread), week: None }
+    }
+
     #[test]
     fn best_expected_profit_wins_and_the_live_gates_apply() {
         let cfg = BuyGateConfig::default();
@@ -748,13 +751,13 @@ pub(crate) mod tests {
         .map(|(t, q)| (t.to_string(), q))
         .collect();
         let medians = |t: &str| match t {
-            "NEW" => (None, None, None), // under an hour of history
-            "SPIKE" => (Some(105_000.0), Some(1.05), None),
-            t if t.starts_with("ENCH") => (Some(9_450_000.0), Some(1.1), None),
-            "RARE" => (Some(15_000_000.0), Some(1.14), None),
+            "NEW" => (Usual::default(), None), // under an hour of history
+            "SPIKE" => (usual(105_000.0, 1.05), None),
+            t if t.starts_with("ENCH") => (usual(9_450_000.0, 1.1), None),
+            "RARE" => (usual(15_000_000.0, 1.14), None),
             // The same as GOOD, but it hardly traded in the last 2 hours.
-            "QUIET" => (Some(105_000.0), Some(1.1), Some(0.4)),
-            _ => (Some(105_000.0), Some(1.1), Some(1.0)),
+            "QUIET" => (usual(105_000.0, 1.1), Some(0.4)),
+            _ => (usual(105_000.0, 1.1), Some(1.0)),
         };
         let excluded: HashSet<String> = ["HELD".to_string()].into_iter().collect();
         let picks = pick(&quotes, medians, &excluded, |_| MAX_UNITS, 0.005, &cfg);
@@ -767,6 +770,28 @@ pub(crate) mod tests {
         );
         assert!((picks[1].expected_profit - 876_250.0).abs() < 100.0, "{}", picks[1].expected_profit);
         assert_eq!(picks[1].price, 100_000.0);
+    }
+
+    #[test]
+    fn a_good_far_above_its_weekly_level_makes_way_for_the_next() {
+        let quotes: HashMap<String, MarketQuote> = [("HIGH", 504_000.0), ("NEXT", 336_000.0)]
+            .into_iter()
+            .map(|(t, week)| (t.to_string(), q(99_999.9, 110_000.0, week, week)))
+            .collect();
+        let picks = |level: Option<f64>| {
+            let history = |t: &str| {
+                let week = level.filter(|_| t == "HIGH");
+                (Usual { week, ..usual(105_000.0, 1.1) }, Some(1.0))
+            };
+            pick(&quotes, history, &HashSet::new(), |_| MAX_UNITS, 0.005, &BuyGateConfig::default())
+                .into_iter()
+                .map(|p| p.tag)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(picks(None), ["HIGH", "NEXT"]);
+        // Bought at 100,000: 14% and 16% above.
+        assert_eq!(picks(Some(100_000.0 / 1.14)), ["HIGH", "NEXT"]);
+        assert_eq!(picks(Some(100_000.0 / 1.16)), ["NEXT"]);
     }
 
     fn paper(amount: u64) -> Paper {

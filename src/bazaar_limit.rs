@@ -4,8 +4,8 @@
 //! What counts is putting an order up (buy order or sell offer, a relist
 //! again) and every instant buy or sale; cancelling gives nothing back. That
 //! is how the SkyHanni mod counts it, Hypixel shows no number. At the limit
-//! nothing can be sold either, so buying stops at [`BUY_UNTIL`] and the rest
-//! is kept for selling what the bot holds.
+//! nothing can be sold either, so buying stops before it ([`buy_until`]) and
+//! the rest is kept for selling what the bot holds.
 //!
 //! On 2026-12-25 the bot used 9.4 billion. Own picks can use it up, and then
 //! an order that turns much over for little costs a better one later. So a coin
@@ -24,11 +24,18 @@ use tracing::info;
 
 /// Coins per day.
 pub const DAILY_LIMIT: f64 = 15e9;
-/// No new buy orders once this much is used.
-const BUY_UNTIL: f64 = 14e9;
+/// Kept for selling: this much per hour of play left today and a rest on top
+/// (sell offers took 0.4B an hour on 2026-12-26), at most [`MOST_KEPT`].
+/// Whatever is left at 0:00 UTC is lost, so it shrinks towards midnight.
+const KEPT_PER_HOUR: f64 = 0.5e9;
+const KEPT_AT_LEAST: f64 = 0.15e9;
+const MOST_KEPT: f64 = 1e9;
+/// The count starts anew at 0:00 UTC by our clock, plus this much.
+const RESET_BUFFER_SECS: u64 = 5;
 /// A log line per this many coins.
 const LOG_EVERY: f64 = 1e9;
-/// Highest [`price`], and the one before anything is known.
+/// Highest [`price`], and the one before anything is known. A higher top (0.012
+/// or 0.015) earned nothing in the replay of 2026-12-26, on tight days either.
 const TOP_PRICE: f64 = 0.007;
 const START_PRICE: f64 = 0.003;
 /// Coins of trade per hour of play before anything is known.
@@ -85,11 +92,17 @@ impl Used {
         self.pace += (coins * 60.0 / minutes - self.pace) * share(PACE_MINUTES);
         // The pace without a price, and the one that just uses the limit up.
         let free = self.pace / (1.0 - PRICE_BITES * self.price);
-        let allowed = (BUY_UNTIL - self.coins).max(0.0) / hours_left.max(0.3);
+        let allowed = (buy_until(hours_left) - self.coins).max(0.0) / hours_left.max(0.3);
         let wanted = ((1.0 - allowed / free.max(1.0)) / PRICE_BITES).clamp(0.0, TOP_PRICE);
         self.price += (wanted - self.price) * share(PRICE_MINUTES);
         self
     }
+}
+
+/// No new buy orders once this much is used, with `hours_left` hours of play
+/// left before 0:00 UTC.
+fn buy_until(hours_left: f64) -> f64 {
+    DAILY_LIMIT - (KEPT_AT_LEAST + KEPT_PER_HOUR * hours_left.max(0.0)).min(MOST_KEPT)
 }
 
 struct State {
@@ -97,6 +110,8 @@ struct State {
     /// Coins since the last [`tick`], and when that was.
     fresh: f64,
     ticked: Option<Instant>,
+    /// Hours of play left today at the last [`tick`]; many before the first.
+    hours_left: f64,
 }
 
 static STATE: Lazy<Mutex<State>> = Lazy::new(|| {
@@ -112,6 +127,7 @@ static STATE: Lazy<Mutex<State>> = Lazy::new(|| {
         },
         fresh: 0.0,
         ticked: None,
+        hours_left: f64::MAX,
     })
 });
 
@@ -154,7 +170,7 @@ pub fn observe_chat_line(line: &str) {
     let Some(coins) = coins_in(line) else {
         return;
     };
-    let (before, now) = {
+    let (before, now, until) = {
         let mut state = STATE.lock();
         let before = state.used.on(today());
         state.used = Used {
@@ -162,7 +178,7 @@ pub fn observe_chat_line(line: &str) {
             ..before
         };
         state.fresh += coins;
-        (before, state.used)
+        (before, state.used, buy_until(state.hours_left))
     };
     if (now.coins / LOG_EVERY).floor() > (before.coins / LOG_EVERY).floor() {
         info!(
@@ -171,8 +187,8 @@ pub fn observe_chat_line(line: &str) {
             DAILY_LIMIT / 1e9,
             now.pace / 1e9,
             now.price,
-            if now.coins >= BUY_UNTIL {
-                ": no more buys today, the rest is for selling"
+            if now.coins >= until {
+                ": no buys for now, the rest is for selling"
             } else {
                 ""
             }
@@ -192,6 +208,7 @@ fn save(used: &Used) {
 pub fn tick(hours_left: f64) {
     let now = {
         let mut state = STATE.lock();
+        state.hours_left = hours_left;
         let coins = std::mem::take(&mut state.fresh);
         let last = state.ticked.replace(Instant::now());
         let minutes = last.map_or(0.0, |t| t.elapsed().as_secs_f64() / 60.0);
@@ -219,9 +236,32 @@ pub fn used_today() -> f64 {
     STATE.lock().used.on(today()).coins
 }
 
-/// Whether buying has to stop for today.
+/// Whether buying has to stop: what is left of today's limit is for selling.
 pub fn stops_buying() -> bool {
-    used_today() >= BUY_UNTIL
+    used_today() >= buy_until(STATE.lock().hours_left)
+}
+
+/// Whether an order of this value leaves what is kept for selling. Most orders
+/// are small against that, those of goods collected for later are not.
+pub fn has_room_for(coins: f64) -> bool {
+    used_today() + coins <= buy_until(STATE.lock().hours_left)
+}
+
+/// Hypixel turned an order down because the limit is reached. Not a player who
+/// writes the same words in chat.
+pub fn is_refusal(line: &str) -> bool {
+    line.split_once("You reached the daily limit").is_some_and(|(before, _)| {
+        !before.contains(':') && line.to_lowercase().contains("bazaar")
+    })
+}
+
+/// For how many seconds a refusal at this time (Unix seconds) holds: until
+/// 0:00 UTC. One right after it means that Hypixel counts anew a little later.
+pub fn refused_for(now: u64) -> u64 {
+    match now % 86_400 {
+        passed if passed < 600 => 60,
+        passed => 86_400 - passed + RESET_BUFFER_SECS,
+    }
 }
 
 #[cfg(test)]
@@ -299,5 +339,59 @@ pub(crate) mod tests {
             let used = Used { coins, ..day }.step(traded, 1.0, left);
             assert!((0.0..=TOP_PRICE).contains(&used.price) && used.pace >= 0.0);
         }
+        // 5B left for 10 hours: no higher than on other days.
+        assert!(play(Used { coins: 9e9, ..day }, 1.6e9, 8) <= TOP_PRICE);
+    }
+
+    #[test]
+    fn less_is_kept_for_selling_towards_midnight() {
+        for (hours, billions) in [
+            (f64::MAX, 14.0),
+            (1.7, 14.0),
+            (1.0, 14.35),
+            (0.2, 14.75),
+            (0.0, 14.85),
+        ] {
+            assert!((buy_until(hours) / 1e9 - billions).abs() < 1e-9, "{hours}");
+        }
+    }
+
+    #[test]
+    fn a_big_order_leaves_what_is_kept_for_selling() {
+        // 1 billion before the first look at the hours left.
+        for (used, coins, fits) in [
+            (13.5e9, 0.3e9, true),
+            (13.5e9, 0.6e9, false),
+            (14.2e9, 1e6, false),
+        ] {
+            USED.set(Some(used));
+            assert_eq!(has_room_for(coins), fits, "{used} + {coins}");
+        }
+    }
+
+    #[test]
+    fn only_hypixel_refuses_at_the_limit() {
+        for line in [
+            "[Bazaar] You reached the daily limit in items value that you may bid on the bazaar!",
+            "[Bazaar] You reached the daily limit of 15,000,000,000 coins!",
+        ] {
+            assert!(is_refusal(line), "{line}");
+        }
+        for line in [
+            "[214] [MVP+] Someone: You reached the daily limit on the bazaar!",
+            "You've reached the daily limit of coins you may earn from NPC shops.",
+            "[Bazaar] Buy Order Setup! 1x Booster Cookie for 14,000,000 coins.",
+        ] {
+            assert!(!is_refusal(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_holds_until_the_count_starts_anew() {
+        let midnight = 20_814 * 86_400;
+        assert_eq!(refused_for(midnight - 600), 605);
+        assert_eq!(refused_for(midnight + 600), 86_400 - 600 + 5);
+        // Just after midnight Hypixel is only a little late.
+        assert_eq!(refused_for(midnight + 5), 60);
     }
 }

@@ -22,7 +22,7 @@
 //! The cleanup always ends within [`MAX_SECS`], whatever happens, so it can
 //! never hold AH flips back for long.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1006,6 +1006,15 @@ const LIST_AFTER_AT_CAP: Duration = Duration::from_secs(120);
 /// after the claim (2026-12-25).
 const LIST_AFTER_NO_ROOM: Duration = Duration::from_secs(45);
 
+/// Goods the last round of [`inventory_lister`] did not touch because the
+/// user's own units are among them, by `good_key`.
+static LEFT_ALONE: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
+
+/// Whether the lister never offers what the inventory holds of this good.
+pub fn lister_leaves_alone(name: &str) -> bool {
+    LEFT_ALONE.lock().contains(&crate::bazaar_night::good_key(name))
+}
+
 /// Keep bazaar leftovers out of the inventory without instaselling: a bazaar
 /// stack that has sat in the inventory for 4 minutes (2 at the stack cap)
 /// gets a sell offer at the lowest offer −0.1, never below `sell_floor` (the
@@ -1029,7 +1038,7 @@ pub async fn inventory_lister(
     free_order_slots: impl Fn() -> usize,
 ) {
     let mut first_seen: HashMap<String, Instant> = HashMap::new();
-    let mut mixed_logged: std::collections::HashSet<String> = Default::default();
+    let mut mixed_logged: HashSet<String> = Default::default();
     let mut last_listed = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -1047,11 +1056,15 @@ pub async fn inventory_lister(
                 })
                 .collect()
         };
+        let mut left_alone = HashSet::new();
         let items: Vec<InvItem> = bazaar_items_in_inventory(&inv, &quotes)
             .into_iter()
             .filter(|i| {
                 let held = crate::bazaar_ledger::held_units(&i.name);
                 let ok = lister_may_list(i.count, held);
+                if !ok && held > 0 {
+                    left_alone.insert(crate::bazaar_night::good_key(&i.name));
+                }
                 if !ok && held > 0 && !mixed_logged.contains(&i.tag) {
                     info!(
                         "[BzInventory] Not listing {}: {} in the inventory but the bot bought only {} (a sell offer would take the rest too)",
@@ -1064,6 +1077,7 @@ pub async fn inventory_lister(
                 ok
             })
             .collect();
+        *LEFT_ALONE.lock() = left_alone;
         first_seen.retain(|tag, _| items.iter().any(|i| &i.tag == tag));
         let now = Instant::now();
         for it in &items {
@@ -1520,6 +1534,11 @@ async fn run_inner(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// For the tests of other modules: the lister doesn't offer this good.
+    pub(crate) fn leave_alone(name: &str) {
+        LEFT_ALONE.lock().insert(crate::bazaar_night::good_key(name));
+    }
 
     /// There is one orders window: tests that play it take turns.
     pub(crate) static WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

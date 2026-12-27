@@ -20,7 +20,8 @@
 //!   hands out what fits into the inventory, the rest stays in the order (4 of 4
 //!   claims without enough room, December 2026). That part goes on offer like any
 //!   other goods in the inventory, and the next claim waits until fewer than
-//!   `offers` sell offers of the good are open.
+//!   `offers` sell offers of the good are open and an order slot is free: other
+//!   buys leave one ([`to_claim`]).
 //!
 //! What is open and filled comes from the orders window alone, so a restart loses
 //! nothing. All log lines start with `[BzStock]`.
@@ -40,9 +41,7 @@ use tracing::{info, warn};
 use crate::bazaar_cleanup as cleanup;
 use crate::bazaar_market as market;
 use crate::bazaar_night::{good_key, ShownBuy};
-use crate::bazaar_tracker::{
-    BazaarOrderTracker, BAZAAR_BUY_MIN_FREE_SLOTS, BAZAAR_ORDER_LIMIT, SELL_RESERVED_SLOTS,
-};
+use crate::bazaar_tracker::{BazaarOrderTracker, BAZAAR_BUY_MIN_FREE_SLOTS, BAZAAR_ORDER_LIMIT};
 use crate::state::CommandQueue;
 use crate::types::CommandType;
 
@@ -338,6 +337,23 @@ pub fn sells_now(name: &str) -> bool {
     PLAN.read().active(name, now).is_some_and(|g| now >= g.sell_from)
 }
 
+/// Goods to be sold now that still lie in their orders, by `good_key`. They are
+/// claimed only while an order slot is free for their offer ([`note_window`]), so
+/// buys leave one (`bazaar_sell_hold::lots_waiting`). `offered` = the goods of our
+/// sell offers, one entry each.
+pub fn to_claim(offered: &[String]) -> Vec<String> {
+    let (plan, seen, now) = (PLAN.read(), SEEN.lock(), Utc::now());
+    let mut keys = Vec::new();
+    for g in plan.goods.iter().filter(|g| now >= g.sell_from) {
+        let key = good_key(&g.name);
+        let offers = offered.iter().filter(|o| **o == key).count();
+        if offers < g.offers && seen.of(g).iter().any(|b| b.claimable) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
 /// Whether the plan has this product id. Its goods are never sold instantly.
 pub fn holds(tag: &str) -> bool {
     PLAN.read().goods.iter().any(|g| g.tag == tag)
@@ -371,6 +387,17 @@ enum Step {
     Order(u64, f64),
     /// This one comes down, so that it can go back up on top.
     TakeDown(ShownBuy),
+}
+
+/// Whether the coins above the plan's floor (`purse`) and what is left of the
+/// daily bazaar limit are enough for a step.
+fn affordable(step: &Step, purse: f64) -> bool {
+    let (coins, purse) = match step {
+        Step::Order(units, price) => (*units as f64 * price, purse),
+        // What comes back pays for the next order; the limit counts both.
+        Step::TakeDown(o) => (o.units as f64 * o.price, f64::MAX),
+    };
+    purse >= coins && crate::bazaar_limit::has_room_for(coins)
 }
 
 /// The next step for a good, if any. `orders` are its orders in the window,
@@ -481,11 +508,8 @@ pub async fn run(ctx: Context) {
             last_report = Some(Instant::now());
         }
         let mut steps = next_steps(&plan, &mut progress, now);
-        let purse = (ctx.purse)().unwrap_or(0) as f64;
-        steps.retain(|(_, step)| match step {
-            Step::Order(units, price) => purse >= plan.keep_purse as f64 + *units as f64 * price,
-            Step::TakeDown(_) => true, // the next order costs about what comes back
-        });
+        let purse = (ctx.purse)().unwrap_or(0) as f64 - plan.keep_purse as f64;
+        steps.retain(|(_, step)| affordable(step, purse));
         SLOTS_WANTED.store(steps.len(), Ordering::Relaxed);
         // Started now, a command must not run into the AH flip window: the queue
         // drops it there.
@@ -494,13 +518,12 @@ pub async fn run(ctx: Context) {
             || crate::stealth::countdown_due_now()
             || (ctx.in_ah_window)()
             || !ctx.queue.is_empty()
-            || crate::bazaar_limit::stops_buying()
             || (ctx.at_limit)()
         {
             continue;
         }
         let limit = BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
-        let free_slot = ctx.tracker.order_count() + SELL_RESERVED_SLOTS < limit;
+        let free_slot = ctx.tracker.order_count() + ctx.tracker.slots_for_sells() < limit;
         // One at a time, the next one with fresh numbers.
         let next = steps.into_iter().find(|(_, s)| free_slot || matches!(s, Step::TakeDown(_)));
         let Some((g, step)) = next else { continue };
@@ -634,18 +657,19 @@ fn report(plan: &Plan, now: DateTime<Utc>) -> bool {
 pub(crate) mod tests {
     use super::*;
 
-    /// For the tests of other modules: this good has been collected and is kept
-    /// to be sold later.
-    pub(crate) fn keep_for_later(tag: &str, name: &str) {
-        let hours = |h: i64| Utc::now() + chrono::Duration::hours(h);
+    /// For the tests of other modules: this good has been collected, 100 units lie
+    /// in an order. It is sold from `hours` after now on, two offers at a time.
+    pub(crate) fn collected(tag: &str, name: &str, hours: i64) {
+        let at = |h: i64| Utc::now() + chrono::Duration::hours(h);
         PLAN.write().goods.push(Good {
             tag: tag.into(),
             name: name.into(),
-            buy_from: hours(-2),
-            buy_until: hours(-1),
-            sell_from: hours(1),
+            buy_from: at(hours - 3),
+            buy_until: at(hours - 2),
+            sell_from: at(hours),
             ..Plan::parse(BOOKS).unwrap().goods.remove(0)
         });
+        SEEN.lock().buys.push(shown(9, name, 1_000.0, 100, 256));
     }
 
     const BOOKS: &str = r#"{"goods": [
@@ -729,6 +753,20 @@ pub(crate) mod tests {
         assert_eq!(next(&[empty.clone()], 1_400_000.0, 99), None);
         // Down: the next one goes up right away, also with the first still open.
         assert_eq!(next(&[first], 1_326_000.0, 10), order(256, 1_326_000.1));
+    }
+
+    #[test]
+    fn a_step_fits_into_the_purse_and_the_daily_limit() {
+        let order = Step::Order(200, 1e6);
+        let down = Step::TakeDown(shown(9, "Fuming Potato Book", 1e6, 3, 200));
+        let fits = |used: f64, purse: f64| {
+            crate::bazaar_limit::tests::USED.set(Some(used));
+            (affordable(&order, purse), affordable(&down, purse))
+        };
+        assert_eq!(fits(5e9, 200e6), (true, true));
+        // Its coins come back when it comes down, what it took of the limit not.
+        assert_eq!(fits(5e9, 199e6), (false, true));
+        assert_eq!(fits(13.9e9, 500e6), (false, false));
     }
 
     #[test]

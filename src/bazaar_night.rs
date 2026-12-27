@@ -62,7 +62,7 @@ use crate::bazaar_gates::{
     Exposure, MAX_UNSTACKABLE_LOT,
 };
 use crate::bazaar_ledger::{held_names, item_key};
-use crate::bazaar_market::{self as market, DayMedians, MarketQuote};
+use crate::bazaar_market::{self as market, DayMedians, MarketQuote, Usual};
 use crate::bazaar_picker as picker;
 use crate::bazaar_tracker::{BazaarOrderTracker, BAZAAR_ORDER_LIMIT, SELL_RESERVED_SLOTS};
 use crate::state::CommandQueue;
@@ -196,8 +196,7 @@ fn judge(
         q.best_bid + 0.1,
         wanted,
         Some(q),
-        Some(day.mid),
-        Some(day.spread),
+        Usual { mid: Some(day.mid), spread: Some(day.spread), week: day.week },
         Exposure::default(),
         max_units,
         cfg,
@@ -290,11 +289,11 @@ struct Allowance {
 }
 
 impl Allowance {
-    /// `free_slots` = free order slots; those reserved for sell offers stay
-    /// free. Without a known purse nothing is bought.
-    fn new(wanted: usize, free_slots: usize, purse: Option<u64>) -> Self {
+    /// Of the free order slots `kept` stay free for sell offers. Without a known
+    /// purse nothing is bought.
+    fn new(wanted: usize, free_slots: usize, kept: usize, purse: Option<u64>) -> Self {
         Self {
-            orders: wanted.min(free_slots.saturating_sub(SELL_RESERVED_SLOTS)),
+            orders: wanted.min(free_slots.saturating_sub(kept)),
             coins: purse.unwrap_or(0) as f64 * PURSE_SHARE,
         }
     }
@@ -870,7 +869,8 @@ async fn place_orders(
         }
         Kind::Break => for_break(&quotes, &HashSet::new()),
     };
-    let left = Allowance::new(orders, free_order_slots(&ctx.tracker), (ctx.purse)());
+    let kept = slots_for_sells(&ctx.tracker);
+    let left = Allowance::new(orders, free_order_slots(&ctx.tracker), kept, (ctx.purse)());
     info!(
         "[BzNight] {} good(s) fit the {} rule, room for {} order(s) and {:.0}M",
         picks.len(),
@@ -1022,6 +1022,12 @@ fn owned_now(tracker: &BazaarOrderTracker, open: &[IngameOrder], inventory_json:
     }
 }
 
+/// Order slots that stay free for sell offers: two at least, whatever the
+/// setting is, for what the login cleanup has to offer.
+fn slots_for_sells(tracker: &BazaarOrderTracker) -> usize {
+    tracker.slots_for_sells().max(SELL_RESERVED_SLOTS)
+}
+
 /// Free order slots: the lower of the last look at the window and the tracker.
 fn free_order_slots(tracker: &BazaarOrderTracker) -> usize {
     let tracked = BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed).saturating_sub(tracker.order_count());
@@ -1052,7 +1058,7 @@ mod tests {
 
     /// A day that looked like this quote.
     fn day(q: MarketQuote) -> DayMedians {
-        DayMedians { mid: q.mid(), spread: q.spread_ratio().unwrap(), bid: q.best_bid }
+        DayMedians { mid: q.mid(), spread: q.spread_ratio().unwrap(), bid: q.best_bid, week: None }
     }
 
     /// The live settings: 45M per order, 10% of the volume in the daytime.
@@ -1104,6 +1110,7 @@ mod tests {
             // Each fails one part of the rule.
             ("JUMPED", wide),
             ("SPIKED", wide),
+            ("HIGH_ALL_DAY", wide),
             ("YOUNG", wide),
             ("NAMELESS", wide),
             ("THIN", q(99_999.9, 102_000.0, 5_000.0)),    // 0.9% net
@@ -1134,6 +1141,7 @@ mod tests {
                     "YOUNG" => None,
                     "JUMPED" => Some(DayMedians { bid: usual.bid / 1.04, ..usual }),
                     "SPIKED" => Some(DayMedians { mid: usual.mid / 1.11, ..usual }),
+                    "HIGH_ALL_DAY" => Some(DayMedians { week: Some(usual.bid / 1.16), ..usual }),
                     "USUALLY_THIN" => Some(DayMedians { spread: 1.04, ..usual }),
                     _ => Some(usual),
                 }
@@ -1193,6 +1201,7 @@ mod tests {
             ("SHARD_POWER_DRAGON", q(49_999.9, 55_000.0, 3_000.0)),
             // Never, whatever the market says.
             ("SHARD_PACKMASTER", wide),
+            ("BREAK_TEST_HIGH", wide),
             ("BREAK_TEST_NAMELESS", wide),
             ("BREAK_TEST_SKIPPED", wide),
             ("BREAK_TEST_OWNED", wide),
@@ -1209,10 +1218,12 @@ mod tests {
         for (tag, q) in &quotes {
             market::tests::note_day(tag, *q);
         }
+        market::tests::note_week("BREAK_TEST_BEST", 100_000.0 / 1.14);
+        market::tests::note_week("BREAK_TEST_HIGH", 100_000.0 / 1.16);
         // Sent a moment ago: its order has just been cancelled.
         picker::tests::note_sent("BREAK_TEST_BEST", 1);
         picker::tests::note_sent("BREAK_TEST_LOST", 2);
-        crate::bazaar_stock::tests::keep_for_later("BREAK_TEST_COLLECTED", "break test collected");
+        crate::bazaar_stock::tests::collected("BREAK_TEST_COLLECTED", "break test collected", 1);
         crate::bazaar_pricing::configure_sell_lists(&[], &["NIGHT_TEST_KEPT".to_string()]);
         crate::bazaar_gates::block_no_exit("night test stuck");
         crate::craft_engine::tests::run_job(9);
@@ -1295,16 +1306,24 @@ mod tests {
 
     #[test]
     fn two_slots_stay_free_and_a_third_of_the_purse_is_the_limit() {
-        assert_eq!(Allowance::new(4, 9, Some(900)), Allowance { orders: 4, coins: 300.0 });
-        assert_eq!(Allowance::new(8, 9, Some(900)).orders, 7);
-        assert_eq!(Allowance::new(4, 2, Some(900)).orders, 0);
-        assert_eq!(Allowance::new(4, 0, Some(900)).orders, 0);
+        assert_eq!(Allowance::new(4, 9, 2, Some(900)), Allowance { orders: 4, coins: 300.0 });
+        assert_eq!(Allowance::new(8, 9, 2, Some(900)).orders, 7);
+        assert_eq!(Allowance::new(4, 2, 2, Some(900)).orders, 0);
+        assert_eq!(Allowance::new(4, 0, 2, Some(900)).orders, 0);
+        // More only for the lots that wait, fewer never.
+        let tracker = BazaarOrderTracker::new_in_memory();
+        for (reserved, lots, kept) in [(2, 0, 2), (2, 3, 3), (0, 1, 2), (4, 1, 4)] {
+            tracker.reserve_sell_slots(reserved);
+            crate::bazaar_sell_hold::tests::WAITING.set(Some(lots));
+            assert_eq!(slots_for_sells(&tracker), kept, "{reserved} reserved, {lots} waiting");
+        }
+        crate::bazaar_sell_hold::tests::WAITING.set(Some(0));
         // 100M of a 300M purse: 45M twice, then only what still fits.
         let q = q(999_999.9, 1_100_000.0, 1_000.0);
         let big = picked("X", q, day(q)).unwrap();
         assert_eq!(big.value(), 45e6);
         let small = Pick { units: 10, ..big.clone() };
-        let mut left = Allowance::new(8, 21, Some(300_000_000));
+        let mut left = Allowance::new(8, 21, 2, Some(300_000_000));
         for _ in 0..2 {
             assert!(left.allows(&big));
             left.take(&big);
@@ -1314,8 +1333,8 @@ mod tests {
         left.take(&small);
         assert!(!left.allows(&small));
         assert_eq!(left.orders, 5);
-        assert!(!Allowance::new(8, 21, None).allows(&small), "purse unknown");
-        assert!(!Allowance::new(0, 21, Some(u64::MAX)).allows(&small));
+        assert!(!Allowance::new(8, 21, 2, None).allows(&small), "purse unknown");
+        assert!(!Allowance::new(0, 21, 2, Some(u64::MAX)).allows(&small));
     }
 
     #[test]
@@ -1541,7 +1560,7 @@ mod tests {
             ran.lock().push(format!("picked {}", p.name));
             Pick { ranked: Some((0.5, 3e5)), ..p }
         });
-        let left = Allowance::new(8, 4, Some(100_000_000));
+        let left = Allowance::new(8, 4, 2, Some(100_000_000));
         place_picks(&queue, Kind::Break, next, left, &block, deadline).await;
         assert_eq!(
             *ran.lock(),

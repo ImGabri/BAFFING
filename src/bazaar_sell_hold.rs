@@ -17,8 +17,11 @@
 //! a restart (as does the login cleanup). Small lots are not held at the
 //! stack cap, with little inventory room, in the login cleanup or before a
 //! break ([`settle_before_break`]).
+//!
+//! Buys leave an order slot free for every lot that will need one soon, also
+//! before its sell is asked for: [`lots_waiting`] counts them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,6 +30,7 @@ use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use crate::bazaar_ledger::item_key;
+use crate::bazaar_night::good_key;
 use crate::bazaar_tracker::{BazaarOrderTracker, BAZAAR_ORDER_LIMIT};
 use crate::state::CommandQueue;
 use crate::types::{CommandPriority, CommandType};
@@ -51,6 +55,11 @@ const MAX_SENDS: u32 = 5;
 /// A held item missing from the inventory is forgotten after this long; a
 /// fresh claim or refund can take a moment to show up.
 const GONE_AFTER: Duration = Duration::from_secs(10);
+/// With an order slot free a lot gets its offer within minutes. One without after
+/// this long is a ghost: units that the ledger has and we don't.
+const GHOST_AFTER: Duration = Duration::from_secs(600);
+/// Longest time counted between two looks: nobody knows what was in between.
+const LOOK_GAP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoldReason {
@@ -298,6 +307,96 @@ pub fn holds(item_name: &str) -> bool {
     STATE.lock().held.contains_key(&item_key(item_name))
 }
 
+// ── Lots that will need a slot ──────────────────────────────────────────────
+
+/// A good in the ledger that has no sell offer up.
+struct Wait {
+    units: u64,
+    /// For how long an order slot was free meanwhile. A full book is no reason
+    /// to give a lot up.
+    waited: Duration,
+    looked_at: Instant,
+}
+
+/// By [`good_key`].
+static WAITS: Lazy<Mutex<HashMap<String, Wait>>> = Lazy::new(Default::default);
+
+/// Lots that will need an order slot soon: goods the bot has in its hands and not
+/// on offer, claimed or back from a cancelled offer, and goods to be sold now that
+/// still lie in their orders (`bazaar_stock`). Buys leave as many slots free
+/// (`BazaarOrderTracker::slots_for_sells`).
+pub fn lots_waiting(tracker: &BazaarOrderTracker) -> usize {
+    // All tests share one ledger: there each says how many lots wait.
+    #[cfg(test)]
+    if let Some(lots) = tests::WAITING.get() {
+        return lots;
+    }
+    goods_waiting(tracker, Instant::now()).len()
+}
+
+fn goods_waiting(tracker: &BazaarOrderTracker, now: Instant) -> HashSet<String> {
+    let orders = tracker.get_orders();
+    let goods_of = |buys: bool| -> Vec<String> {
+        let side = orders.iter().filter(|o| o.is_buy_order == buys);
+        side.map(|o| good_key(&o.item_name)).collect()
+    };
+    let (ordered, offered) = (goods_of(true), goods_of(false));
+    let goods = without_offer(&offered);
+    let mut waiting = not_ghosts(&mut WAITS.lock(), goods, orders.len() < limit(), now);
+    for h in STATE.lock().held.values() {
+        let key = good_key(&h.name);
+        if h.reason == Some(HoldReason::Filling) && ordered.contains(&key) {
+            // It goes up when its buy order is done, and that frees a slot.
+            waiting.remove(&key);
+        } else {
+            // No ghost, and it needs a slot even with another offer of the good up.
+            waiting.insert(key);
+        }
+    }
+    waiting.extend(crate::bazaar_stock::to_claim(&offered));
+    waiting
+}
+
+/// The goods in the ledger that have no offer up and will get one, with their
+/// units. A buy order that is still open changes nothing: what it has handed out
+/// needs a slot next to it.
+fn without_offer(offered: &[String]) -> HashMap<String, u64> {
+    let mut goods = HashMap::new();
+    for name in crate::bazaar_ledger::held_names() {
+        let key = good_key(&name);
+        let tag = crate::bazaar_market::tag_for_name(&name);
+        if !offered.contains(&key)
+            && !crate::bazaar_pricing::never_sell(&name, tag.as_deref())
+            && !crate::bazaar_cleanup::lister_leaves_alone(&name)
+        {
+            *goods.entry(key).or_default() += crate::bazaar_ledger::held_units(&name);
+        }
+    }
+    goods
+}
+
+/// Those of `goods` that have not waited too long.
+fn not_ghosts(
+    waits: &mut HashMap<String, Wait>,
+    goods: HashMap<String, u64>,
+    slot_free: bool,
+    now: Instant,
+) -> HashSet<String> {
+    waits.retain(|key, _| goods.contains_key(key));
+    for (key, units) in goods {
+        let new = Wait { units, waited: Duration::ZERO, looked_at: now };
+        let w = waits.entry(key).or_insert(new);
+        if units > w.units {
+            w.waited = Duration::ZERO; // another lot came in
+        } else if slot_free {
+            w.waited += now.saturating_duration_since(w.looked_at).min(LOOK_GAP);
+        }
+        (w.units, w.looked_at) = (units, now);
+    }
+    let real = waits.iter().filter(|(_, w)| w.waited < GHOST_AFTER);
+    real.map(|(key, _)| key.clone()).collect()
+}
+
 // ── The gate and the release ────────────────────────────────────────────────
 
 /// Units of an item in the inventory (slots 9..=44). Enchanted books don't
@@ -508,8 +607,14 @@ pub async fn settle_before_break(max: Duration) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local!(
+        /// For the tests of other modules: how many lots wait for their offer.
+        pub(crate) static WAITING: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(Some(0)) }
+    );
 
     const LIMIT: usize = 21;
 
@@ -615,6 +720,116 @@ mod tests {
         // Sold or listed by other means: forgotten.
         assert!(s.next(&lots(&[("jaderald", lot(0, false))]), LIMIT, t0 + secs(1_300)).is_none());
         assert!(s.held.is_empty());
+    }
+
+    #[test]
+    fn a_lot_needs_a_slot_until_its_offer_is_up() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let waiting = || {
+            let goods = goods_waiting(&tracker, Instant::now()).into_iter();
+            let mut goods: Vec<String> = goods.filter(|g| g.starts_with("slot test")).collect();
+            goods.sort();
+            goods
+        };
+        let claim = |name: &str| crate::bazaar_ledger::record_buy_claim(name, 4, 1_000.0);
+        assert!(waiting().is_empty());
+        // Claimed from an order that is still open for the rest of it.
+        tracker.add_order("Slot Test Gem".into(), 128, 1_000.0, true);
+        claim("\u{e003} Slot Test Gem");
+        assert_eq!(waiting(), ["slot test gem"]);
+        // Coflnet's name for a book lacks the "Ultimate".
+        claim("Ultimate Slot Test V");
+        assert_eq!(waiting(), ["slot test gem", "slot test v"]);
+        tracker.add_order("Slot Test V".into(), 4, 1_100.0, false);
+        assert_eq!(waiting(), ["slot test gem"]);
+        // Its offer comes down to go back up at a lower price.
+        tracker.remove_order("Slot Test V", false);
+        assert_eq!(waiting(), ["slot test gem", "slot test v"]);
+        tracker.add_order("Slot Test V".into(), 4, 1_050.0, false);
+
+        // Collected to be sold later: what is claimed goes on offer like other goods.
+        crate::bazaar_stock::tests::collected("SLOT_TEST_STOCK", "Slot Test Stock", 1);
+        assert_eq!(waiting(), ["slot test gem"], "all of it lies in its order");
+        claim("Slot Test Stock");
+        assert_eq!(waiting(), ["slot test gem", "slot test stock"]);
+        tracker.add_order("Slot Test Stock".into(), 4, 1_100.0, false);
+
+        // Goods that get no offer now: on the never-sell list, parts of a craft, or
+        // with units of the user among them.
+        crate::bazaar_pricing::configure_sell_lists(&[], &["NIGHT_TEST_KEPT".to_string()]);
+        crate::craft_engine::tests::run_job(9);
+        crate::bazaar_cleanup::tests::leave_alone("Slot Test Mixed");
+        for name in ["Night Test Kept", "Devourer", "Slot Test Mixed"] {
+            claim(name);
+            assert_eq!(crate::bazaar_ledger::held_units(name), 4, "{name}");
+            assert!(!goods_waiting(&tracker, Instant::now()).contains(&good_key(name)), "{name}");
+        }
+
+        // Held until a slot is free: also with another offer of the good up.
+        let hold = |name: &str, filling: bool| {
+            let mut s = SellHold::default();
+            if !filling {
+                s.refused(LIMIT, Instant::now());
+            }
+            assert!(s.offer(name, None, 1_100.0, lot(4, filling), LIMIT, Instant::now()).is_some());
+            STATE.lock().held.extend(s.held);
+        };
+        hold("Slot Test V", false);
+        assert_eq!(waiting(), ["slot test gem", "slot test v"]);
+        note_placed("Slot Test V", false);
+        assert_eq!(waiting(), ["slot test gem"]);
+        // Held for its rest: the slot of its buy order will do, once that is done.
+        hold("Slot Test Gem", true);
+        assert!(waiting().is_empty());
+        tracker.remove_order("Slot Test Gem", true);
+        assert_eq!(waiting(), ["slot test gem"]);
+        note_placed("Slot Test Gem", false);
+        // Sold: nothing is left to offer.
+        crate::bazaar_ledger::record_sale("Slot Test Gem", 4, 4_400.0);
+        assert!(waiting().is_empty());
+    }
+
+    #[test]
+    fn goods_to_be_sold_from_their_orders_need_a_slot_before_the_claim() {
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let need = || goods_waiting(&tracker, Instant::now()).contains("sale test good");
+        let sale = |hours| {
+            crate::bazaar_stock::tests::collected("SALE_TEST_GOOD", "Sale Test Good", hours)
+        };
+        sale(1);
+        assert!(!need(), "not its time yet");
+        sale(-1);
+        assert!(need());
+        // The next claim comes while fewer offers are up than the plan allows: two.
+        tracker.add_order("Sale Test Good".into(), 30, 1_100.0, false);
+        assert!(need());
+        tracker.add_order("Sale Test Good".into(), 30, 1_100.0, false);
+        assert!(!need());
+    }
+
+    #[test]
+    fn a_ghost_of_the_ledger_loses_its_slot_after_ten_minutes() {
+        let t0 = Instant::now();
+        let mut waits = HashMap::new();
+        let mut counts = |units: u64, slot_free: bool, at: u64| {
+            let goods = HashMap::from([("ghost".to_string(), units)]);
+            !not_ghosts(&mut waits, goods, slot_free, t0 + secs(at)).is_empty()
+        };
+        // In a full book nothing can be offered, however long that lasts.
+        assert!((0..=60).all(|i| counts(5, false, 60 * i)));
+        // Ten minutes with a slot free are enough. Nobody looked for an hour: that
+        // counts as one minute.
+        assert!((61..=65).all(|i| counts(5, true, 60 * i)));
+        assert!((125..=128).all(|i| counts(5, true, 60 * i)));
+        assert!(!counts(5, true, 60 * 129));
+        assert!(!counts(3, false, 60 * 130), "fewer units, or a full book, change nothing");
+        // Another lot of the good comes in.
+        assert!(counts(7, true, 60 * 131));
+        assert!((132..=140).all(|i| counts(7, true, 60 * i)));
+        assert!(!counts(7, true, 60 * 141));
+        // Its offer goes up. When it comes down again, that is a new wait.
+        assert!(not_ghosts(&mut waits, HashMap::new(), true, t0 + secs(9_000)).is_empty());
+        assert!(waits.is_empty());
     }
 
     #[test]

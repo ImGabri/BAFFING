@@ -148,8 +148,13 @@ pub fn vanilla_chat_text(text: &str) -> String {
 /// title-cased item name with its colour codes removed. COFL's `placeOrder`
 /// names can carry them (`§cRed Gift`), and `to_title_case` alone would turn
 /// that into `§cred Gift`.
+///
+/// The search does not know tags; it then shows our own inventory below an
+/// empty result, and the item is found there by its name. An enchanted book
+/// lies there as "Enchanted Book", so a book is searched by name (2026-12-26:
+/// 17 of 17 tag searches for books found nothing).
 pub fn bazaar_search_term(item_name: &str, item_tag: Option<&str>) -> String {
-    match item_tag.filter(|t| !t.is_empty()) {
+    match item_tag.filter(|t| !t.is_empty() && !t.starts_with("ENCHANTMENT_")) {
         Some(tag) => tag.to_string(),
         None => to_title_case(&remove_minecraft_colors(item_name)),
     }
@@ -216,6 +221,10 @@ mod tests {
             "RED_GIFT"
         );
         assert_eq!(bazaar_search_term("§cRed Gift", Some("")), "Red Gift");
+        assert_eq!(
+            bazaar_search_term("§9Swarm I", Some("ENCHANTMENT_ULTIMATE_SWARM_1")),
+            "Swarm I"
+        );
     }
 
     #[test]

@@ -172,6 +172,37 @@ fn retry_backoff_secs(failures: u32) -> u64 {
     (3u64 << failures.saturating_sub(1).min(5)).min(60)
 }
 
+/// Whether Coflnet says that it could not set this connection up: "[Coflnet]:
+/// Whoops, we are very sorry but the connection setup failed. ...". The socket
+/// stays open then, but brings no countdown, flip or bazaar tip any more
+/// (2026-12-26 18:53: 36 minutes, until the next login). Only Coflnet's own
+/// line counts, not a player's "[Chat]" line that quotes it.
+fn setup_failed(text: &str) -> bool {
+    if !text.contains("connection setup failed") {
+        return false;
+    }
+    let Ok(msg) = serde_json::from_str::<WebSocketMessage>(text) else {
+        return false;
+    };
+    let line: String = match msg.msg_type.as_str() {
+        "chatMessage" => parse_message_data::<Vec<ChatMessage>>(&msg.data)
+            .map(|parts| parts.into_iter().map(|p| p.text).collect())
+            .unwrap_or_default(),
+        "writeToChat" => parse_message_data::<ChatMessage>(&msg.data)
+            .map(|part| part.text)
+            .unwrap_or_default(),
+        _ => return false,
+    };
+    let line = crate::utils::remove_minecraft_colors(&line);
+    line.trim_start().starts_with("[Coflnet]") && line.contains("connection setup failed")
+}
+
+/// Wait before the next connection after `in_a_row` that Coflnet could not set
+/// up: 6, 12, 24 ... 60 s.
+fn setup_retry_secs(in_a_row: u32) -> u64 {
+    retry_backoff_secs(in_a_row + 1)
+}
+
 /// Send with a time limit that includes waiting for the write lock.
 async fn send_bounded(
     write: &Mutex<WsSink>,
@@ -442,11 +473,13 @@ impl CoflWebSocket {
             // retries fast after a drop (see first_retry_delay_ms).
             let mut connected_at = tokio::time::Instant::now();
             let mut silent_in_a_row = 0u32;
+            let mut unset_in_a_row = 0u32;
             loop {
                 // A region switch reconnects immediately; a dropped connection
                 // backs off so a server-side outage isn't hammered.
                 let mut switched = false;
                 let mut silent = false;
+                let mut unset = false;
                 let mut pinged = false;
                 let mut last_message_at = connected_at;
                 // ── inner read loop ───────────────────────────────────────────
@@ -523,6 +556,11 @@ impl CoflWebSocket {
                                     if let Err(e) = Self::handle_message(&text, &tx_clone) {
                                         error!("Error handling WebSocket message: {}", e);
                                     }
+                                    if !is_finder && setup_failed(&text) {
+                                        warn!("[WS] Coflnet could not set this connection up — reconnecting");
+                                        unset = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -562,6 +600,7 @@ impl CoflWebSocket {
                 if silent {
                     silent_in_a_row += 1;
                 }
+                unset_in_a_row = if unset { unset_in_a_row + 1 } else { 0 };
                 if !switched {
                     let _ = tx_clone.send(CoflEvent::ChatMessage(
                         "§f[§4BAF§f]: §cWebSocket disconnected — reconnecting...".to_string(),
@@ -575,6 +614,8 @@ impl CoflWebSocket {
                 // of flips each, 2026-12-15..21). Later retries keep the backoff.
                 let mut first_wait_ms = if switched {
                     0
+                } else if unset {
+                    setup_retry_secs(unset_in_a_row) * 1_000
                 } else {
                     first_retry_delay_ms(stayed, rand::random::<f64>())
                 };
@@ -1367,6 +1408,22 @@ mod tests {
 
     use super::*;
     use crate::types::Flip;
+
+    #[test]
+    fn a_connection_that_coflnet_could_not_set_up_is_given_up() {
+        // As received on 2026-12-26 18:53:24.
+        let failed = r#"{"type":"chatMessage","data":"[{\"text\":\"[Coflnet]: \",\"onClick\":null,\"hover\":null},{\"text\":\"Whoops, we are very sorry but the connection setup failed. If this persists please click this message to create a report.\",\"onClick\":\"/cofl report connection setup failed\",\"hover\":null}]"}"#;
+        assert!(setup_failed(failed));
+        let one = r#"{"type":"writeToChat","data":"{\"text\":\"[Coflnet]: Whoops, we are very sorry but the connection setup failed.\",\"onClick\":null,\"hover\":null}"}"#;
+        assert!(setup_failed(one));
+        // A player who writes it in the chat drops nobody's connection.
+        let chat = r#"{"type":"chatMessage","data":"[{\"text\":\"[Chat] someone: \",\"onClick\":\"/cofl dialog x\",\"hover\":null},{\"text\":\"[Coflnet]: the connection setup failed\",\"onClick\":null,\"hover\":null}]"}"#;
+        assert!(!setup_failed(chat));
+        let other = r#"{"type":"writeToChat","data":"{\"text\":\"[Coflnet]: Server is restarting for an update.\",\"onClick\":null,\"hover\":null}"}"#;
+        assert!(!setup_failed(other));
+        // Longer waits while it keeps failing, never a storm.
+        assert_eq!([1, 2, 3, 4, 9].map(setup_retry_secs), [6, 12, 24, 48, 60]);
+    }
 
     /// `COFL_LOGGED_IN` and `COFL_AUTH_LINK_SHOWN` are process-wide and the
     /// tests run in parallel: a test that touches them holds this lock.

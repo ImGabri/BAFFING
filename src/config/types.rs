@@ -338,6 +338,12 @@ pub struct Config {
     #[serde(default = "default_bazaar_max_inventory_stacks")]
     pub bazaar_max_inventory_stacks: usize,
 
+    /// Order slots that BUY orders leave free for sell offers even when no lot
+    /// waits for one, 0 to 4. While more lots wait, one is left free for each
+    /// (`BazaarOrderTracker::slots_for_sells`).
+    #[serde(default = "default_bazaar_sell_reserved_slots")]
+    pub bazaar_sell_reserved_slots: usize,
+
     /// Bazaar BUY gates, checked against live bazaar prices before a Coflnet
     /// buy recommendation is placed (see src/bazaar_gates.rs and
     /// /root/backtest/bazaar/strategy-research.md). Net margin after tax of
@@ -353,6 +359,12 @@ pub struct Config {
     /// Skip when the mid price is more than this % above its 24 h median.
     #[serde(default = "default_bz_max_spike")]
     pub bazaar_buy_max_spike_percent: f64,
+    /// Skip when our price is more than this % above the item's weekly level: the
+    /// median of the last 7 days, each taken as the median of its highest buy
+    /// order. An item that has been dear for a whole day passes the 24 h check.
+    /// 0 = off.
+    #[serde(default = "default_bz_max_over_week")]
+    pub bazaar_buy_max_over_week_percent: f64,
     /// Buy-order size as % of the item's hourly instasell volume (at least
     /// Coflnet's amount), capped by `bazaar_buy_max_order_value` and 2 stacks.
     #[serde(default = "default_bz_volume_share")]
@@ -822,6 +834,9 @@ fn default_bz_min_turnover() -> u64 {
 fn default_bz_max_spike() -> f64 {
     10.0
 }
+fn default_bz_max_over_week() -> f64 {
+    15.0
+}
 fn default_bz_volume_share() -> f64 {
     5.0
 }
@@ -855,6 +870,10 @@ fn frikadellen_default_bz_skip_items() -> Vec<String> {
 
 fn default_bazaar_max_inventory_stacks() -> usize {
     6
+}
+
+fn default_bazaar_sell_reserved_slots() -> usize {
+    crate::bazaar_tracker::SELL_RESERVED_SLOTS
 }
 
 fn default_startup_cleanup_huge_flip_profit() -> u64 {
@@ -957,10 +976,12 @@ impl Default for Config {
             startup_cleanup_huge_flip_profit: default_startup_cleanup_huge_flip_profit(),
             bazaar_instasell_leftovers: false,
             bazaar_max_inventory_stacks: default_bazaar_max_inventory_stacks(),
+            bazaar_sell_reserved_slots: default_bazaar_sell_reserved_slots(),
             bazaar_buy_min_margin_percent: default_bz_min_margin(),
             bazaar_buy_max_margin_percent: default_bz_max_margin(),
             bazaar_buy_min_turnover_per_hour: default_bz_min_turnover(),
             bazaar_buy_max_spike_percent: default_bz_max_spike(),
+            bazaar_buy_max_over_week_percent: default_bz_max_over_week(),
             bazaar_buy_volume_share_percent: default_bz_volume_share(),
             bazaar_buy_max_order_value: default_bz_max_order_value(),
             bazaar_buy_skip_items: frikadellen_default_bz_skip_items(),
@@ -1797,6 +1818,7 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.bazaar_min_order_profit_busy, 500_000);
         assert_eq!(config.bazaar_own_picks, "log");
         assert_eq!(config.bazaar_max_clicks_per_hour, 560);
+        assert_eq!(config.bazaar_sell_reserved_slots, 2);
         assert_eq!(config.bazaar_night_orders, 0, "off unless asked for");
         assert_eq!(config.bazaar_break_orders, 0, "off unless asked for");
         assert_eq!(config.craft_mode, "off");
@@ -1804,12 +1826,23 @@ proxy_credentials = "myuser:mypassword"
         assert!(config.craft_only.is_empty());
         let config: Config = toml::from_str(
             "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4\n\
-             bazaar_break_orders = 8",
+             bazaar_break_orders = 8\nbazaar_sell_reserved_slots = 0",
         )
         .unwrap();
-        assert_eq!(config.bazaar_min_order_profit, 0);
+        assert_eq!((config.bazaar_min_order_profit, config.bazaar_sell_reserved_slots), (0, 0));
         assert_eq!(config.bazaar_own_picks, "off");
         assert_eq!((config.bazaar_night_orders, config.bazaar_break_orders), (4, 8));
+    }
+
+    #[test]
+    fn the_weekly_level_limit_has_a_default_and_can_be_turned_off() {
+        let limit = |toml: &str| {
+            toml::from_str::<Config>(toml).unwrap().bazaar_buy_max_over_week_percent
+        };
+        assert_eq!(limit(""), 15.0);
+        assert_eq!(Config::default().bazaar_buy_max_over_week_percent, 15.0);
+        assert_eq!(limit("bazaar_buy_max_over_week_percent = 22.5"), 22.5);
+        assert_eq!(limit("bazaar_buy_max_over_week_percent = 0"), 0.0);
     }
 
     #[test]

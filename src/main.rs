@@ -71,11 +71,6 @@ const MAX_SESSION_GAP_SECS: u64 = 5 * 60; // 5 minutes
 /// more time to register the completed profit.
 const BZ_PROFIT_QUERY_EXTRA_DELAY_SECS: u64 = 2;
 
-/// Buffer seconds added past midnight UTC before re-enabling bazaar flips
-/// after the daily sell value limit reset — ensures the server-side reset
-/// has fully propagated.
-const DAILY_LIMIT_RESET_BUFFER_SECS: u64 = 5;
-
 /// How long SkyBlock is treated as down after a "maintenance" line is seen in
 /// chat. While this window is active the island guard stops sending `/play sb`
 /// (which would just bounce), and the stall guard treats inactivity as expected
@@ -367,6 +362,15 @@ fn should_drop_bazaar_command_during_ah_pause(
     }
 }
 
+/// Whether this is the cancel of one or all bazaar orders that the web panel
+/// or Coflnet asked for. It is asked for once, unlike a look at the orders.
+fn asked_to_cancel(command_type: &frikadellen_baf::types::CommandType) -> bool {
+    matches!(
+        command_type,
+        frikadellen_baf::types::CommandType::ManageOrders { cancel_open: true, .. }
+    )
+}
+
 /// A bought auction waits in the Auction House because the inventory had no
 /// room for it. The command loop fetches it once there is room.
 static CLAIM_WAITING: AtomicBool = AtomicBool::new(false);
@@ -463,8 +467,7 @@ fn gate_bazaar_buy(
     } else {
         None
     };
-    let median = resolved_tag.as_deref().and_then(market::median_mid_24h);
-    let median_spread = resolved_tag.as_deref().and_then(market::median_spread_24h);
+    let usual = resolved_tag.as_deref().map(market::usual).unwrap_or_default();
     let unstackable = frikadellen_baf::utils::is_unstackable_item(name, resolved_tag.as_deref());
     let max_units = if rec.craft_max.is_some() {
         stacks_left(inventory_json.as_deref()) * if unstackable { 1 } else { 64 }
@@ -479,16 +482,16 @@ fn gate_bazaar_buy(
     let free_slots = limit.saturating_sub(tracker.order_count());
     let cfg = cfg.for_free_slots(free_slots);
     let decision = if let Some(most) = rec.craft_max {
-        decide_craft_buy(most, amount, quote, median, exposure, max_units, cfg.max_spike_percent)
+        decide_craft_buy(most, amount, quote, usual.mid, exposure, max_units, cfg.max_spike_percent)
     } else {
-        decide_buy(name, resolved_tag.as_deref(), price, amount, quote, median, median_spread, exposure, max_units, &cfg)
+        decide_buy(name, resolved_tag.as_deref(), price, amount, quote, usual, exposure, max_units, &cfg)
     };
     match decision {
         BuyDecision::Buy { price_per_unit, amount: a } => {
             let outlook = quote.and_then(|q| {
                 let busy = resolved_tag.as_deref().and_then(market::recent_trade);
                 let limit_price = frikadellen_baf::bazaar_limit::price();
-                picker::outlook(q, median_spread, busy, price_per_unit, a, cfg.tax_percent, limit_price)
+                picker::outlook(q, usual.spread, busy, price_per_unit, a, cfg.tax_percent, limit_price)
             });
             // One line per order: the fill model is fitted from these.
             info!(
@@ -1837,6 +1840,7 @@ async fn main() -> Result<()> {
 
     // Shared tracker for active bazaar orders (web panel + profit calculation).
     let bazaar_tracker = Arc::new(frikadellen_baf::bazaar_tracker::BazaarOrderTracker::new());
+    let sell_slots_reserved = bazaar_tracker.reserve_sell_slots(config.bazaar_sell_reserved_slots);
 
     // ── Central backend (baf-backend) gateway ───────────────────────────────
     // Dial out to the shared backend for remote control + profit tracking and
@@ -2488,7 +2492,7 @@ async fn main() -> Result<()> {
                     }
 
                     // Detect bazaar daily sell value limit
-                    if clean.contains("You reached the daily limit") && clean.contains("bazaar") {
+                    if frikadellen_baf::bazaar_limit::is_refusal(&clean) {
                         warn!("[Bazaar] Daily sell value limit reached — disabling bazaar flips until 0:00 UTC");
                         // Send webhook notification
                         if let Some(webhook_url) = config_for_events.active_bazaar_webhook_url() {
@@ -2501,24 +2505,17 @@ async fn main() -> Result<()> {
                                 .await;
                             });
                         }
-                        // Schedule auto-clear of daily limit flag at next 0:00 UTC
+                        // Clear the daily limit flag once Hypixel counts anew
                         let bot_for_reset = bot_client_clone.clone();
                         let chat_tx_dl = chat_tx_events.clone();
                         tokio::spawn(async move {
-                            let midnight = frikadellen_baf::webhook::next_utc_midnight_unix();
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs();
-                            let secs_until_midnight = midnight.saturating_sub(now);
-                            tracing::info!(
-                                "[Bazaar] Scheduling daily-limit reset in {}s (0:00 UTC)",
-                                secs_until_midnight
-                            );
-                            tokio::time::sleep(tokio::time::Duration::from_secs(
-                                secs_until_midnight + DAILY_LIMIT_RESET_BUFFER_SECS,
-                            ))
-                            .await;
+                            let secs = frikadellen_baf::bazaar_limit::refused_for(now);
+                            tracing::info!("[Bazaar] Scheduling daily-limit reset in {}s", secs);
+                            tokio::time::sleep(tokio::time::Duration::from_secs(secs)).await;
                             bot_for_reset.clear_bazaar_daily_limit();
                             let reset_msg =
                                 "§f[§4BAF§f]: §aBazaar daily limit reset — flips re-enabled"
@@ -4022,6 +4019,7 @@ async fn main() -> Result<()> {
         max_margin_percent: config.bazaar_buy_max_margin_percent,
         min_turnover_per_hour: config.bazaar_buy_min_turnover_per_hour as f64,
         max_spike_percent: config.bazaar_buy_max_spike_percent,
+        max_over_week_percent: config.bazaar_buy_max_over_week_percent,
         volume_share: config.bazaar_buy_volume_share_percent / 100.0,
         max_order_value: config.bazaar_buy_max_order_value as f64,
         min_order_value: frikadellen_baf::bazaar_tracker::BAZAAR_BUY_MIN_VALUE,
@@ -4029,6 +4027,13 @@ async fn main() -> Result<()> {
         min_order_profit_busy: config.bazaar_min_order_profit_busy as f64,
         skip_items: config.bazaar_buy_skip_items.clone(),
     });
+    // For scoring the settings: from when on they counted, and for how much.
+    info!(
+        "[BzGate] Settings: bazaar_buy_max_over_week_percent = {}, bazaar_sell_reserved_slots = {}; weekly level known for {} goods",
+        bz_gate_cfg.max_over_week_percent,
+        sell_slots_reserved,
+        frikadellen_baf::bazaar_market::week_levels_known()
+    );
     // Goods bought now and sold at a better time (src/bazaar_stock.rs). The plan
     // must be known before the first look at the orders window.
     frikadellen_baf::bazaar_stock::reload();
@@ -6159,12 +6164,30 @@ async fn main() -> Result<()> {
                 // those of bazaar_night are meant to.
                 let buy_before_break =
                     frikadellen_baf::bazaar_night::blocked_before_break(&cmd.command_type);
-                if buy_before_break || should_drop_bazaar_command_during_ah_pause(
+                let not_now = buy_before_break || should_drop_bazaar_command_during_ah_pause(
                     &cmd.command_type,
                     bazaar_flips_paused_proc.load(Ordering::Relaxed)
                         && !frikadellen_baf::bazaar_cleanup::ignores_ah_window(),
                     bot_client_clone.is_inventory_full(),
-                ) {
+                );
+                if not_now && asked_to_cancel(&cmd.command_type) {
+                    // A cancel that somebody asked for waits for the window to
+                    // end: the plain run that is queued then doesn't know which
+                    // order was meant, and the tracker takes it for gone (5 of
+                    // 12 cancels from the panel were lost on 2026-12-26).
+                    debug!("[Queue] Holding a cancel until the AH flip window ends");
+                    let held = std::time::Instant::now();
+                    while bazaar_flips_paused_proc.load(Ordering::Relaxed)
+                        && !frikadellen_baf::bazaar_cleanup::ignores_ah_window()
+                        && held.elapsed() < Duration::from_secs(AH_WINDOW_HOLD_MAX_SECS)
+                        && !rest_unless_critical(&command_queue_processor, 100).await
+                    {}
+                    let pause = 1_000 + rand::random::<u64>() % 3_000;
+                    if rest_unless_critical(&command_queue_processor, pause).await {
+                        command_queue_processor.requeue_current_behind_buys();
+                        continue;
+                    }
+                } else if not_now {
                     if matches!(
                         cmd.command_type,
                         frikadellen_baf::types::CommandType::ManageOrders { .. }
@@ -6447,6 +6470,17 @@ async fn main() -> Result<()> {
                     command_queue_processor.complete_current();
                     rest_unless_critical(&command_queue_processor, 50).await;
                     continue;
+                }
+                // Nor may it take the slot of a lot that came in while it waited.
+                if let frikadellen_baf::types::CommandType::BazaarBuyOrder { item_name, .. } =
+                    &cmd.command_type
+                {
+                    if let Some(reason) = bazaar_tracker_proc.queued_buy_block() {
+                        info!("[BazaarFlips] Not buying {} — {}", item_name, reason);
+                        command_queue_processor.complete_current();
+                        rest_unless_critical(&command_queue_processor, 50).await;
+                        continue;
+                    }
                 }
 
                 // Skip SellToAuction when the auction slot is blocked (stuck item).
@@ -9234,6 +9268,23 @@ mod tests {
         assert!(super::holds_for_ah_flip_window(&page));
         assert!(!super::holds_for_ah_flip_window(&CommandType::SendChat { message: "/cofl delay".into() }));
         assert!(!super::holds_for_ah_flip_window(&CommandType::ManageOrders { cancel_open: false, target_item: None }));
+    }
+
+    #[test]
+    fn a_cancel_that_was_asked_for_is_not_an_ordinary_look() {
+        use frikadellen_baf::types::{BazaarOrderTarget, CommandType};
+        let one = CommandType::ManageOrders {
+            cancel_open: true,
+            target_item: Some(BazaarOrderTarget {
+                item_name: "Swarm I".into(),
+                is_buy: false,
+                price_per_unit: Some(1_374_440.0),
+            }),
+        };
+        assert!(super::asked_to_cancel(&one));
+        assert!(super::asked_to_cancel(&CommandType::ManageOrders { cancel_open: true, target_item: None }));
+        assert!(!super::asked_to_cancel(&CommandType::ManageOrders { cancel_open: false, target_item: None }));
+        assert!(!super::asked_to_cancel(&CommandType::ClaimSoldItem));
     }
 
     #[test]

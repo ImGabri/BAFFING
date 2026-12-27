@@ -1,12 +1,12 @@
 //! Live bazaar market data for trading decisions: best bid/ask and weekly
 //! volumes per product from Hypixel's public bazaar API, item names mapped to
-//! product ids via Coflnet, and a 24 h price history for spike checks.
+//! product ids via Coflnet, and a 24 h price history for spike checks, with the
+//! usual price of each day of the last week.
 //!
 //! Refreshed once a minute, and never inside the AH flip window (parsing the
 //! 3.6 MB response costs CPU the buy path would otherwise get), except when
 //! [`refresh`] asks for it. Everything here is read-only for callers:
-//! `quote_by_name` / `quote_by_tag` / `median_mid_24h` / `median_spread_24h` /
-//! `day_medians`.
+//! `quote_by_name` / `quote_by_tag` / `usual` / `day_medians` / `week_level`.
 //! See research-speed.md and /root/backtest/bazaar/strategy-research.md.
 
 use std::collections::{HashMap, HashSet};
@@ -94,6 +94,10 @@ struct History {
     /// Start of a bucket -> how many of its seconds were watched.
     #[serde(default)]
     watched: Vec<(u64, u64)>,
+    /// product id -> [(UTC day = unix secs / [`DAY_SECS`], median of the highest
+    /// buy order on that day)], for [`week_level`].
+    #[serde(default)]
+    days: HashMap<String, Vec<(u64, f64)>>,
 }
 static HISTORY: Lazy<RwLock<History>> = Lazy::new(|| RwLock::new(History::default()));
 const HISTORY_STEP_SECS: u64 = 600;
@@ -103,6 +107,11 @@ const TRADE_SPAN_SECS: u64 = 2 * 3600;
 /// Two refreshes further apart than this say nothing about the time between:
 /// the counters also drop as their oldest half hour leaves.
 const TRADE_MAX_GAP_SECS: u64 = 300;
+const DAY_SECS: u64 = 86_400;
+/// A day with fewer samples (2 h) says little about its usual price.
+const DAY_MIN_SAMPLES: usize = 12;
+/// Days before today that are kept. One more than [`week_level`] looks at.
+const DAYS_KEPT: u64 = 8;
 
 /// Quote for a product id (e.g. "ENCHANTED_TITANIUM"). None until the first
 /// refresh or for unknown ids.
@@ -200,6 +209,51 @@ pub fn median_spread_24h(tag: &str) -> Option<f64> {
     median_of_samples(HISTORY.read().spreads.get(tag)?)
 }
 
+/// What is usual for a product, to judge its price now by. None = not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usual {
+    /// See [`median_mid_24h`].
+    pub mid: Option<f64>,
+    /// See [`median_spread_24h`].
+    pub spread: Option<f64>,
+    /// See [`week_level`].
+    pub week: Option<f64>,
+}
+
+pub fn usual(tag: &str) -> Usual {
+    Usual { mid: median_mid_24h(tag), spread: median_spread_24h(tag), week: week_level(tag) }
+}
+
+/// The usual highest buy order of the last week: the median over the 7 days
+/// before today of each day's median. After a day at the top the 24 h median is
+/// the top, this one is not. None with fewer than 3 of the days.
+pub fn week_level(tag: &str) -> Option<f64> {
+    week_level_of(HISTORY.read().days.get(tag)?, now_secs())
+}
+
+fn week_level_of(days: &[(u64, f64)], now: u64) -> Option<f64> {
+    let today = now / DAY_SECS;
+    let week = days.iter().filter(|(d, _)| *d < today && d + 7 >= today);
+    let bids: Vec<f64> = week.map(|(_, bid)| *bid).collect();
+    if bids.len() < 3 {
+        return None;
+    }
+    middle(bids)
+}
+
+/// How many products have a [`week_level`].
+pub fn week_levels_known() -> usize {
+    let (h, now) = (HISTORY.read(), now_secs());
+    h.days.values().filter(|days| week_level_of(days, now).is_some()).count()
+}
+
+/// The median, the mean of the two middle values for an even count.
+fn middle(mut xs: Vec<f64>) -> Option<f64> {
+    xs.sort_by(f64::total_cmp);
+    let n = xs.len();
+    (n > 0).then(|| (xs[(n - 1) / 2] + xs[n / 2]) / 2.0)
+}
+
 /// How much was instasold into a product's buy orders over the last 2 h,
 /// against its 7-day mean: 1.0 = as usual. None with under 30 minutes watched.
 pub fn recent_trade(tag: &str) -> Option<f64> {
@@ -278,13 +332,17 @@ pub struct DayMedians {
     pub spread: f64,
     /// Of the highest buy order.
     pub bid: f64,
+    /// Not of this day: see [`week_level`].
+    pub week: Option<f64>,
 }
 
 /// The medians of a product whose samples cover a whole day, else None: the
 /// oldest is at least 23 h old and no more than half of them are missing.
 pub fn day_medians(tag: &str) -> Option<DayMedians> {
-    let h = HISTORY.read();
-    day_medians_of(h.mids.get(tag)?, h.spreads.get(tag)?, now_secs())
+    let (h, now) = (HISTORY.read(), now_secs());
+    let day = day_medians_of(h.mids.get(tag)?, h.spreads.get(tag)?, now)?;
+    let week = h.days.get(tag).and_then(|days| week_level_of(days, now));
+    Some(DayMedians { week, ..day })
 }
 
 fn day_medians_of(mids: &[(u64, f64)], spreads: &[(u64, f64)], now: u64) -> Option<DayMedians> {
@@ -303,6 +361,7 @@ fn day_medians_of(mids: &[(u64, f64)], spreads: &[(u64, f64)], now: u64) -> Opti
         // don't, the median mid price stands in: a little above the bid, so a
         // limit measured against it is a little looser.
         bid: median_of_samples(&bids_of(mids, spreads)).unwrap_or(mid),
+        week: None,
     })
 }
 
@@ -454,6 +513,27 @@ fn record_history(quotes: &HashMap<String, MarketQuote>) {
     }
 }
 
+/// Once a day is over, note its median bid in [`History::days`]. Before new
+/// samples come in: they push out the first ones of that day. A bot that was off
+/// at midnight does it when it is back.
+fn close_day(h: &mut History, tag: &str, now: u64) {
+    let (Some(mids), Some(spreads)) = (h.mids.get(tag), h.spreads.get(tag)) else { return };
+    let Some(day) = mids.last().map(|(t, _)| t / DAY_SECS).filter(|d| *d < now / DAY_SECS) else {
+        return;
+    };
+    if h.days.get(tag).is_some_and(|days| days.iter().any(|(d, _)| *d == day)) {
+        return;
+    }
+    let of_day = |(t, bid): (u64, f64)| (t / DAY_SECS == day).then_some(bid);
+    let bids: Vec<f64> = bids_of(mids, spreads).into_iter().filter_map(of_day).collect();
+    if bids.len() < DAY_MIN_SAMPLES {
+        return;
+    }
+    if let Some(bid) = middle(bids) {
+        h.days.entry(tag.to_string()).or_default().push((day, (bid * 10.0).round() / 10.0));
+    }
+}
+
 /// Add the samples that are due and drop those over 24 h old. True when one
 /// was added.
 fn add_samples(h: &mut History, quotes: &HashMap<String, MarketQuote>, now: u64) -> bool {
@@ -471,6 +551,7 @@ fn add_samples(h: &mut History, quotes: &HashMap<String, MarketQuote>, now: u64)
         if q.turnover_per_hour() < 1_000_000.0 {
             continue;
         }
+        close_day(h, tag, now);
         push(h.mids.entry(tag.clone()).or_default(), q.mid());
         if let Some(r) = q.spread_ratio() {
             push(h.spreads.entry(tag.clone()).or_default(), (r * 1e5).round() / 1e5);
@@ -481,6 +562,10 @@ fn add_samples(h: &mut History, quotes: &HashMap<String, MarketQuote>, now: u64)
     };
     h.mids.retain(|_, v| live(v));
     h.spreads.retain(|_, v| live(v));
+    h.days.retain(|_, days| {
+        days.retain(|(d, _)| d + DAYS_KEPT >= now / DAY_SECS);
+        !days.is_empty()
+    });
     added
 }
 
@@ -586,10 +671,17 @@ pub(crate) mod tests {
     /// For the tests of other modules: the product looked like this all day.
     pub(crate) fn note_day(tag: &str, q: MarketQuote) {
         let now = now_secs();
-        let samples = |x: f64| (0..6).map(|i| (now - (5 - i) * HISTORY_STEP_SECS, x)).collect();
+        let samples = |x: f64| (0..143).map(|i| (now - (142 - i) * HISTORY_STEP_SECS, x)).collect();
         let mut h = HISTORY.write();
         h.mids.insert(tag.to_string(), samples(q.mid()));
         h.spreads.insert(tag.to_string(), samples(q.spread_ratio().unwrap()));
+    }
+
+    /// The same: its highest buy order was at `bid` all week.
+    pub(crate) fn note_week(tag: &str, bid: f64) {
+        let today = now_secs() / DAY_SECS;
+        let days = (1..=7).map(|ago| (today - ago, bid)).collect();
+        HISTORY.write().days.insert(tag.to_string(), days);
     }
 
     #[test]
@@ -670,6 +762,96 @@ pub(crate) mod tests {
         assert_eq!(MarketQuote { best_bid: 5.0, ..Default::default() }.spread_ratio(), None);
     }
 
+    /// Samples of "A" every 10 min from `from` on, at the bids given and offers
+    /// 10% higher.
+    fn sample(h: &mut History, from: u64, bids: impl IntoIterator<Item = f64>) {
+        for (i, best_bid) in (0..).zip(bids) {
+            let best_ask = 0.1 + (best_bid + 0.1) * 1.1;
+            let q = MarketQuote { best_bid, best_ask, sell_moving_week: 1e6, buy_moving_week: 1e6 };
+            add_samples(h, &HashMap::from([("A".to_string(), q)]), from + i * HISTORY_STEP_SECS);
+        }
+    }
+
+    #[test]
+    fn a_day_is_closed_once_with_its_own_samples() {
+        let (day, hour) = (|d: u64| d * DAY_SECS + 300, 3600);
+        let mut h = History::default();
+        // It rises from 100,000 by 100 every 10 min.
+        sample(&mut h, day(20_000), (0..144).map(|i| 100_000.0 + 100.0 * i as f64));
+        assert!(h.days.is_empty(), "the day is not over");
+        // The first sample of the next day.
+        sample(&mut h, day(20_001), [200_000.0]);
+        assert_eq!(h.days["A"], [(20_000, 107_150.0)]);
+        // The bot goes off at 10:05, with samples of both days, and is back on
+        // the morning after.
+        sample(&mut h, day(20_001) + 600, vec![200_000.0; 60]);
+        assert_eq!(h.mids["A"].first().map(|(t, _)| t / DAY_SECS), Some(20_000));
+        assert_eq!(h.days["A"].len(), 1);
+        for minutes in 0..30 {
+            sample(&mut h, day(20_002) + 9 * hour + 60 * minutes, [300_000.0]);
+            assert_eq!(h.days["A"], [(20_000, 107_150.0), (20_001, 200_000.0)]);
+        }
+        // A day off, too few samples on the next two, and one that is there already.
+        for (d, samples) in [(20_004, 11), (20_005, 11), (20_006, 12), (20_007, 144)] {
+            sample(&mut h, day(d), vec![400_000.0; samples]);
+        }
+        h.days.get_mut("A").unwrap().push((20_007, 5.0));
+        sample(&mut h, day(20_008), [500_000.0]);
+        let days = |h: &History| h.days["A"].iter().map(|(d, _)| *d).collect::<Vec<_>>();
+        assert_eq!(days(&h), [20_000, 20_001, 20_006, 20_007]);
+        assert_eq!(h.days["A"][2..], [(20_006, 400_000.0), (20_007, 5.0)]);
+        // Eight days back are kept.
+        sample(&mut h, day(20_009), [500_000.0]);
+        assert_eq!(days(&h), [20_001, 20_006, 20_007]);
+        sample(&mut h, day(20_030), [500_000.0]);
+        assert!(h.days.is_empty());
+    }
+
+    #[test]
+    fn the_weekly_level_is_the_median_of_the_seven_days_before_today() {
+        let now = 20_000 * DAY_SECS + 5_000;
+        let level = |ago: &[(u64, f64)]| {
+            let days: Vec<(u64, f64)> = ago.iter().map(|(ago, bid)| (20_000 - ago, *bid)).collect();
+            week_level_of(&days, now)
+        };
+        assert_eq!(level(&[]), None);
+        assert_eq!(level(&[(2, 100.0), (1, 200.0)]), None);
+        assert_eq!(level(&[(5, 100.0), (2, 900.0), (1, 200.0)]), Some(200.0));
+        assert_eq!(level(&[(7, 100.0), (5, 300.0), (2, 900.0), (1, 200.0)]), Some(250.0));
+        let mut week: Vec<(u64, f64)> = (1..=7).map(|ago| (ago, 10.0 * ago as f64)).collect();
+        assert_eq!(level(&week), Some(40.0));
+        // Neither today nor the day before the week.
+        week.extend([(0, 1e6), (8, 1e6)]);
+        assert_eq!(level(&week), Some(40.0));
+        assert_eq!(level(&[(8, 100.0), (2, 100.0), (1, 100.0), (0, 100.0)]), None);
+    }
+
+    #[test]
+    fn the_file_can_be_read_by_the_version_before_and_the_other_way_round() {
+        // As a version without the days wrote it, and with days put in from outside.
+        let before = r#"{"mids":{"A":[[1000,5.0]]},"spreads":{},"sold":{},"watched":[[600,60]]}"#;
+        assert!(serde_json::from_str::<History>(before).unwrap().days.is_empty());
+        let days = r#","days":{"TAG":[[20805,266002.0],[20806,270000],[20807,250000.5]]}}"#;
+        let seeded = before.strip_suffix('}').unwrap().to_string() + days;
+        let h: History = serde_json::from_str(&seeded).unwrap();
+        assert_eq!(h.days["TAG"], [(20_805, 266_002.0), (20_806, 270_000.0), (20_807, 250_000.5)]);
+        assert_eq!(week_level_of(&h.days["TAG"], 20_808 * DAY_SECS), Some(266_002.0));
+        // It had these fields, and serde skips one it doesn't know.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            mids: HashMap<String, Vec<(u64, f64)>>,
+            #[serde(default)]
+            spreads: HashMap<String, Vec<(u64, f64)>>,
+            #[serde(default)]
+            sold: HashMap<String, Vec<(u64, f64)>>,
+            #[serde(default)]
+            watched: Vec<(u64, u64)>,
+        }
+        let read: Before = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert_eq!((read.mids["A"].len(), read.watched.len()), (1, 1));
+    }
+
     #[test]
     fn day_medians_need_a_whole_day_and_find_the_bid() {
         let now = 200_000;
@@ -700,6 +882,17 @@ pub(crate) mod tests {
         let rare: Vec<(u64, f64)> = mids.iter().map(|(t, m)| (t + 100_000, *m)).collect();
         let day = day_medians_of(&rare, &apart, now + 100_000).unwrap();
         assert_eq!(day.bid, day.mid);
+    }
+
+    #[test]
+    fn the_medians_of_a_day_come_with_the_weekly_level() {
+        let q = MarketQuote { best_bid: 99_999.9, best_ask: 110_000.0, ..Default::default() };
+        note_day("WEEK_TEST", q);
+        assert_eq!(day_medians("WEEK_TEST").unwrap().week, None);
+        note_week("WEEK_TEST", 80_000.0);
+        // Night orders take it from here, tips and own picks from `usual`.
+        assert_eq!(day_medians("WEEK_TEST").unwrap().week, Some(80_000.0));
+        assert_eq!(usual("WEEK_TEST").week, Some(80_000.0));
     }
 
     #[test]

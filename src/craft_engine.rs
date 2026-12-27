@@ -3096,7 +3096,7 @@ impl Bot {
         let in_game = cleanup::IN_GAME.load(Ordering::Relaxed) && !bot.in_limbo();
         let trading = cleanup::BAZAAR_FLIPS_ON.load(Ordering::Relaxed) && !bot.is_bazaar_daily_limit();
         let limit = bazaar_tracker::BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
-        let slots_full = self.tracker.order_count() + bazaar_tracker::SELL_RESERVED_SLOTS >= limit
+        let slots_full = self.tracker.order_count() + self.tracker.slots_for_sells() >= limit
             || bot.is_bazaar_at_limit();
         // The slot kept for us is free: ours is the next order.
         if !slots_full {
@@ -4783,6 +4783,10 @@ pub(crate) mod tests {
         // Our next tick sees it, and its order passes the same rule.
         assert!(!slots_full());
         assert_eq!((slots_kept(), tracker.buy_block_reason(30)), (0, None));
+        // Three lots wait for their offer: the three free slots are theirs.
+        crate::bazaar_sell_hold::tests::WAITING.set(Some(3));
+        assert!(slots_full());
+        crate::bazaar_sell_hold::tests::WAITING.set(Some(0));
     }
 
     #[test]

@@ -6,9 +6,11 @@
 //! Orders and buy costs are persisted to disk so profit tracking survives
 //! across bot restarts.
 
+use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
@@ -58,6 +60,8 @@ pub struct BazaarOrderTracker {
     pending_cancels: Arc<RwLock<HashMap<(String, bool), Instant>>>,
     /// What the last reads of the in-game orders window showed.
     scan: Arc<RwLock<OrderScan>>,
+    /// See [`Self::reserve_sell_slots`].
+    sell_reserved: Arc<AtomicUsize>,
 }
 
 /// Result of reading the in-game orders window. Unlike the `"filled"` status,
@@ -95,7 +99,24 @@ pub static BAZAAR_ORDER_LIMIT: std::sync::atomic::AtomicUsize =
 /// always be listed. On 2026-12-18, 61 sell offers were refused at the 21-order
 /// limit in under three hours, leaving bought items stuck in the inventory.
 /// A replay of Dec 17-19 orders put 2 slots about 0.2M/h ahead of 3 and 4.
+/// The default of `bazaar_sell_reserved_slots`, and the fewest a break or a night
+/// leaves free: the login cleanup needs them.
 pub const SELL_RESERVED_SLOTS: usize = 2;
+/// The most of `bazaar_sell_reserved_slots`.
+const MAX_SELL_RESERVED_SLOTS: usize = 4;
+
+/// Why a buy has to leave the last slots free, by the number of lots that wait.
+static KEPT_FOR_LOTS: Lazy<Vec<String>> = Lazy::new(|| {
+    let text = |n| format!("order slots kept free for {n} lot(s) that wait for their offer");
+    (0..=100).map(text).collect()
+});
+
+fn kept_for_lots(lots: usize) -> &'static str {
+    match lots {
+        0 => "every order slot is in use",
+        n => &KEPT_FOR_LOTS[n.min(KEPT_FOR_LOTS.len() - 1)],
+    }
+}
 
 /// Record the limit named in a "You reached your maximum of N Bazaar orders!"
 /// chat message.
@@ -122,6 +143,7 @@ impl BazaarOrderTracker {
             bz_list_profits: Arc::new(RwLock::new(HashMap::new())),
             pending_cancels: Arc::new(RwLock::new(HashMap::new())),
             scan: Arc::new(RwLock::new(OrderScan::default())),
+            sell_reserved: Arc::new(AtomicUsize::new(SELL_RESERVED_SLOTS)),
         };
         tracker.load_from_disk();
         tracker
@@ -137,6 +159,7 @@ impl BazaarOrderTracker {
             bz_list_profits: Arc::new(RwLock::new(HashMap::new())),
             pending_cancels: Arc::new(RwLock::new(HashMap::new())),
             scan: Arc::new(RwLock::new(OrderScan::default())),
+            sell_reserved: Arc::new(AtomicUsize::new(SELL_RESERVED_SLOTS)),
         }
     }
 
@@ -322,9 +345,10 @@ impl BazaarOrderTracker {
     /// order is known or seen to be filled, or the window was last read
     /// `ORDER_VISIT_SECS` ago (or never). On 2026-12-18, 373 of 716 visits,
     /// mostly the one after every AH flip window, found nothing to do. A
-    /// "filled" chat message still queues a visit at once.
+    /// "filled" chat message still queues a visit at once, and orders past
+    /// their time that the last look left open are a reason too.
     pub fn order_visit_due(&self) -> bool {
-        self.order_visit_due_at(Instant::now())
+        crate::bot::old_orders_wait() || self.order_visit_due_at(Instant::now())
     }
 
     fn order_visit_due_at(&self, now: Instant) -> bool {
@@ -338,6 +362,35 @@ impl BazaarOrderTracker {
                 .is_none_or(|t| now.saturating_duration_since(t).as_secs() >= ORDER_VISIT_SECS)
     }
 
+    /// Set how many order slots stay free for sell offers when fewer lots than
+    /// that wait for one (`bazaar_sell_reserved_slots`). Returns what counts.
+    pub fn reserve_sell_slots(&self, slots: usize) -> usize {
+        let slots = slots.min(MAX_SELL_RESERVED_SLOTS);
+        self.sell_reserved.store(slots, Ordering::Relaxed);
+        slots
+    }
+
+    /// Order slots that buys leave free for sell offers: one for every lot that
+    /// will need it soon, and never fewer than are reserved. With two always kept
+    /// free the last two were in use 9% of the time (2026-12-26).
+    pub fn slots_for_sells(&self) -> usize {
+        let reserved = self.sell_reserved.load(Ordering::Relaxed);
+        reserved.max(crate::bazaar_sell_hold::lots_waiting(self))
+    }
+
+    /// Why a buy may not run although it was allowed into the queue: a claim or a
+    /// cancelled offer has brought lots since then that need the last slots. With
+    /// two slots reserved and no more lots than that it runs, as it always did.
+    pub fn queued_buy_block(&self) -> Option<&'static str> {
+        let lots = crate::bazaar_sell_hold::lots_waiting(self);
+        let reserved = self.sell_reserved.load(Ordering::Relaxed);
+        if reserved >= SELL_RESERVED_SLOTS && lots <= SELL_RESERVED_SLOTS {
+            return None;
+        }
+        (self.order_count() + lots >= BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed))
+            .then(|| kept_for_lots(lots))
+    }
+
     /// Why no new bazaar BUY may be placed right now, if anything blocks it.
     /// Until the orders window has been read once, buying stays blocked.
     pub fn buy_block_reason(&self, empty_slots: u8) -> Option<&'static str> {
@@ -348,10 +401,16 @@ impl BazaarOrderTracker {
         if empty_slots < BAZAAR_BUY_MIN_FREE_SLOTS {
             return Some("too few free inventory slots");
         }
-        let limit = BAZAAR_ORDER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
-        let kept = SELL_RESERVED_SLOTS + crate::craft_engine::slots_kept();
+        let limit = BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
+        let for_sells = self.slots_for_sells();
+        let kept = for_sells + crate::craft_engine::slots_kept();
         if self.order_count() + kept >= limit {
-            return Some("order slots kept free for sell offers");
+            let reserved = self.sell_reserved.load(Ordering::Relaxed);
+            return Some(if kept > 0 && for_sells <= reserved {
+                "order slots kept free for sell offers"
+            } else {
+                kept_for_lots(for_sells)
+            });
         }
         if self.order_count() + kept + crate::bazaar_stock::slots_wanted() >= limit {
             return Some("the next order slot is for goods collected for later");
@@ -823,6 +882,66 @@ mod tests {
             tracker.buy_block_reason(30),
             Some("order slots kept free for sell offers")
         );
+    }
+
+    #[test]
+    fn a_slot_is_kept_for_every_lot_that_waits() {
+        use crate::bazaar_sell_hold::tests::WAITING;
+        // How many slots buys leave free, and what they are told then.
+        let kept = |reserved: usize, lots: usize| {
+            let tracker = BazaarOrderTracker::new_in_memory();
+            tracker.note_scan(0);
+            tracker.reserve_sell_slots(reserved);
+            WAITING.set(Some(lots));
+            while tracker.buy_block_reason(30).is_none() {
+                tracker.add_order("Item".into(), 1, 1.0, true);
+            }
+            let why = tracker.buy_block_reason(30).unwrap();
+            WAITING.set(Some(0));
+            (BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed) - tracker.order_count(), why)
+        };
+        let reserve = "order slots kept free for sell offers";
+        for lots in 0..=2 {
+            assert_eq!(kept(2, lots), (2, reserve), "{lots} lots: as always");
+        }
+        let for_three = "order slots kept free for 3 lot(s) that wait for their offer";
+        assert_eq!(kept(2, 3), (3, for_three));
+        assert_eq!(kept(0, 3), (3, for_three));
+        assert_eq!(kept(1, 1), (1, reserve));
+        assert_eq!(kept(0, 1).0, 1);
+        assert_eq!(kept(0, 0), (0, "every order slot is in use"));
+        assert_eq!(kept(4, 3), (4, reserve));
+        assert_eq!(kept(9, 0), (4, reserve), "four at most");
+    }
+
+    #[test]
+    fn a_buy_from_the_queue_leaves_the_slot_to_a_lot_that_came_in() {
+        use crate::bazaar_sell_hold::tests::WAITING;
+        let tracker = BazaarOrderTracker::new_in_memory();
+        let limit = BAZAAR_ORDER_LIMIT.load(Ordering::Relaxed);
+        let block = |reserved: usize, lots: usize| {
+            tracker.reserve_sell_slots(reserved);
+            WAITING.set(Some(lots));
+            let why = tracker.queued_buy_block();
+            WAITING.set(Some(0));
+            why
+        };
+        for _ in 0..limit - 3 {
+            tracker.add_order("Item".into(), 1, 1.0, true);
+        }
+        // Three slots are free.
+        assert_eq!(block(2, 2), None);
+        assert_eq!(block(0, 2), None);
+        let for_three = "order slots kept free for 3 lot(s) that wait for their offer";
+        assert_eq!([block(2, 3), block(0, 3)], [Some(for_three); 2]);
+        tracker.add_order("Item".into(), 1, 1.0, true);
+        tracker.add_order("Item".into(), 1, 1.0, true);
+        // The last one. With the usual two reserved it goes to the buy, as always.
+        assert_eq!([block(2, 2), block(4, 1), block(0, 0)], [None; 3]);
+        let for_one = "order slots kept free for 1 lot(s) that wait for their offer";
+        assert_eq!([block(1, 1), block(0, 1)], [Some(for_one); 2]);
+        tracker.add_order("Item".into(), 1, 1.0, true);
+        assert_eq!((block(2, 0), block(0, 0)), (None, Some("every order slot is in use")));
     }
 
     #[test]

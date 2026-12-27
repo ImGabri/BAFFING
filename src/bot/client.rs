@@ -816,7 +816,7 @@ const ORDER_CANCEL_COOLDOWN_MS: u64 = 3_200;
 /// whenever buying was blocked (2026-12-21/22).
 const PARTIAL_BUY_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
 /// Slots are scarce with fewer than this many order slots free (buying stops
-/// at 2, see `bazaar_tracker::SELL_RESERVED_SLOTS`).
+/// at 2 or so, see `BazaarOrderTracker::slots_for_sells`).
 const PARTIAL_BUY_SCARCE_SLOTS: usize = 5;
 /// Partly filled BUY orders waiting to be claimed, "name@price" -> since when.
 static PARTIAL_BUYS: Lazy<parking_lot::Mutex<HashMap<String, std::time::Instant>>> =
@@ -3705,13 +3705,13 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             }
 
             // Detect bazaar daily sell value limit
-            if clean_message.contains("You reached the daily limit")
-                && clean_message.contains("bazaar")
-            {
+            if crate::bazaar_limit::is_refusal(&clean_message) {
                 warn!(
                     "[Bazaar] Daily sell value limit reached — pausing bazaar flips until 0:00 UTC"
                 );
                 state.bazaar_daily_limit.store(true, Ordering::Relaxed);
+                // The order that ran into it is not up.
+                state.bazaar_order_rejected.store(true, Ordering::Relaxed);
             }
 
             // Detect bazaar order rejection ("Your price isn't competitive enough")
@@ -3742,6 +3742,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             // Verify actual slot count to avoid a stale flag if inventory was freed
             // between the server sending the message and us processing it.
             if clean_message.contains("don't have the space required to claim") {
+                CLAIM_REFUSED_AT_MS.store(mono_ms(), Ordering::SeqCst);
                 let empty = count_empty_player_slots(&bot);
                 if empty < MIN_FREE_SLOTS_FOR_BUY as usize {
                     warn!(
@@ -4639,6 +4640,61 @@ static ORDERS_LEFT_TO_CLAIM: std::sync::atomic::AtomicUsize =
 /// clicked then.
 static ORDERS_LEFT_TO_CANCEL: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+/// When Hypixel last refused a claim for want of room (`mono_ms`, 0 = never).
+static CLAIM_REFUSED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the claim of a part last led straight to another pass (`mono_ms`).
+static PART_CLAIM_PASS_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Shortest time between two such passes. An order that keeps filling would be
+/// claimed again and again, a second apart, before a cancel gets its turn.
+const PART_CLAIM_PASS_GAP_MS: u64 = 20_000;
+
+/// Fewest free inventory slots that a sell offer past its time needs to come
+/// down, of those that had no room at the last look (`u64::MAX` = none).
+static RELIST_NEEDS_SLOTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Empty slots of the player inventory at its last update.
+static EMPTY_PLAYER_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the last look at the orders window left something open that can come
+/// down now: orders past their time (the auction window drops the pass queued
+/// for them), or an offer whose goods have room by now.
+pub fn old_orders_wait() -> bool {
+    ORDERS_LEFT_TO_CANCEL.load(Ordering::SeqCst) > 0
+        || EMPTY_PLAYER_SLOTS.load(Ordering::SeqCst) >= RELIST_NEEDS_SLOTS.load(Ordering::SeqCst)
+}
+
+/// Whether the BUY order in this slot has goods to hand out, so that a click on
+/// it is pointless with a full inventory. The "Filled" figure doesn't tell: it
+/// still counts what was claimed before. An open buy past its time only gives
+/// coins back, and its slot may be the one the goods in the inventory wait for:
+/// on 2026-12-27 31 books and four old buy orders blocked each other for six
+/// minutes.
+fn buy_holds_goods(shown: &[crate::bazaar_night::ShownBuy], slot: usize) -> bool {
+    shown.iter().any(|b| b.slot == slot && b.claimable)
+}
+
+/// Orders past their time that are still open after the click on one order.
+/// `counted`: that one is among the `due`. `rest_due`: only a part of it gets
+/// claimed, and the order itself is past its time.
+fn cancels_left(due: usize, counted: bool, rest_due: bool) -> usize {
+    due.saturating_sub(usize::from(counted)) + usize::from(rest_due)
+}
+
+/// What the next pass is for after a claim, if one follows at once: orders to
+/// claim first, then orders past their time. Those waited for the next routine
+/// visit before, 4 min on average and up to 37. `part_pass_ago_ms` is set when
+/// only a part was claimed: the time since that last led to another pass.
+fn next_order_pass(
+    claims: usize,
+    cancels: usize,
+    part_pass_ago_ms: Option<u64>,
+) -> Option<(usize, &'static str)> {
+    if claims > 0 {
+        return Some((claims, "claim"));
+    }
+    let too_soon = part_pass_ago_ms.is_some_and(|ago| ago < PART_CLAIM_PASS_GAP_MS);
+    (cancels > 0 && !too_soon).then_some((cancels, "cancel"))
+}
 
 /// How long a cancel click still has to wait at `now` after the cancel
 /// confirmed at `cancelled_at` (`mono_ms`, 0 = never).
@@ -6707,7 +6763,7 @@ async fn handle_window_interaction(
                         crate::bazaar_sell_hold::hold_refused(&item_name, amount, price_per_unit);
                     }
                 } else if state.bazaar_order_rejected.load(Ordering::Relaxed) {
-                    warn!("[Bazaar] Order rejected (price not competitive) — not emitting BazaarOrderPlaced");
+                    warn!("[Bazaar] Order rejected (price not competitive, or the daily limit) — not emitting BazaarOrderPlaced");
                 } else {
                     let item = item_name.clone();
                     let amount = *state.bazaar_amount.read();
@@ -7873,20 +7929,46 @@ async fn handle_window_interaction(
                 // Open orders whose time is up. A sell offer whose goods would not
                 // fit back into the inventory stays: they would go to the stash.
                 let free_slots = count_empty_player_slots(bot);
-                let cancel_due = |o: &OrderEntry| {
-                    // Only what is not sold yet comes back.
-                    let unsold = o.6.saturating_sub(o.5.unwrap_or(0));
+                let given_up = |o: &OrderEntry| {
+                    let key = normalize_bazaar_order_text(&o.1);
+                    let failures = state.order_cancel_failures.read().get(&key).copied();
+                    failures.unwrap_or(0) >= MAX_CANCEL_RETRIES
+                };
+                let past_time = |o: &OrderEntry| {
                     // A click on a filled order claims it.
                     !o.4 && !leave.contains(&o.0)
+                        && !given_up(o)
                         && order_age_cancel_reason(o.2.clone(), o.7, cancel_mins).is_some()
-                        && (o.2.as_ref().is_some_and(|(is_buy, _)| *is_buy)
-                            || refund_has_room(&clean_order_item_name(&o.1, &o.2), unsold, free_slots))
+                };
+                let refund_slots_of = |o: &OrderEntry| {
+                    // Only what is not sold yet comes back.
+                    let unsold = o.6.saturating_sub(o.5.unwrap_or(0));
+                    refund_slots(&clean_order_item_name(&o.1, &o.2), unsold)
+                };
+                let cancel_due = |o: &OrderEntry| {
+                    past_time(o)
+                        && if o.2.as_ref().is_some_and(|(is_buy, _)| *is_buy) {
+                            !(inv_full && buy_holds_goods(&live_buys, o.0))
+                        } else {
+                            refund_slots_of(o) <= free_slots as u64
+                        }
                 };
                 let to_cancel = if target_item.is_some() || cancel_open {
                     0
                 } else {
                     sell_orders.iter().chain(buy_orders.iter()).filter(|o| cancel_due(o)).count()
                 };
+                // A targeted run says nothing about the other orders.
+                if target_item.is_none() {
+                    let no_room = sell_orders
+                        .iter()
+                        .filter(|o| !cancel_open && past_time(o))
+                        .map(refund_slots_of)
+                        .filter(|needs| *needs > free_slots as u64)
+                        .min();
+                    RELIST_NEEDS_SLOTS.store(no_room.unwrap_or(u64::MAX), Ordering::SeqCst);
+                    ORDERS_LEFT_TO_CANCEL.store(to_cancel, Ordering::SeqCst);
+                }
                 let chosen_order: Option<OrderEntry> = if let Some(ref target) = target_item {
                     // Targeted cancel: find the specific order matching the web GUI
                     // request or COFL's `cancelOrder` message.
@@ -7977,6 +8059,7 @@ async fn handle_window_interaction(
                     None => {
                         // No orders to process — done.
                         info!("[ManageOrders] No actionable orders, closing window");
+                        ORDERS_LEFT_TO_CLAIM.store(0, Ordering::SeqCst);
                         send_raw_close(bot, window_id, &state.handlers);
                         state.bazaar_at_limit.store(false, Ordering::Relaxed);
                         end_manage_orders(state, generation);
@@ -7991,8 +8074,6 @@ async fn handle_window_interaction(
                         order_amount,
                         order_unit_price,
                     )) => {
-                        ORDERS_LEFT_TO_CANCEL
-                            .store(to_cancel.saturating_sub(usize::from(!claimable)), Ordering::SeqCst);
                         ORDERS_LEFT_TO_CLAIM
                             .store(to_claim - usize::from(claimable && to_claim > 0 && !is_part_buy(i)), Ordering::SeqCst);
                         let order_is_buy = order_identity
@@ -8000,11 +8081,15 @@ async fn handle_window_interaction(
                             .map(|(b, _)| *b)
                             .unwrap_or_else(|| is_buy_bazaar_order_name(&order_name));
 
-                        // Skip BUY orders when inventory is full (no room for items).
-                        // Exception: cancel_open mode still clicks to cancel.
+                        // Skip BUY orders that hold goods when inventory is full (no
+                        // room for items). Exception: cancel_open mode still clicks
+                        // to cancel.
                         // Re-check actual inventory to catch space freed by manual
                         // instasell or other actions since the flag was set.
-                        if order_is_buy && !cancel_open {
+                        let holds_goods = order_is_buy && buy_holds_goods(&live_buys, i);
+                        // An amount that can't be read counts as a part.
+                        let part = order_filled_amount.is_none_or(|filled| filled < order_amount);
+                        if holds_goods && !cancel_open {
                             let still_full = state.inventory_full.load(Ordering::Relaxed);
                             if still_full {
                                 let empty = count_empty_player_slots(bot);
@@ -8045,6 +8130,21 @@ async fn handle_window_interaction(
                             "[ManageOrders] Clicking order at slot {}: \"{}\"",
                             i, order_name
                         );
+                        if target_item.is_none() {
+                            let rest_due = holds_goods
+                                && part
+                                && !cancel_open
+                                && !leave.contains(&i)
+                                && order_age_cancel_reason(
+                                    order_identity.clone(),
+                                    order_unit_price,
+                                    cancel_mins,
+                                )
+                                .is_some();
+                            ORDERS_LEFT_TO_CANCEL
+                                .store(cancels_left(to_cancel, !claimable, rest_due), Ordering::SeqCst);
+                        }
+                        let clicked_at = mono_ms();
                         click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
 
                         // Wait up to 5 seconds for Hypixel's response.
@@ -8082,7 +8182,9 @@ async fn handle_window_interaction(
                                 window_changed = true;
                                 break;
                             }
-                            if state.inventory_full.load(Ordering::Relaxed) && order_is_buy {
+                            // Not on the inventory_full flag: a claim that fills the
+                            // inventory sets it as well, before the new list opens.
+                            if order_is_buy && CLAIM_REFUSED_AT_MS.load(Ordering::SeqCst) >= clicked_at {
                                 // Inventory is full — BUY items can't be claimed.
                                 // Treat as if Order options opened so we do NOT falsely
                                 // emit a BazaarOrderCollected event.
@@ -8161,7 +8263,20 @@ async fn handle_window_interaction(
                         // go Idle after it finishes — we must not re-queue here
                         // because that handler is still active.
                         if window_changed && !order_options_opened {
-                            requeue_claims(state);
+                            let now = mono_ms();
+                            let part_pass_ago = part.then(|| {
+                                now.saturating_sub(PART_CLAIM_PASS_AT_MS.load(Ordering::SeqCst))
+                            });
+                            if let Some((left, what)) = next_order_pass(
+                                ORDERS_LEFT_TO_CLAIM.load(Ordering::SeqCst),
+                                ORDERS_LEFT_TO_CANCEL.load(Ordering::SeqCst),
+                                part_pass_ago,
+                            ) {
+                                if part && what == "cancel" {
+                                    PART_CLAIM_PASS_AT_MS.store(now, Ordering::SeqCst);
+                                }
+                                requeue_orders(state, left, what);
+                            }
                         }
                     }
                 }
@@ -9283,6 +9398,7 @@ fn rebuild_cached_inventory_json(bot: &Client, state: &BotClientState) {
     let prev = state
         .cached_empty_player_slots
         .swap(empty_count, Ordering::Relaxed);
+    EMPTY_PLAYER_SLOTS.store(u64::from(empty_count), Ordering::SeqCst);
     if prev != empty_count {
         debug!("[Inventory] Empty player slots: {} → {}", prev, empty_count);
     }
@@ -9855,11 +9971,13 @@ fn last_logged_order_info(is_buy: bool, item_name: &str) -> Option<(i64, f64)> {
     let content = std::fs::read_to_string(bazaar_order_log_path()).ok()?;
     for line in content.lines().rev() {
         let mut parts = line.splitn(4, '|');
-        let ts = parts.next()?.parse::<i64>().ok()?;
-        let side = parts.next()?.trim();
-        let item = parts.next()?.trim();
+        let ts = parts.next().and_then(|t| t.parse::<i64>().ok());
+        // A line cut off by a crash or a full disk hides none before it.
+        let (Some(ts), Some(side), Some(item)) = (ts, parts.next(), parts.next()) else {
+            continue;
+        };
         // Older entries can still hold the gemstone icon glyph.
-        if side == target_side && normalize_bazaar_order_text(item) == target_item {
+        if side.trim() == target_side && normalize_bazaar_order_text(item) == target_item {
             let total_value = parts
                 .next()
                 .and_then(|v| v.trim().parse::<f64>().ok())
@@ -9880,10 +9998,10 @@ fn last_logged_order_timestamp(is_buy: bool, item_name: &str) -> Option<i64> {
 /// give them at least 5 minutes to fill.
 const MIN_ORDER_AGE_BEFORE_CANCEL_SECS: u64 = 300; // 5 minutes
 
-/// Whether the goods of a cancelled sell offer fit back into the inventory.
-fn refund_has_room(item_name: &str, units: u64, free_slots: usize) -> bool {
+/// Free inventory slots the goods of a cancelled sell offer need to come back.
+fn refund_slots(item_name: &str, units: u64) -> u64 {
     let tag = crate::bazaar_market::tag_for_name(item_name);
-    crate::bazaar_cleanup::refund_needs(item_name, tag.as_deref(), units) <= free_slots as u64
+    crate::bazaar_cleanup::refund_needs(item_name, tag.as_deref(), units)
 }
 
 /// Why an open order should be cancelled now (for the log), None to leave it.
@@ -13695,6 +13813,24 @@ mod tests {
         );
     }
 
+    /// One write per line, like [`log_bazaar_order_placed`]: `writeln!` makes
+    /// several, and tests that run side by side then read half a line.
+    fn append_order_log(line: &str) {
+        use std::io::Write;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(bazaar_order_log_path());
+        log.unwrap().write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_torn_log_line_does_not_hide_the_ones_before_it() {
+        let item = "unit test before a torn line";
+        append_order_log(&format!("{}|sell|{item}|1000000", unix_now() - 60));
+        for torn in ["", "1798320262", "1798320262|buy", "17983202621798320262|buy|x|1", "buy|x|1"] {
+            append_order_log(torn);
+            assert!(last_logged_order_timestamp(false, item).is_some(), "after {torn:?}");
+        }
+    }
+
     #[test]
     fn test_gemstone_icon_order_matches_plain_log_entry() {
         let item = format!(
@@ -13708,15 +13844,7 @@ mod tests {
         log_bazaar_order_placed(true, &item, 5_000_000.0);
         assert!(last_logged_order_timestamp(true, &format!("\u{E003} {}", item)).is_some());
         // A sell entry written with the icon by an older build still matches.
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(bazaar_order_log_path())
-                .unwrap();
-            writeln!(f, "{}|sell|\u{E003} {}|1000000", chrono::Utc::now().timestamp(), item).unwrap();
-        }
+        append_order_log(&format!("{}|sell|\u{E003} {}|1000000", chrono::Utc::now().timestamp(), item));
         assert!(last_logged_order_timestamp(false, &item).is_some());
     }
 
@@ -13777,10 +13905,46 @@ mod tests {
     }
 
     #[test]
+    fn a_full_inventory_stops_only_buy_orders_that_hold_goods() {
+        let buy = |slot, filled, claimable| crate::bazaar_night::ShownBuy {
+            slot,
+            name: "Enchanted Copper Block".to_string(),
+            price: 212_713.1,
+            units: 118,
+            filled,
+            claimable,
+        };
+        let shown = [buy(29, 118, true), buy(30, 6, true), buy(31, 0, false), buy(32, 72, false)];
+        assert!(buy_holds_goods(&shown, 29), "filled");
+        assert!(buy_holds_goods(&shown, 30), "partly filled, held back or not");
+        assert!(!buy_holds_goods(&shown, 31), "open, its cancel gives coins back");
+        assert!(!buy_holds_goods(&shown, 32), "72 units were claimed before");
+        assert!(!buy_holds_goods(&shown, 11), "a sell offer pays coins");
+    }
+
+    #[test]
+    fn old_orders_left_after_a_click() {
+        assert_eq!(cancels_left(3, true, false), 2, "one of three is cancelled");
+        assert_eq!(cancels_left(3, false, false), 3, "another order is claimed");
+        assert_eq!(cancels_left(0, false, true), 1, "a part of an old buy is claimed");
+        assert_eq!(cancels_left(3, true, true), 3, "the same, held back until now");
+        assert_eq!(cancels_left(0, true, false), 0, "coins of a partly sold offer");
+    }
+
+    #[test]
+    fn cancels_go_on_after_a_claim() {
+        assert_eq!(next_order_pass(2, 3, None), Some((2, "claim")), "claims first");
+        assert_eq!(next_order_pass(0, 3, None), Some((3, "cancel")));
+        assert_eq!(next_order_pass(0, 0, None), None);
+        // An order that keeps filling must not be claimed every second.
+        assert_eq!(next_order_pass(0, 3, Some(60_000)), Some((3, "cancel")));
+        assert_eq!(next_order_pass(0, 3, Some(1_500)), None);
+        assert_eq!(next_order_pass(1, 3, Some(1_500)), Some((1, "claim")));
+    }
+
+    #[test]
     fn a_stock_order_of_the_craft_engine_outlives_the_usual_time() {
-        use std::io::Write;
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(bazaar_order_log_path());
-        writeln!(log.unwrap(), "{}|buy|devourer|213950", unix_now() - 3 * 3600).unwrap();
+        append_order_log(&format!("{}|buy|devourer|213950", unix_now() - 3 * 3600));
         let cancel = || order_age_cancel_reason(Some((true, "Devourer".to_string())), 21_395.0, 10);
         assert!(cancel().unwrap().contains("180 min old"));
         crate::craft_engine::tests::run_stock_order();
@@ -13789,9 +13953,7 @@ mod tests {
 
     #[test]
     fn a_sell_offer_of_a_part_stays_up() {
-        use std::io::Write;
-        let log = std::fs::OpenOptions::new().create(true).append(true).open(bazaar_order_log_path());
-        writeln!(log.unwrap(), "{}|sell|wither catalyst|19840000", unix_now() - 3 * 3600).unwrap();
+        append_order_log(&format!("{}|sell|wither catalyst|19840000", unix_now() - 3 * 3600));
         let cancel = || order_age_cancel_reason(Some((false, "Wither Catalyst".to_string())), 1_984_000.0, 10);
         assert!(cancel().unwrap().contains("180 min old"));
         crate::craft_engine::tests::run_job(9);
