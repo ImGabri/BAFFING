@@ -557,6 +557,7 @@ The bot rewrites the file only when a setting changes (that drops comments). A s
 | `bazaar_min_order_profit` | integer | `250000` | Smallest expected profit of one buy order after tax: order value × the lower of the net margin now and its 24-hour median. `0` = off |
 | `bazaar_min_order_profit_busy` | integer | `500000` | The same while fewer than 6 order slots are free; the higher of the two counts. `0` = no extra minimum |
 | `bazaar_own_picks` | string | `"log"` | The bot's own bazaar picks: `"on"` buys them next to Coflnet's recommendations, `"log"` only logs what it would buy and how that would have gone, `"off"` nothing |
+| `bazaar_flip_orders` | string | `"off"` | Buy orders that filled completely: `"on"` turns them into their sell offer with the bazaar's "Flip Order" button instead of claiming the goods, `"probe"` only opens the options of up to 3 of them a session and logs what is there, `"log"` only logs what it would flip, `"off"` claims them |
 | `bazaar_max_clicks_per_hour` | number | `560` | No own picks while the last hour of play had more clicks than this. A buy order takes about 12 with everything that follows |
 | `craft_mode` | string | `"off"` | The craft engine: `"log"` only logs what it would craft, `"read"` also opens recipe pages without a click, `"one"` makes one real craft and then only reads, `"on"` crafts, `"off"` starts nothing |
 | `craft_max_job_coins` | integer | `45000000` | Most coins the parts of one craft may cost |

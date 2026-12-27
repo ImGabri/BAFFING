@@ -668,6 +668,12 @@ pub fn set_for_test(by_tag: HashMap<String, MarketQuote>, names: HashMap<String,
 pub(crate) mod tests {
     use super::*;
 
+    /// For the tests of other modules: no prices any more, as before
+    /// [`set_for_test`].
+    pub(crate) fn clear() {
+        *MARKET.write() = Market::default();
+    }
+
     /// For the tests of other modules: the product looked like this all day.
     pub(crate) fn note_day(tag: &str, q: MarketQuote) {
         let now = now_secs();

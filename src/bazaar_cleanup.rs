@@ -606,6 +606,26 @@ pub(crate) fn bazaar_ids_in_inventory(inventory_json: &str) -> Option<Vec<String
     Some(slots.iter().skip(9).take(36).filter_map(bazaar_id_of_slot).collect())
 }
 
+/// Whether goods of this kind lie in the inventory (slots 9..=44), by product id
+/// or by name. None when the inventory is unreadable.
+pub(crate) fn lies_in_inventory(
+    inventory_json: &str,
+    name: &str,
+    tag: Option<&str>,
+) -> Option<bool> {
+    use crate::bazaar_ledger::item_key;
+    let v: serde_json::Value = serde_json::from_str(inventory_json).ok()?;
+    let slots = v.get("slots")?.as_array()?;
+    let key = item_key(name);
+    Some(slots.iter().skip(9).take(36).any(|slot| {
+        let shown = slot
+            .get("displayName")
+            .and_then(|n| n.as_str())
+            .unwrap_or_default();
+        item_key(shown) == key || (tag.is_some() && bazaar_id_of_slot(slot).as_deref() == tag)
+    }))
+}
+
 /// The bazaar ID of the goods in an inventory slot. An enchanted book carries
 /// only its enchantment in the item data; None for a book with several.
 fn bazaar_id_of_slot(slot: &serde_json::Value) -> Option<String> {
@@ -1798,6 +1818,63 @@ pub(crate) mod tests {
             Some(("FINE_RUBY_GEM".into(), "Fine Ruby Gemstone".into()))
         );
         assert_eq!(good_in_slot(&serde_json::Value::Null, names), None);
+    }
+
+    #[test]
+    fn goods_in_the_inventory_are_found_by_id_or_name() {
+        let book = |enchantments: serde_json::Value| {
+            serde_json::json!({
+                "tag": "ENCHANTED_BOOK", "displayName": "§fEnchanted Book", "count": 1,
+                "nbt": {"minecraft:custom_data": {"id": "ENCHANTED_BOOK", "enchantments": enchantments}}
+            })
+        };
+        let scale = serde_json::json!({
+            "tag": "GLISTENING_SCALE", "displayName": "§a\u{e003} Glistening Scale", "count": 3
+        });
+        let inventory = |slot: usize, item: serde_json::Value| {
+            let mut slots = vec![serde_json::Value::Null; 46];
+            slots[slot] = item;
+            serde_json::json!({ "slots": slots }).to_string()
+        };
+        const SCALE: (&str, Option<&str>) = ("Glistening Scale", Some("GLISTENING_SCALE"));
+        const SWARM: (&str, Option<&str>) = ("Swarm I", Some("ENCHANTMENT_ULTIMATE_SWARM_1"));
+        let swarm = serde_json::json!({"ultimate_swarm": 1});
+        let two = serde_json::json!({"ultimate_swarm": 1, "looting": 4});
+        for (item, slot, (name, tag), lies) in [
+            (scale.clone(), 9, SCALE, true),
+            (scale.clone(), 44, SCALE, true),
+            // Without its product id, or under another name.
+            (scale.clone(), 9, (SCALE.0, None), true),
+            (scale.clone(), 9, ("Scale", SCALE.1), true),
+            (scale.clone(), 9, SWARM, false),
+            // Armour, crafting grid and offhand hold no goods.
+            (scale.clone(), 8, SCALE, false),
+            (scale, 45, SCALE, false),
+            (book(swarm.clone()), 20, SWARM, true),
+            (
+                book(swarm),
+                20,
+                ("Swarm II", Some("ENCHANTMENT_ULTIMATE_SWARM_2")),
+                false,
+            ),
+            // Not a bazaar good.
+            (book(two), 20, SWARM, false),
+            (serde_json::Value::Null, 20, SCALE, false),
+        ] {
+            let inventory = inventory(slot, item);
+            assert_eq!(
+                lies_in_inventory(&inventory, name, tag),
+                Some(lies),
+                "{name} {tag:?} in {slot}"
+            );
+        }
+        for unreadable in ["", "{}", "{\"slots\":4}"] {
+            assert_eq!(
+                lies_in_inventory(unreadable, SCALE.0, SCALE.1),
+                None,
+                "{unreadable}"
+            );
+        }
     }
 
     #[test]

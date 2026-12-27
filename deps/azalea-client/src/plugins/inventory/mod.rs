@@ -3,7 +3,7 @@ pub mod equipment_effects;
 use azalea_chat::FormattedText;
 use azalea_core::tick::GameTick;
 use azalea_entity::{PlayerAbilities, inventory::Inventory as Inv};
-use azalea_inventory::operations::ClickOperation;
+use azalea_inventory::operations::{ClickOperation, PickupClick};
 pub use azalea_inventory::*;
 use azalea_protocol::packets::game::{
     s_container_click::{HashedStack, ServerboundContainerClick},
@@ -113,7 +113,19 @@ pub fn predict_click(
 ) -> PredictedClick {
     let mut view = prediction.view(inventory);
     let before = view.menu().slots();
+    let cursor_was_empty = view.carried.is_empty();
     view.simulate_click(operation, player_abilities);
+    // A right click takes half a stack, but the simulation leaves all of it in
+    // the slot: it writes a slot back only once that is empty.
+    if let ClickOperation::Pickup(PickupClick::Right { slot: Some(slot) }) = operation
+        && cursor_was_empty
+        && let Some(mut rest) = before.get(*slot as usize).cloned()
+    {
+        rest.split(view.carried.count() as u32);
+        if let Some(shown) = view.menu_mut().slot_mut(*slot as usize) {
+            *shown = rest;
+        }
+    }
     let after = view.menu().slots();
 
     let mut changed_slots = Vec::new();

@@ -347,6 +347,25 @@ pub fn placement_price(requested: f64, ceiling: Option<f64>, floor: Option<f64>)
     p
 }
 
+/// The price of a new sell offer, whether the goods are put up with "Create Sell
+/// Offer" or their buy order is flipped (`bazaar_flip`). Without a `requested`
+/// price it is the market's, and None when nobody sells.
+pub fn new_offer_price(
+    requested: Option<f64>,
+    quote: Option<MarketQuote>,
+    floor: Option<f64>,
+) -> Option<f64> {
+    let ceiling = quote.and_then(|q| market_ceiling(q.best_ask, q.best_bid));
+    Some(placement_price(requested.or(ceiling)?, ceiling, floor))
+}
+
+/// The sell floor of a lot that is bought right now at `cost`, None for items
+/// that are sold at the market. Not [`sell_floor`]: that one takes the average
+/// of all lots, and moves the crash clock of the others.
+pub fn new_lot_floor(item_name: &str, cost: f64) -> Option<f64> {
+    (!listed(&AT_MARKET.lock(), item_name, None)).then(|| floor_price(cost, 0, tax_rate_percent()))
+}
+
 // ── Age-cancel decisions ────────────────────────────────────────────────────
 
 /// Whether an open buy order is old enough to cancel. Being outbid alone is
@@ -831,6 +850,55 @@ mod tests {
         assert_eq!(floor_price(100.0, BREAK_EVEN_HOLD_SECS, TAX), 96.1);
         // Already on the 0.1 grid stays.
         assert_eq!(floor_price(98.875, 0, TAX), 100.0);
+    }
+
+    #[test]
+    fn a_flip_and_a_new_offer_get_the_same_price() {
+        // Glistening Scale, paid 35,926.9.
+        let floor = Some(floor_price(35_926.9, 0, TAX));
+        let quote = |best_ask: f64| {
+            Some(MarketQuote {
+                best_bid: 33_000.0,
+                best_ask,
+                ..Default::default()
+            })
+        };
+        for (ask, price) in [(36_900.0, 36_899.9), (36_000.0, 36_335.7)] {
+            assert_eq!(
+                new_offer_price(None, quote(ask), floor),
+                Some(price),
+                "{ask}"
+            );
+            // Put up at the market's price, or at one that is too high.
+            for requested in [ask - TICK, ask * 1.1] {
+                let offer = new_offer_price(Some(requested), quote(ask), floor);
+                assert_eq!(offer, Some(price), "{requested}");
+            }
+        }
+        // Nobody sells, or nothing is known: only a requested price remains.
+        for quote in [quote(0.0), None] {
+            assert_eq!(new_offer_price(None, quote, floor), None);
+            assert_eq!(
+                new_offer_price(Some(40_000.0), quote, floor),
+                Some(40_000.0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_lots_floor_leaves_the_crash_clock_alone() {
+        // Other lots of the item are under the crash line.
+        let since = std::time::Instant::now();
+        CRASHED_SINCE
+            .lock()
+            .insert("new lot test".into(), (since, since));
+        assert_eq!(new_lot_floor("New Lot Test", 35_926.9), Some(36_335.7));
+        assert_eq!(
+            CRASHED_SINCE.lock().remove("new lot test"),
+            Some((since, since))
+        );
+        AT_MARKET.lock().push("new lot at market test".into());
+        assert_eq!(new_lot_floor("New Lot At Market Test", 35_926.9), None);
     }
 
     #[test]

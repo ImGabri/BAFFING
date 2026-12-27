@@ -1,6 +1,7 @@
 //! [`CraftVisit`] in a game without a network: packets of the server go through
 //! azalea and [`event_handler`] like real ones, and what the bot sends is noted.
-//! The clocks are real, so each case takes its seconds.
+//! The clocks are real, so each case takes its seconds. `order_flip_tests` plays
+//! in the same [`Game`].
 
 use super::*;
 use crate::craft_engine::tests as craft;
@@ -29,11 +30,15 @@ const GOBBLER: &str = "CATACOMBS_GOBBLER";
 const TITLE: &str = "Catacombs Gobbler";
 const BAZAAR: &str = "Bazaar ➜ Combat";
 
-struct Game {
-    bot: Client,
-    state: BotClientState,
+pub(super) struct Game {
+    pub(super) bot: Client,
+    pub(super) state: BotClientState,
     commands: mpsc::UnboundedSender<QueuedCommand>,
     said: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// The first line of each sign the bot sent.
+    signs: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// What the bot told the main program, see [`Game::events`].
+    events: parking_lot::Mutex<mpsc::UnboundedReceiver<BotEvent>>,
     /// [`CLICKS_SENT`] when it began.
     clicks: u64,
 }
@@ -44,11 +49,12 @@ impl Game {
         app.add_plugins(InventoryPlugin);
         let mut ecs = std::mem::take(app.world_mut());
         let said = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let note = said.clone();
-        ecs.add_observer(move |sent: On<SendGamePacketEvent>| {
-            if let ServerboundGamePacket::ChatCommand(chat) = &sent.packet {
-                note.lock().push(chat.command.clone());
-            }
+        let signs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (note, note_sign) = (said.clone(), signs.clone());
+        ecs.add_observer(move |sent: On<SendGamePacketEvent>| match &sent.packet {
+            ServerboundGamePacket::ChatCommand(chat) => note.lock().push(chat.command.clone()),
+            ServerboundGamePacket::SignUpdate(sign) => note_sign.lock().push(sign.lines[0].clone()),
+            _ => {}
         });
         let connection = RawConnection::new_networkless(ConnectionProtocol::Game);
         let entity = ecs.spawn((Inventory::default(), ClickPrediction::default(), connection)).id();
@@ -56,7 +62,9 @@ impl Game {
         let bot = Client::new(entity, Arc::new(RwLock::new(ecs)));
 
         let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, events) = mpsc::unbounded_channel();
         let state = BotClientState {
+            event_tx,
             command_rx: Arc::new(tokio::sync::Mutex::new(command_rx)),
             command_queue: Arc::new(RwLock::new(Some(CommandQueue::new()))),
             command_processor_started: Arc::new(AtomicBool::new(true)),
@@ -65,35 +73,36 @@ impl Game {
         *state.bot_state.write() = BotState::Idle;
         tokio::spawn(command_processor(bot.clone(), state.clone()));
         tokio::spawn(leftover_window_closer(bot.clone(), state.clone()));
-        Self { bot, state, commands, said, clicks: CLICKS_SENT.load(Ordering::SeqCst) }
+        let clicks = CLICKS_SENT.load(Ordering::SeqCst);
+        Self {
+            bot,
+            state,
+            commands,
+            said,
+            signs,
+            events: events.into(),
+            clicks,
+        }
     }
 
     /// A packet of the server.
-    async fn receive(&self, packet: Packet) {
+    pub(super) async fn receive(&self, packet: Packet) {
         process_packet(&mut self.bot.ecs.write(), self.bot.entity, &packet);
         let event = Event::Packet(Arc::new(packet));
         event_handler(self.bot.clone(), event, self.state.clone()).await.unwrap();
     }
 
-    async fn open(&self, container_id: i32, title: &str, page: &Value) {
-        let menu_type = MenuKind::Generic9x6;
-        let open = ClientboundOpenScreen { container_id, menu_type, title: title.into() };
-        self.receive(Packet::OpenScreen(open)).await;
+    pub(super) async fn open(&self, container_id: i32, title: &str, page: &Value) {
+        self.receive(screen(container_id, title, page)).await;
         self.fill(container_id, page).await;
     }
 
-    async fn fill(&self, container_id: i32, page: &Value) {
-        let content = ClientboundContainerSetContent {
-            container_id,
-            state_id: 1,
-            items: page["slots"].as_array().unwrap().iter().map(item).collect(),
-            carried_item: ItemStack::Empty,
-        };
-        self.receive(Packet::ContainerSetContent(content)).await;
+    pub(super) async fn fill(&self, container_id: i32, page: &Value) {
+        self.receive(content(container_id, page)).await;
     }
 
     /// The queue hands a command to the bot.
-    fn run(&self, command_type: CommandType) {
+    pub(super) fn run(&self, command_type: CommandType) {
         let command = QueuedCommand {
             id: uuid::Uuid::new_v4(),
             priority: CommandPriority::High,
@@ -149,16 +158,27 @@ impl Game {
         queue.enqueue(CommandType::PurchaseAuction { flip }, CommandPriority::Critical, false);
     }
 
-    fn said(&self) -> Vec<String> {
+    pub(super) fn said(&self) -> Vec<String> {
         self.bot.ecs.write().flush();
         self.said.lock().clone()
+    }
+
+    pub(super) fn signs(&self) -> Vec<String> {
+        self.bot.ecs.write().flush();
+        self.signs.lock().clone()
+    }
+
+    /// The events since the last call.
+    pub(super) fn events(&self) -> Vec<BotEvent> {
+        let mut events = self.events.lock();
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
     }
 
     fn clicks(&self) -> u64 {
         CLICKS_SENT.load(Ordering::SeqCst) - self.clicks
     }
 
-    fn state(&self) -> BotState {
+    pub(super) fn state(&self) -> BotState {
         *self.state.bot_state.read()
     }
 
@@ -167,7 +187,7 @@ impl Game {
         (open_menu_id(&self.bot), self.clicks())
     }
 
-    async fn until(&self, what: &str, happened: impl Fn() -> bool) {
+    pub(super) async fn until(&self, what: &str, happened: impl Fn() -> bool) {
         let start = std::time::Instant::now();
         while !happened() {
             assert!(start.elapsed().as_secs() < 20, "no sign of {what}: {}", craft::told());
@@ -210,8 +230,32 @@ impl Game {
     }
 }
 
-async fn wait(ms: u64) {
+pub(super) async fn wait(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+/// A window opens. A page has its slots and the 36 of the player.
+pub(super) fn screen(container_id: i32, title: &str, page: &Value) -> Packet {
+    let menu_type = match page["slots"].as_array().unwrap().len() {
+        72 => MenuKind::Generic9x4,
+        _ => MenuKind::Generic9x6,
+    };
+    let title = title.into();
+    Packet::OpenScreen(ClientboundOpenScreen {
+        container_id,
+        menu_type,
+        title,
+    })
+}
+
+/// What it shows.
+pub(super) fn content(container_id: i32, page: &Value) -> Packet {
+    Packet::ContainerSetContent(ClientboundContainerSetContent {
+        container_id,
+        state_id: 1,
+        items: page["slots"].as_array().unwrap().iter().map(item).collect(),
+        carried_item: ItemStack::Empty,
+    })
 }
 
 /// A slot of a saved page as the server sends it.
@@ -252,7 +296,7 @@ fn made() -> Value {
 }
 
 /// One case, in a game of its own.
-fn play<F: std::future::Future<Output = ()>>(case: impl FnOnce(Game) -> F) {
+pub(super) fn play<F: std::future::Future<Output = ()>>(case: impl FnOnce(Game) -> F) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async { case(Game::new()).await });
 }

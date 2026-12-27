@@ -14,6 +14,11 @@
 //! would not. In replays of 12-23 to 12-25 that made more than no price at any
 //! pace of buying (0.2M an hour at 30 orders an hour, 1.7M at 72), and a fixed
 //! 0.005 made less than no price on days that stay under the limit.
+//!
+//! A buy order that becomes its sell offer with "Flip Order" (`bazaar_flip`) is
+//! left out, as in the three mods that count the limit. Its coins are summed up
+//! on their own ([`note_flipped`]): the sum at a refusal shows whether that is
+//! right.
 
 use std::time::Instant;
 
@@ -58,6 +63,8 @@ struct Used {
     pace: f64,
     /// See [`price`].
     price: f64,
+    /// See [`note_flipped`].
+    flipped: f64,
 }
 
 impl Default for Used {
@@ -67,6 +74,7 @@ impl Default for Used {
             coins: 0.0,
             pace: START_PACE,
             price: START_PRICE,
+            flipped: 0.0,
         }
     }
 }
@@ -80,6 +88,7 @@ impl Used {
             Self {
                 day,
                 coins: 0.0,
+                flipped: 0.0,
                 ..self
             }
         }
@@ -222,6 +231,27 @@ pub fn tick(hours_left: f64) {
     save(&now);
 }
 
+/// A buy order became a sell offer of `coins` in all. Returns today's sum of
+/// them, which is not part of [`used_today`], the pace or the price.
+pub fn note_flipped(coins: f64) -> f64 {
+    let now = {
+        let mut state = STATE.lock();
+        let used = state.used.on(today());
+        state.used = Used {
+            flipped: used.flipped + coins,
+            ..used
+        };
+        state.used
+    };
+    save(&now);
+    now.flipped
+}
+
+/// Coins of [`note_flipped`] since 0:00 UTC.
+pub fn flipped_today() -> f64 {
+    STATE.lock().used.on(today()).flipped
+}
+
 /// What a coin of trade costs an order in its ranking, in coins.
 pub fn price() -> f64 {
     STATE.lock().used.price
@@ -310,6 +340,51 @@ pub(crate) mod tests {
         assert_eq!(used.on(20_813), used);
         let next = used.on(20_814);
         assert_eq!((next.day, next.coins, next.price), (20_814, 0.0, START_PRICE));
+    }
+
+    #[test]
+    fn flipped_coins_are_kept_apart() {
+        // A file from before flips.
+        let old = r#"{"day":20813,"coins":9000000000.0,"pace":1200000000.0,"price":0.004}"#;
+        let used: Used = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            used,
+            Used {
+                day: 20_813,
+                coins: 9e9,
+                pace: 1.2e9,
+                price: 0.004,
+                flipped: 0.0
+            }
+        );
+        let used = Used {
+            flipped: 3e6,
+            ..used
+        };
+        assert_eq!(
+            serde_json::from_str::<Used>(&serde_json::to_string(&used).unwrap()).unwrap(),
+            used
+        );
+        assert_eq!(
+            (used.on(20_813).flipped, used.on(20_814).flipped),
+            (3e6, 0.0)
+        );
+
+        // Nothing that limits or prices the buying knows them. No other test
+        // here trades, but one may flip.
+        let traded = || {
+            let state = STATE.lock();
+            (
+                state.used.on(today()).coins,
+                state.used.pace,
+                state.used.price,
+                state.fresh,
+            )
+        };
+        let (before, flipped) = (traded(), flipped_today());
+        assert!(note_flipped(5e6) >= flipped + 5e6);
+        assert!(flipped_today() >= flipped + 5e6);
+        assert_eq!(traded(), before);
     }
 
     #[test]

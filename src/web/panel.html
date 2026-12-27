@@ -2208,6 +2208,8 @@ const CONFIG_SCHEMA = [
      help:'Counts while fewer than 6 of the order slots are free. The higher of the two minimums applies. 0 = no extra minimum. Applies after a restart.'},
     {key:'bazaar_own_picks', group:'bazaar', type:'text', label:'Own bazaar picks (off / log / on)', ph:'log',
      help:'on: buy the bot\'s own picks next to Coflnet\'s while order slots are free. log: only write to the log what it would buy, and how it would have gone. Applies after a restart.'},
+    {key:'bazaar_flip_orders', group:'bazaar', type:'text', label:'Flip filled buy orders (off / log / probe / on)', ph:'off',
+     help:'on: a buy order that filled completely becomes its sell offer with the bazaar\'s "Flip Order" button, without claiming the goods. log: only write to the log what it would flip. probe: only open the options of up to 3 such orders per session and write them to the log. After two failed flips it stays off until the next start.'},
     {key:'bazaar_max_clicks_per_hour', group:'bazaar', type:'number', label:'Own picks: max clicks per hour', min:0, step:10,
      help:'No own picks while the last hour of play had more clicks than this. A buy order takes about 12 with everything that follows. Applies after a restart.'},
     {key:'bazaar_night_orders', group:'bazaar', type:'number', label:'Night buy orders (0 = off)', min:0, step:1,

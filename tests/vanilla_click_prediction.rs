@@ -46,6 +46,32 @@ fn bed() -> ItemStack {
     ItemStack::from(ItemKind::RedBed)
 }
 
+/// The click on a filled buy order that opens its options.
+#[test]
+fn a_right_click_takes_the_larger_half() {
+    const ORDER_SLOT: u16 = 20;
+    for (count, taken) in [(1, 1), (2, 1), (5, 3), (64, 32)] {
+        let mut server = menu_with(MenuKind::Generic9x6, ORDER_SLOT, ItemKind::Diamond, 5, 7);
+        let stack = |count: i32| ItemStack::new(ItemKind::Diamond, count);
+        *server.menu_mut().slot_mut(ORDER_SLOT as usize).unwrap() = stack(count);
+        let click = predict_click(
+            &server,
+            &mut ClickPrediction::default(),
+            &ClickOperation::Pickup(PickupClick::Right {
+                slot: Some(ORDER_SLOT),
+            }),
+            &Default::default(),
+        );
+        assert_eq!(click.state_id, 7);
+        assert_eq!(click.carried, stack(taken), "of {count}");
+        assert_eq!(
+            click.changed_slots,
+            vec![(ORDER_SLOT, stack(count - taken))],
+            "of {count}"
+        );
+    }
+}
+
 #[test]
 fn repeated_bed_clicks_alternate_pickup_and_place() {
     let server = bin_auction_view(ItemKind::RedBed);

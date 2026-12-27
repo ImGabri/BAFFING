@@ -1186,6 +1186,7 @@ async fn main() -> Result<()> {
         &config.bazaar_never_sell_items,
     );
     frikadellen_baf::craft_engine::configure(&config);
+    frikadellen_baf::bazaar_flip::configure(&config.bazaar_flip_orders);
     {
         // Live bazaar prices/volumes for the buy gates and sell floors
         // (refreshes once a minute, never during the AH flip window).
@@ -6573,8 +6574,11 @@ async fn main() -> Result<()> {
                     | frikadellen_baf::types::CommandType::ClaimSoldItem
                     | frikadellen_baf::types::CommandType::CheckCookie => 60,
                     // ManageOrders processes ONE order per cycle with a 10s
-                    // internal deadline; keep external timeout just above.
-                    frikadellen_baf::types::CommandType::ManageOrders { .. } => 15,
+                    // internal deadline; keep external timeout just above. An
+                    // order that may be flipped gets longer.
+                    frikadellen_baf::types::CommandType::ManageOrders { .. } => {
+                        frikadellen_baf::bazaar_flip::visit_timeout_secs()
+                    }
                     frikadellen_baf::types::CommandType::BazaarBuyOrder { .. }
                     | frikadellen_baf::types::CommandType::BazaarSellOrder { .. } => 20,
                     frikadellen_baf::types::CommandType::SellToAuction { .. } => 15,

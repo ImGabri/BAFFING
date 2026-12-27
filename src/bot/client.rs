@@ -34,9 +34,12 @@ use crate::websocket::CoflWebSocket;
 
 mod item_text;
 use item_text::*;
+mod order_flip;
 
 #[cfg(test)]
 mod craft_visit_tests;
+#[cfg(test)]
+mod order_flip_tests;
 
 /// Scoreboard scores shared between BotClient and BotClientState:
 /// objective_name -> (owner -> (display_text, score))
@@ -657,10 +660,9 @@ fn sync_sell_offers_with_window(live: &[(String, f64)]) {
 /// (`bazaar_pricing::placement_price`). Unknown market or cost: unchanged.
 fn sell_offer_price_for(item_name: &str, item_tag: Option<&str>, requested: f64) -> f64 {
     let quote = crate::bazaar_pricing::fresh_quote(item_name, item_tag);
-    let ceiling =
-        quote.and_then(|q| crate::bazaar_pricing::market_ceiling(q.best_ask, q.best_bid));
     let floor = crate::bazaar_pricing::sell_floor_now(item_name);
-    let price = crate::bazaar_pricing::placement_price(requested, ceiling, floor);
+    let price =
+        crate::bazaar_pricing::new_offer_price(Some(requested), quote, floor).unwrap_or(requested);
     if (price - requested).abs() > 0.05 {
         let why = if floor.is_some_and(|f| (price - f).abs() < 0.05) {
             "sell floor"
@@ -2076,29 +2078,13 @@ impl BotClient {
 
     /// Hand a running ManageOrders (any type) over to a waiting AH buy, but
     /// only at a settled point: no Manage Orders click or `/bz` waiting for
-    /// its window reaction (bounded by [`ORDER_CLICK_SETTLE_MAX_MS`]). Checked
-    /// and switched to Idle under the state lock, so the flow's next click
-    /// ([`begin_order_click`]) sees the buy and stops. False when it is not
+    /// its window reaction (bounded by [`ORDER_CLICK_SETTLE_MAX_MS`]), and no
+    /// price sign of a flipped order open (at most [`SIGN_SETTLE_MAX_MS`]).
+    /// Checked and switched to Idle under the state lock, so the flow's next
+    /// click ([`begin_order_click`]) sees the buy and stops. False when it is not
     /// settled yet (ask again shortly) or the bot is not in ManagingOrders.
     pub fn try_yield_manage_orders(&self) -> bool {
-        let mut current = self.state.write();
-        if *current != BotState::ManagingOrders {
-            return false;
-        }
-        if !order_click_settled(
-            ORDER_CLICK_PENDING.load(Ordering::SeqCst),
-            ORDER_CLICK_AT_MS.load(Ordering::SeqCst),
-            mono_ms(),
-            ORDER_CLICK_WINDOWS.load(Ordering::SeqCst),
-            WINDOWS_OPENED.load(Ordering::SeqCst),
-        ) {
-            return false;
-        }
-        *current = BotState::Idle;
-        drop(current);
-        order_click_done();
-        info!("Bot state changed: ManagingOrders -> Idle (yielding to an AH buy at a settled point)");
-        true
+        yield_manage_orders(&self.state)
     }
 
     /// The same for a bazaar order being placed: not while its sign is open and
@@ -3683,6 +3669,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 crate::bazaar_cleanup::note_buy_refund(&clean_message);
             }
             crate::bazaar_night::note_chat(&clean_message);
+            order_flip::note_chat(&state, &clean_message);
 
             // Detect bazaar order limit ("You reached your maximum of XY Bazaar orders!")
             // and clear it when an order fills ("Claimed ... coins from ...").
@@ -3709,6 +3696,15 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                 warn!(
                     "[Bazaar] Daily sell value limit reached — pausing bazaar flips until 0:00 UTC"
                 );
+                // Nobody knows whether Hypixel counts flipped orders; this shows it.
+                let flipped = crate::bazaar_limit::flipped_today();
+                if flipped > 0.0 {
+                    warn!(
+                        "[BzLimit] refused at {:.2}B counted, {:.2}B flipped today",
+                        crate::bazaar_limit::used_today() / 1e9,
+                        flipped / 1e9
+                    );
+                }
                 state.bazaar_daily_limit.store(true, Ordering::Relaxed);
                 // The order that ran into it is not up.
                 state.bazaar_order_rejected.store(true, Ordering::Relaxed);
@@ -4187,12 +4183,19 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // We respond immediately with ServerboundSignUpdate to write the value
                     // (matching TypeScript's bot._client.once('open_sign_entity')).
                     let bot_state = *state.bot_state.read();
-                    if bot_state == BotState::Bazaar {
+                    if matches!(bot_state, BotState::Bazaar | BotState::ManagingOrders) {
                         let step = *state.bazaar_step.read();
                         let pos = pkt.pos;
                         let slot = pkt.slot;
+                        let generation = state.command_generation.load(Ordering::SeqCst);
+                        let flips = bot_state == BotState::ManagingOrders;
 
                         let text_to_write = match step {
+                            // The price of a filled buy order that is being flipped.
+                            _ if flips => match order_flip::awaited_text(generation) {
+                                Some(text) => text,
+                                None => return Ok(()),
+                            },
                             BazaarStep::SetAmount => {
                                 let amount = *state.bazaar_amount.read();
                                 info!("[Bazaar] Sign opened for amount — writing: {}", amount);
@@ -4227,21 +4230,31 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         let lines = sign_text::update_lines(pos, slot, text_to_write);
                         // A vanilla client cannot do anything else before it has
                         // sent the sign: an AH buy waits for it.
-                        SIGN_OPEN_SINCE_MS.store(mono_ms().max(1), Ordering::SeqCst);
+                        let opened = mono_ms().max(1);
+                        if flips {
+                            order_flip::note_sign(opened);
+                        }
+                        SIGN_OPEN_SINCE_MS.store(opened, Ordering::SeqCst);
                         // Typing takes a moment. Spawned so packet handling is not
                         // held up, and dropped if another command took over.
                         let bot = bot.clone();
                         let state = state.clone();
-                        let generation = state.command_generation.load(Ordering::SeqCst);
                         tokio::spawn(async move {
                             tokio::time::sleep(typing).await;
-                            if *state.bot_state.read() != BotState::Bazaar
+                            if *state.bot_state.read() != bot_state
                                 || state.command_generation.load(Ordering::SeqCst) != generation
                             {
                                 debug!("[Bazaar] Sign abandoned: another command took over");
+                                if flips {
+                                    order_flip::sign_given_up(opened);
+                                }
                                 return;
                             }
-                            info!("[Bazaar] Sign lines sent: {:?}", lines);
+                            if flips {
+                                order_flip::about_to_send(generation);
+                            }
+                            let what = if flips { "BzFlip" } else { "Bazaar" };
+                            info!("[{}] Sign lines sent: {:?}", what, lines);
                             // From here the buy waits for the window it opens.
                             stamp_order_click();
                             let packet = ServerboundSignUpdate { pos, slot, lines };
@@ -4766,6 +4779,34 @@ fn requeue_orders(state: &BotClientState, left: usize, what: &str) {
         crate::types::CommandPriority::Normal,
         false,
     );
+}
+
+/// See [`BotClient::try_yield_manage_orders`].
+fn yield_manage_orders(bot_state: &RwLock<BotState>) -> bool {
+    let mut current = bot_state.write();
+    if *current != BotState::ManagingOrders {
+        return false;
+    }
+    let now = mono_ms();
+    let sign_since = SIGN_OPEN_SINCE_MS.load(Ordering::SeqCst);
+    if order_flip::sign_open() && now.saturating_sub(sign_since) < SIGN_SETTLE_MAX_MS {
+        return false;
+    }
+    if !order_click_settled(
+        ORDER_CLICK_PENDING.load(Ordering::SeqCst),
+        ORDER_CLICK_AT_MS.load(Ordering::SeqCst),
+        now,
+        ORDER_CLICK_WINDOWS.load(Ordering::SeqCst),
+        WINDOWS_OPENED.load(Ordering::SeqCst),
+    ) {
+        return false;
+    }
+    *current = BotState::Idle;
+    drop(current);
+    order_click_done();
+    order_flip::yielded();
+    info!("Bot state changed: ManagingOrders -> Idle (yielding to an AH buy at a settled point)");
+    true
 }
 
 /// Whether a Manage Orders click has settled: none pending, a window opened
@@ -5720,6 +5761,9 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         if *retry_wid.read() > 0 {
                             return;
                         } // window open, handler working
+                        if order_flip::owns(retry_run) {
+                            return;
+                        } // between the windows of a flip
                         stamp_order_click();
                     }
                     warn!("[ManageOrders] No window after 5 s — retrying /bz");
@@ -5732,7 +5776,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                     {
                         return;
                     }
-                    if *retry_wid.read() > 0 {
+                    if *retry_wid.read() > 0 || order_flip::owns(retry_run) {
                         return;
                     }
                     warn!("[ManageOrders] Still no window after retry — forcing Idle");
@@ -7648,6 +7692,11 @@ async fn handle_window_interaction(
             // are collected and open orders are left untouched.
             // Flow: Bazaar window → find & click "Manage Orders" → iterate orders → handle each.
 
+            // An order that is being flipped reads its windows itself.
+            if order_flip::owns(generation) {
+                return;
+            }
+
             // Check the internal deadline at every window event.  If exceeded, close
             // this window and return to Idle so the command queue isn't blocked.
             if check_manage_orders_deadline(bot, state, window_id, generation) {
@@ -7733,6 +7782,7 @@ async fn handle_window_interaction(
                 // as (item, unit price), the same for buy orders, and how many
                 // orders it showed at all.
                 let mut live_sells: Vec<(String, f64)> = Vec::new();
+                let mut shown_sells: Vec<crate::bazaar_flip::Offer> = Vec::new();
                 let mut live_buys: Vec<crate::bazaar_night::ShownBuy> = Vec::new();
                 let mut orders_seen = 0usize;
 
@@ -7774,10 +7824,13 @@ async fn handle_window_interaction(
                                 Some((_, item)) => item.clone(),
                                 None => clean_order_item_name(&name, &identity),
                             };
-                            live_sells.push((
-                                item_key,
-                                parse_unit_price_from_lore(&lore).unwrap_or(0.0),
-                            ));
+                            let price = parse_unit_price_from_lore(&lore).unwrap_or(0.0);
+                            shown_sells.push(crate::bazaar_flip::Offer {
+                                name: item_key.clone(),
+                                units: parse_order_amount_from_lore(&lore).unwrap_or(0),
+                                price,
+                            });
+                            live_sells.push((item_key, price));
                         } else {
                             let claimable = is_order_claimable_from_lore(&lore);
                             let units = parse_order_amount_from_lore(&lore).unwrap_or(0);
@@ -7835,6 +7888,7 @@ async fn handle_window_interaction(
                 // whose goods don't fit now, and goods collected for later.
                 let mut leave: Vec<usize> = Vec::new();
                 if orders_seen > 0 {
+                    order_flip::settle(state, &shown_sells, &live_buys);
                     sync_sell_offers_with_window(&live_sells);
                     let free = count_empty_player_slots(bot);
                     leave = crate::bazaar_night::note_window(&live_buys, free);
@@ -8106,6 +8160,29 @@ async fn handle_window_interaction(
                                     end_manage_orders(state, generation);
                                     return;
                                 }
+                            }
+                        }
+
+                        // A filled buy order can become its sell offer right here,
+                        // without a claim.
+                        if target_item.is_none()
+                            && !cancel_open
+                            && claimable
+                            && order_is_buy
+                            && !part
+                            && !state.startup_in_progress.load(Ordering::Relaxed)
+                        {
+                            let found = order_flip::Found {
+                                window_id,
+                                slot: i,
+                                name: clean_order_item_name(&order_name, &order_identity),
+                                price: order_unit_price,
+                                slots: &slots,
+                                sells: &shown_sells,
+                                buys: &live_buys,
+                            };
+                            if order_flip::visit(bot, state, generation, found).await {
+                                return; // the pass is over
                             }
                         }
 
@@ -9988,6 +10065,24 @@ fn last_logged_order_info(is_buy: bool, item_name: &str) -> Option<(i64, f64)> {
     None
 }
 
+/// Whether the order log has a buy order for this item worth `value` coins, give
+/// or take `tolerance`: one that the bot placed itself.
+fn logged_buy(log: &str, item_name: &str, value: f64, tolerance: f64) -> bool {
+    let key = crate::bazaar_ledger::item_key(item_name);
+    !key.is_empty()
+        && log.lines().any(|line| {
+            let mut parts = line.splitn(4, '|').skip(1);
+            // A line cut off by a crash or a full disk proves nothing.
+            let (Some("buy"), Some(item), Some(total)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let total = total.trim().parse::<f64>();
+            total.is_ok_and(|total| (total - value).abs() <= tolerance)
+                && crate::bazaar_ledger::item_key(item) == key
+        })
+}
+
 #[cfg(test)]
 fn last_logged_order_timestamp(is_buy: bool, item_name: &str) -> Option<i64> {
     last_logged_order_info(is_buy, item_name).map(|(ts, _)| ts)
@@ -10187,7 +10282,7 @@ async fn click_window_slot(
         );
         return false;
     }
-    let sent = send_click_if_open(bot, window_id, slot, None);
+    let sent = send_click_if_open(bot, window_id, slot, None, Button::Left);
     if let Err(why) = &sent {
         warn!("Blocked click on slot {} in window {}: {}", slot, window_id, why);
     }
@@ -10208,19 +10303,23 @@ fn send_click_if_open(
     window_id: u8,
     slot: i16,
     step: Option<ReadStep>,
+    button: Button,
 ) -> std::result::Result<(), String> {
     let mut ecs = bot.ecs.write();
     if let Some(why) = click_refusal(&ecs, bot.entity, window_id, step) {
         return Err(why);
     }
-    let result = write_click(&mut ecs, bot.entity, window_id, slot);
+    let result = write_click_with(&mut ecs, bot.entity, window_id, slot, button);
     drop(ecs);
     if report_click(window_id, slot, result) {
         Ok(())
     } else {
-        Err("the click could not be sent".to_string())
+        Err(CLICK_NOT_SENT.to_string())
     }
 }
+
+/// [`send_click_if_open`] when the menu was right.
+const CLICK_NOT_SENT: &str = "the click could not be sent";
 
 /// A click, and every slot of the menu when the bot decided to make it.
 type ReadStep<'a> = (&'a MenuStep<'a>, &'a [azalea_inventory::ItemStack]);
@@ -10320,7 +10419,7 @@ async fn wait_and_click(
                     tokio::time::sleep_until(click_at.min(tokio::time::Instant::now() + FLOW_POLL)).await;
                     may_go_on()?;
                 }
-                send_click_if_open(bot, window_id, step.0.slot, Some(step))?;
+                send_click_if_open(bot, window_id, step.0.slot, Some(step), Button::Left)?;
                 return Ok(window_id);
             }
             Some(why) if tokio::time::Instant::now() >= deadline => return Err(why),
@@ -10778,8 +10877,16 @@ fn bed_window_change(open_id: i32, bed_window: u8) -> Option<BedWindowChange> {
     }
 }
 
-/// The changed slots and cursor a vanilla client sends for a left click on
-/// `slot` of `window_id`.
+/// The mouse button of a container click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Button {
+    Left,
+    /// Only for a filled buy order (order_flip).
+    Right,
+}
+
+/// The changed slots and cursor a vanilla client sends for a click on `slot` of
+/// `window_id`.
 ///
 /// For the open menu this is vanilla's own prediction: the click is simulated
 /// on what the client shows, which is the server's state plus earlier clicks
@@ -10790,32 +10897,38 @@ fn bed_window_change(open_id: i32, bed_window: u8) -> Option<BedWindowChange> {
 ///
 /// A click on a window that is not open yet (the skip pre-click into Confirm
 /// Purchase) has no vanilla equivalent. It keeps the single-pickup shape built
-/// from the server's state of the open menu, and predicts nothing.
+/// from the server's state of the open menu, and predicts nothing. A right click
+/// has no such shape: it takes half a stack.
 ///
 /// Returns `None` before the inventory exists (before login), which falls
-/// back to the legacy packet shape.
-fn predicted_left_click(
+/// back to the legacy packet shape for a left click.
+fn predicted_click(
     ecs: &mut bevy_ecs::world::World,
     entity: bevy_ecs::entity::Entity,
     window_id: u8,
     slot: i16,
+    button: Button,
 ) -> Option<azalea_client::inventory::PredictedClick> {
     use azalea::entity::inventory::Inventory;
     use azalea_client::inventory::{predict_click, ClickPrediction, PredictedClick};
     use azalea_inventory::operations::{ClickOperation, PickupClick};
     use azalea_inventory::ItemStack;
 
+    let at = Some(slot as u16);
+    let click = match button {
+        Button::Left => PickupClick::Left { slot: at },
+        Button::Right => PickupClick::Right { slot: at },
+    };
     let mut query = ecs.query::<(&Inventory, Option<&mut ClickPrediction>)>();
     let (inventory, prediction) = query.get_mut(ecs, entity).ok()?;
     Some(match prediction {
         Some(mut prediction) if inventory.id == window_id as i32 => predict_click(
             inventory,
             &mut prediction,
-            &ClickOperation::Pickup(PickupClick::Left {
-                slot: Some(slot as u16),
-            }),
+            &ClickOperation::Pickup(click),
             &Default::default(),
         ),
+        _ if button == Button::Right => return None,
         _ => {
             let clicked = inventory
                 .menu()
@@ -10947,7 +11060,7 @@ fn click_gate(window_id: u8, slot: i16) -> bool {
 /// button reports "that slot became empty and its item is on my cursor"; the
 /// server cancels the move and resyncs, which is what a human produces. Until
 /// that resync arrives the client keeps its guess, so the next click on the
-/// same slot puts the item back ([`predicted_left_click`]).
+/// same slot puts the item back ([`predicted_click`]).
 /// Sending `state_id: 0` with an empty `changed_slots` map on every click of
 /// every session is a packet no Minecraft client can emit.
 ///
@@ -10973,11 +11086,31 @@ enum ClickNotSent {
     Gated,
     /// The connection is not in the game protocol state.
     NotInGame,
-    /// No connection, or no registries to hash the items with.
+    /// No connection, no registries to hash the items with, or no prediction
+    /// for a right click.
     Unavailable,
 }
 
-/// Build a vanilla-shaped left click on `slot` of `window_id` from the client
+/// A left click, see [`write_click_with`].
+fn write_click(
+    ecs: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    window_id: u8,
+    slot: i16,
+) -> Result<u32, ClickNotSent> {
+    write_click_with(ecs, entity, window_id, slot, Button::Left)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The clicks of a test, which runs on one thread: window, slot and button.
+    /// The packets themselves are lost without a network.
+    static CLICKED: std::cell::RefCell<Vec<(u8, i16, Button)>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+/// Build a vanilla-shaped click on `slot` of `window_id` from the client
 /// state in `ecs` and queue it on the connection, all under one borrow of the
 /// world. Callers either hold the ECS lock ([`send_raw_click`]) or run inside
 /// the frame ([`instant_buy_on_packet`]). It does not log on success, so the
@@ -10985,11 +11118,12 @@ enum ClickNotSent {
 /// ([`report_click`]).
 ///
 /// Returns the state id echoed in the packet.
-fn write_click(
+fn write_click_with(
     ecs: &mut bevy_ecs::world::World,
     entity: bevy_ecs::entity::Entity,
     window_id: u8,
     slot: i16,
+    button: Button,
 ) -> Result<u32, ClickNotSent> {
     use azalea_client::local_player::WorldHolder;
     use azalea_protocol::packets::game::s_container_click::{
@@ -11013,8 +11147,13 @@ fn write_click(
     let prediction = if *LEGACY_CLICK_SHAPE {
         None
     } else {
-        predicted_left_click(ecs, entity, window_id, slot)
+        let prediction = predicted_click(ecs, entity, window_id, slot, button);
+        if prediction.is_none() && button == Button::Right {
+            return Err(ClickNotSent::Unavailable);
+        }
+        prediction
     };
+    let button_num = u8::from(button == Button::Right);
     // Echoed into the packet and logged, so a stale azalea-tracked state_id is
     // visible in the log instead of being an invisible assumption.
     let echoed_state_id = prediction.as_ref().map_or(0, |p| p.state_id);
@@ -11024,7 +11163,7 @@ fn write_click(
             container_id: window_id as i32,
             state_id: 0,
             slot_num: slot,
-            button_num: 0,
+            button_num,
             click_type: ClickType::Pickup,
             changed_slots: Default::default(),
             carried_item: HashedStack(None),
@@ -11040,7 +11179,7 @@ fn write_click(
                 container_id: window_id as i32,
                 state_id: click.state_id,
                 slot_num: slot,
-                button_num: 0,
+                button_num,
                 click_type: ClickType::Pickup,
                 changed_slots: click
                     .changed_slots
@@ -11061,6 +11200,8 @@ fn write_click(
             window_id, slot
         );
     }
+    #[cfg(test)]
+    CLICKED.with_borrow_mut(|clicks| clicks.push((window_id, slot, button)));
     Ok(echoed_state_id)
 }
 
@@ -13849,6 +13990,27 @@ mod tests {
     }
 
     #[test]
+    fn only_an_order_of_the_bot_is_in_its_log() {
+        use super::logged_buy;
+        let log = "1800000000|buy|glistening scale|431123\n\
+                   1800000001|sell|flawed opal gemstone|50000\n\
+                   1800000002|buy|\u{e003} fine jasper gemstone|9000000\n\
+                   1800000003|buy|divan frag";
+        let ordered = |item: &str, value: f64| logged_buy(log, item, value, 1.7);
+        assert!(ordered("Glistening Scale", 431_122.8));
+        assert!(ordered("§a\u{e003} Glistening Scale", 431_124.5));
+        assert!(ordered("Fine Jasper Gemstone", 9_000_000.0));
+        // Another order of the item, by the owner.
+        assert!(!ordered("Glistening Scale", 431_125.0));
+        assert!(!ordered("Glistening Scale", 0.0));
+        assert!(!ordered("Glistening Scales", 431_123.0));
+        assert!(!ordered("Flawed Opal Gemstone", 50_000.0), "an offer");
+        assert!(!ordered("Divan Frag", 0.0), "cut off");
+        assert!(!ordered("", 431_123.0));
+        assert!(!logged_buy("", "Glistening Scale", 431_123.0, 1.7));
+    }
+
+    #[test]
     fn cancels_are_spaced_by_the_cooldown() {
         use super::cancel_cooldown_left_ms;
         assert_eq!(cancel_cooldown_left_ms(10_000, 0, 3_500), 0, "no cancel yet");
@@ -14549,6 +14711,59 @@ mod tests {
         *flow.bot_state.write() = BotState::ManagingOrders;
         end_manage_orders(&flow, 0);
         assert_eq!(*flow.bot_state.read(), BotState::Idle);
+    }
+
+    #[test]
+    fn manage_orders_waits_for_an_open_sign() {
+        use super::{
+            mono_ms, order_flip, stamp_order_click, yield_manage_orders, BotState,
+            SIGN_OPEN_SINCE_MS, SIGN_SETTLE_MAX_MS, WINDOWS_OPENED,
+        };
+        use std::sync::atomic::Ordering;
+        let _one_at_a_time = ORDER_CLICK_TESTS.lock();
+        order_flip::tests::reset();
+        let state = parking_lot::RwLock::new(BotState::ManagingOrders);
+        // Yields, and gets the bot back for the next question.
+        let yields = || {
+            let yields = yield_manage_orders(&state);
+            assert_eq!(*state.read() == BotState::Idle, yields);
+            *state.write() = BotState::ManagingOrders;
+            yields
+        };
+        let sign_opens = |since: u64, flips: bool| {
+            if flips {
+                order_flip::note_sign(since);
+            }
+            SIGN_OPEN_SINCE_MS.store(since, Ordering::SeqCst);
+        };
+        // The click on "Flip Order" got its answer, the sign: typing.
+        stamp_order_click();
+        WINDOWS_OPENED.fetch_add(1, Ordering::SeqCst);
+        sign_opens(mono_ms(), true);
+        assert!(!yields());
+        // Sent: half a second for the answer, or until its window opens.
+        stamp_order_click();
+        SIGN_OPEN_SINCE_MS.store(0, Ordering::SeqCst);
+        assert!(!yields());
+        WINDOWS_OPENED.fetch_add(1, Ordering::SeqCst);
+        assert!(yields());
+
+        // Never sent: four seconds at most, and nobody waits for it again. The
+        // clock starts with the program.
+        let since = mono_ms();
+        while mono_ms() < since + SIGN_SETTLE_MAX_MS {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        sign_opens(since + 1_000, true);
+        assert!(!yields());
+        sign_opens(since, true);
+        assert!(yields());
+        assert_eq!(SIGN_OPEN_SINCE_MS.load(Ordering::SeqCst), 0);
+
+        // The sign of a bazaar order that was cut off has nothing to do with it.
+        sign_opens(mono_ms(), false);
+        assert!(yields());
+        assert_ne!(SIGN_OPEN_SINCE_MS.swap(0, Ordering::SeqCst), 0);
     }
 
     #[test]

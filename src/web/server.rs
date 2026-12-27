@@ -2280,14 +2280,15 @@ fn reject_empty_panel_password(config: &crate::config::Config) -> Result<(), Str
     )
 }
 
-/// Save the config, then let the craft engine work with it: a mode that didn't
-/// reach the file must not buy anything.
+/// Save the config, then let the craft engine and the order flips work with it:
+/// a mode that didn't reach the file must not buy or click anything.
 fn save_for_craft_engine(
     loader: &crate::config::ConfigLoader,
     config: &crate::config::Config,
 ) -> Result<(), String> {
     loader.save(config).map_err(|e| format!("Failed to save config: {e}"))?;
     crate::craft_engine::configure(config);
+    crate::bazaar_flip::configure(&config.bazaar_flip_orders);
     Ok(())
 }
 
@@ -2431,7 +2432,7 @@ fn merge_config_patch(
 
 /// Settings the running bot picks up as soon as they are saved. All others are
 /// read once at startup.
-const LIVE_SETTINGS: [&str; 9] = [
+const LIVE_SETTINGS: [&str; 10] = [
     "enable_ah_flips",
     "enable_bazaar_flips",
     "only_claim_own_auctions",
@@ -2441,6 +2442,7 @@ const LIVE_SETTINGS: [&str; 9] = [
     "craft_max_job_coins",
     "craft_max_per_day",
     "craft_only",
+    "bazaar_flip_orders",
 ];
 
 /// The panel's answer to a save: says so when a restart is still needed.
@@ -2801,17 +2803,22 @@ mod tests {
 
     #[test]
     fn the_craft_engine_works_only_with_a_saved_mode() {
-        let config = |mode: &str| crate::config::Config { craft_mode: mode.into(), ..Default::default() };
+        let config = |mode: &str| crate::config::Config {
+            craft_mode: mode.into(),
+            bazaar_flip_orders: mode.into(),
+            ..Default::default()
+        };
         let mode = crate::craft_engine::tests::mode_set;
+        let flips = crate::bazaar_flip::mode;
         let dir = temp_dir("craft-mode");
         let file = crate::config::ConfigLoader::at(dir.join("config.toml"));
         assert_eq!(save_for_craft_engine(&file, &config("log")), Ok(()));
-        assert_eq!(mode(), "log");
+        assert_eq!((mode(), flips()), ("log", crate::bazaar_flip::Mode::Log));
         // Not a folder: every save fails.
         let nowhere = crate::config::ConfigLoader::at("/dev/null/config.toml".into());
         let answer = save_for_craft_engine(&nowhere, &config("on"));
         assert!(answer.unwrap_err().starts_with("Failed to save config"));
-        assert_eq!(mode(), "log");
+        assert_eq!((mode(), flips()), ("log", crate::bazaar_flip::Mode::Log));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -398,6 +398,12 @@ pub struct Config {
     /// log what it would order and how that would have gone, "off" = nothing.
     #[serde(default = "default_bz_own_picks")]
     pub bazaar_own_picks: String,
+    /// Buy orders that filled completely (src/bazaar_flip.rs): "on" = turn them
+    /// into their sell offer with the bazaar's "Flip Order" button, "probe" =
+    /// only open the options of up to 3 of them a session and log what is there,
+    /// "log" = only log what it would flip, "off" = claim them.
+    #[serde(default = "default_bz_flip_orders")]
+    pub bazaar_flip_orders: String,
     /// No own picks while the last hour of play had more clicks than this; a buy
     /// order takes 12 with everything that follows. Busiest hours so far: 716
     /// and 651. In the simulation 560 stops the picks 28-41% of the time, 650
@@ -852,6 +858,9 @@ fn default_bz_min_order_profit_busy() -> u64 {
 fn default_bz_own_picks() -> String {
     "log".to_string()
 }
+fn default_bz_flip_orders() -> String {
+    "off".to_string()
+}
 fn default_bz_max_clicks_per_hour() -> u64 {
     560
 }
@@ -990,6 +999,7 @@ impl Default for Config {
             bazaar_min_order_profit: default_bz_min_order_profit(),
             bazaar_min_order_profit_busy: default_bz_min_order_profit_busy(),
             bazaar_own_picks: default_bz_own_picks(),
+            bazaar_flip_orders: default_bz_flip_orders(),
             bazaar_max_clicks_per_hour: default_bz_max_clicks_per_hour(),
             craft_mode: default_craft_mode(),
             craft_max_job_coins: default_craft_max_job_coins(),
@@ -1817,6 +1827,7 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.bazaar_min_order_profit, 250_000);
         assert_eq!(config.bazaar_min_order_profit_busy, 500_000);
         assert_eq!(config.bazaar_own_picks, "log");
+        assert_eq!(config.bazaar_flip_orders, "off");
         assert_eq!(config.bazaar_max_clicks_per_hour, 560);
         assert_eq!(config.bazaar_sell_reserved_slots, 2);
         assert_eq!(config.bazaar_night_orders, 0, "off unless asked for");
@@ -1826,11 +1837,12 @@ proxy_credentials = "myuser:mypassword"
         assert!(config.craft_only.is_empty());
         let config: Config = toml::from_str(
             "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4\n\
-             bazaar_break_orders = 8\nbazaar_sell_reserved_slots = 0",
+             bazaar_break_orders = 8\nbazaar_sell_reserved_slots = 0\nbazaar_flip_orders = \"probe\"",
         )
         .unwrap();
         assert_eq!((config.bazaar_min_order_profit, config.bazaar_sell_reserved_slots), (0, 0));
         assert_eq!(config.bazaar_own_picks, "off");
+        assert_eq!(config.bazaar_flip_orders, "probe");
         assert_eq!((config.bazaar_night_orders, config.bazaar_break_orders), (4, 8));
     }
 
