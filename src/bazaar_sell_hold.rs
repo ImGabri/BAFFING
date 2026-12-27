@@ -747,12 +747,17 @@ pub(crate) mod tests {
         assert_eq!(waiting(), ["slot test gem", "slot test v"]);
         tracker.add_order("Slot Test V".into(), 4, 1_050.0, false);
 
-        // Collected to be sold later: what is claimed goes on offer like other goods.
-        crate::bazaar_stock::tests::collected("SLOT_TEST_STOCK", "Slot Test Stock", 1);
+        // Collected to be sold later: what is claimed waits in the inventory until
+        // then, or goes on offer like other goods if it doesn't stack.
+        use crate::bazaar_stock::tests::collected;
+        collected("SLOT_TEST_STOCK", "Slot Test Stock", 1);
+        collected("ENCHANTMENT_SLOT_TEST_1", "Slot Test I", 1);
         assert_eq!(waiting(), ["slot test gem"], "all of it lies in its order");
         claim("Slot Test Stock");
-        assert_eq!(waiting(), ["slot test gem", "slot test stock"]);
-        tracker.add_order("Slot Test Stock".into(), 4, 1_100.0, false);
+        assert_eq!(waiting(), ["slot test gem"]);
+        claim("Slot Test I");
+        assert_eq!(waiting(), ["slot test gem", "slot test i"]);
+        tracker.add_order("Slot Test I".into(), 4, 1_100.0, false);
 
         // Goods that get no offer now: on the never-sell list, parts of a craft, or
         // with units of the user among them.

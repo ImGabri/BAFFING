@@ -6439,7 +6439,7 @@ async fn main() -> Result<()> {
                 } = &cmd.command_type
                 {
                     if frikadellen_baf::bazaar_pricing::never_sell(item_name, item_tag.as_deref()) {
-                        info!("[BzNeverSell] {} is on bazaar_never_sell_items or kept for a craft — not offered", item_name);
+                        info!("[BzNeverSell] {} is on bazaar_never_sell_items, kept for a craft or for a later sale — not offered", item_name);
                         command_queue_processor.complete_current();
                         rest_unless_critical(&command_queue_processor, 50).await;
                         continue;

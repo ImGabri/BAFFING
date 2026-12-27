@@ -10136,8 +10136,8 @@ fn order_age_cancel_reason(
         return crate::bazaar_pricing::buy_order_cancel_due(age, max)
             .then(|| format!("buy order is {} min old (max {} min)", age / 60, max / 60));
     }
-    // Taken down, goods kept for a craft could not go up again.
-    if craft_engine::reserved(&item_name, None) {
+    // Taken down, goods that are kept (for a craft, for later) could not go up again.
+    if crate::bazaar_pricing::never_sell(&item_name, None) {
         return None;
     }
     let Some(offer) = sell_prices(&item_name, unit_price) else {
@@ -14119,6 +14119,15 @@ mod tests {
         let cancel = || order_age_cancel_reason(Some((false, "Wither Catalyst".to_string())), 1_984_000.0, 10);
         assert!(cancel().unwrap().contains("180 min old"));
         crate::craft_engine::tests::run_job(9);
+        assert_eq!(cancel(), None);
+    }
+
+    #[test]
+    fn a_sell_offer_of_goods_kept_for_later_stays_up() {
+        append_order_log(&format!("{}|sell|offer test later|19840000", unix_now() - 3 * 3600));
+        let cancel = || order_age_cancel_reason(Some((false, "Offer Test Later".to_string())), 1_984_000.0, 10);
+        assert!(cancel().unwrap().contains("180 min old"));
+        crate::bazaar_stock::tests::collected("OFFER_TEST_LATER", "Offer Test Later", 1);
         assert_eq!(cancel(), None);
     }
 

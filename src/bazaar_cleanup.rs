@@ -1389,8 +1389,8 @@ async fn run_inner(
         let Some(tag) = tag_of.get(&norm(name)).cloned().flatten() else {
             continue;
         };
-        // Goods kept for a craft could not go up again.
-        if !*is_buy && crate::craft_engine::reserved(name, Some(&tag)) {
+        // Goods that are kept (for a craft, for later) could not go up again.
+        if !*is_buy && crate::bazaar_pricing::never_sell(name, Some(&tag)) {
             continue;
         }
         let q = quotes[&tag];

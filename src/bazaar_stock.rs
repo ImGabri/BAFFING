@@ -11,7 +11,8 @@
 //!   ([`next_step`]). What fills stays in the order: an order holds up to 256
 //!   units of goods that don't stack, takes one order slot and no inventory room,
 //!   and goes on filling in rest breaks. One that was outbid while nearly empty
-//!   comes down and goes back up on top; its few units are sold like any others.
+//!   (under `keep_from` units) comes down and goes back up on top. Its few units
+//!   wait in the inventory ([`for_later`]); what doesn't stack is sold at once.
 //! - **Holding** (until `sell_from`): nobody claims or cancels these orders, not the
 //!   order visits, not the login cleanup, not the pass before a break
 //!   ([`leaves_order`], [`note_window`]). Other buys of the good are refused.
@@ -53,8 +54,7 @@ const STEP: Duration = Duration::from_secs(10);
 /// The next order goes up once the best one of ours has been outbid for this
 /// long. Orders in front are small and mostly gone within minutes.
 const REBID_AFTER: Duration = Duration::from_secs(10 * 60);
-/// An outbid order with fewer units than this is replaced, one with more stays
-/// and the next one opens. On the quotes of 12-22 to 12-26 that brought 150
+/// Default of [`Good::keep_from`]. On the quotes of 12-22 to 12-26 it brought 150
 /// instead of 35 Swarm I in two orders (mayor1226/PLAN.md).
 const KEEP_FROM: u64 = 20;
 /// Quotes older than this are not traded on, as in the buy gate.
@@ -110,6 +110,12 @@ pub struct Good {
     /// Sell offers open at the same time.
     #[serde(default = "default_offers")]
     pub offers: usize,
+    /// An outbid order with fewer units than this is replaced, one with more stays
+    /// and the next one opens. 1 for dear goods: each new order counts in full
+    /// against the daily limit (30 Magma Urchins are 0.4B; replayed on 2026-12-26
+    /// two orders of them took 0.8B of it instead of 3.3B).
+    #[serde(default = "default_keep_from")]
+    pub keep_from: u64,
 }
 
 fn default_orders() -> usize {
@@ -118,6 +124,10 @@ fn default_orders() -> usize {
 
 fn default_offers() -> usize {
     2
+}
+
+fn default_keep_from() -> u64 {
+    KEEP_FROM
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -143,8 +153,8 @@ impl Plan {
             if g.tag.is_empty() || good_key(&g.name).is_empty() {
                 return Err("a good without a tag or name".into());
             }
-            if g.order_units == 0 || g.orders == 0 || g.offers == 0 || !(g.max_price > 0.0) {
-                return Err(format!("{}: order_units, orders, offers, max_price must be above 0", g.tag));
+            if [g.order_units, g.orders as u64, g.offers as u64, g.keep_from].contains(&0) || !(g.max_price > 0.0) {
+                return Err(format!("{}: order_units, orders, offers, keep_from, max_price must be above 0", g.tag));
             }
             // "Sell now" with only sell_from changed: the buying ends then too.
             g.buy_until = g.buy_until.min(g.sell_from);
@@ -159,6 +169,13 @@ impl Plan {
     fn active(&self, name: &str, now: DateTime<Utc>) -> Option<&Good> {
         let key = good_key(name);
         self.goods.iter().find(|g| now >= g.buy_from && good_key(&g.name) == key)
+    }
+
+    /// See the function of this name.
+    fn for_later(&self, name: &str, tag: Option<&str>, now: DateTime<Utc>) -> bool {
+        self.active(name, now).is_some_and(|g| {
+            now < g.sell_from && !crate::utils::is_unstackable_item(&g.name, tag.or(Some(&g.tag)))
+        })
     }
 }
 
@@ -354,6 +371,15 @@ pub fn to_claim(offered: &[String]) -> Vec<String> {
     keys
 }
 
+/// Whether units of this good in the inventory stay there because it is being
+/// collected and its time to be sold has not come: what an order handed out when
+/// it came down. In the dip after a festival they went back on offer at the low
+/// price they were bought for. Goods that don't stack are sold like any others,
+/// each would take an inventory slot.
+pub fn for_later(name: &str, tag: Option<&str>) -> bool {
+    PLAN.read().for_later(name, tag, Utc::now())
+}
+
 /// Whether the plan has this product id. Its goods are never sold instantly.
 pub fn holds(tag: &str) -> bool {
     PLAN.read().goods.iter().any(|g| g.tag == tag)
@@ -400,11 +426,22 @@ fn affordable(step: &Step, purse: f64) -> bool {
     purse >= coins && crate::bazaar_limit::has_room_for(coins)
 }
 
-/// The next step for a good, if any. `orders` are its orders in the window,
-/// `outbid_for` how long none of them has been the best bid.
+/// Units of a good that are out of their order and not sold yet. They wait too
+/// ([`for_later`]), so they count towards the planned ones.
+fn held_back(g: &Good) -> u64 {
+    if crate::utils::is_unstackable_item(&g.name, Some(&g.tag)) {
+        return 0;
+    }
+    crate::bazaar_ledger::held_units(&g.name)
+}
+
+/// The next step for a good, if any. `orders` are its orders in the window, `held`
+/// its units outside of them ([`held_back`]), `outbid_for` how long none of the
+/// orders has been the best bid.
 fn next_step(
     g: &Good,
     orders: &[ShownBuy],
+    held: u64,
     (best_bid, best_ask): (f64, f64),
     outbid_for: Duration,
 ) -> Option<Step> {
@@ -421,7 +458,7 @@ fn next_step(
         price = tick(price + step);
     }
     let filled: u64 = orders.iter().map(|o| o.filled).sum();
-    let units = g.units.saturating_sub(filled).min(g.order_units);
+    let units = g.units.saturating_sub(filled + held).min(g.order_units);
     if best_bid <= 0.0 || price > g.max_price || units == 0 || on_top(orders, best_bid) {
         return None;
     }
@@ -429,7 +466,7 @@ fn next_step(
     if open.peek().is_some() && outbid_for < REBID_AFTER {
         return None;
     }
-    if let Some(o) = open.find(|o| o.filled < KEEP_FROM) {
+    if let Some(o) = open.find(|o| o.filled < g.keep_from) {
         return Some(Step::TakeDown(o.clone()));
     }
     (orders.len() < g.orders).then_some(Step::Order(units, price))
@@ -615,7 +652,7 @@ fn next_steps<'a>(
         }
         let outbid_for = p.outbid_since.map(|t| t.elapsed()).unwrap_or_default();
         let quotes = (q.best_bid, q.best_ask);
-        let Some(step) = next_step(g, &orders, quotes, outbid_for) else { continue };
+        let Some(step) = next_step(g, &orders, held_back(g), quotes, outbid_for) else { continue };
         if let Step::TakeDown(o) = &step {
             // The click hands out what the order holds.
             let room = cleanup::refund_needs(&g.name, Some(&g.tag), o.filled);
@@ -639,13 +676,18 @@ fn report(plan: &Plan, now: DateTime<Utc>) -> bool {
         let filled: u64 = orders.iter().map(|o| o.filled).sum();
         let coins: f64 = orders.iter().map(|o| o.filled as f64 * o.price).sum();
         let (bid, ask) = market::quote_by_tag(&g.tag).map_or((0.0, 0.0), |q| (q.best_bid, q.best_ask));
+        let held = match held_back(g) {
+            0 => String::new(),
+            n => format!(", {n} more waiting outside"),
+        };
         info!(
-            "[BzStock] {}: {} of {} ordered units filled in {} order(s), {:.1}M paid; market {:.1} / {:.1}",
+            "[BzStock] {}: {} of {} ordered units filled in {} order(s), {:.1}M paid{}; market {:.1} / {:.1}",
             g.name,
             filled,
             orders.iter().map(|o| o.units).sum::<u64>(),
             orders.len(),
             coins / 1e6,
+            held,
             bid,
             ask
         );
@@ -718,7 +760,7 @@ pub(crate) mod tests {
     fn orders_follow_the_top_of_the_book_up_to_the_planned_units() {
         let g = &Plan::parse(BOOKS).unwrap().goods[0];
         let next = |orders: &[ShownBuy], bid: f64, outbid_min: u64| {
-            next_step(g, orders, (bid, bid * 1.03), Duration::from_secs(60 * outbid_min))
+            next_step(g, orders, 0, (bid, bid * 1.03), Duration::from_secs(60 * outbid_min))
         };
         let book = |price: f64, filled: u64, units: u64| shown(9, "Fuming Potato Book", price, filled, units);
         let order = |units: u64, price: f64| Some(Step::Order(units, price));
@@ -756,6 +798,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dear_good_keeps_an_order_with_a_single_unit() {
+        let json = BOOKS.replace("\"max_price\": 1400000,", "\"max_price\": 1400000, \"keep_from\": 1,");
+        let plan = Plan::parse(&json).unwrap();
+        assert_eq!((plan.goods[0].keep_from, plan.goods[1].keep_from), (1, 20));
+        assert!(Plan::parse(&json.replace("\"keep_from\": 1", "\"keep_from\": 0")).is_err());
+        let next = |orders: &[ShownBuy]| {
+            next_step(&plan.goods[0], orders, 0, (1_326_000.0, 1_366_000.0), REBID_AFTER)
+        };
+        // Outbid with one unit in it: it stays and the next one opens. Only an
+        // empty one comes down.
+        let one = shown(9, "Fuming Potato Book", 1_325_000.1, 1, 256);
+        let empty = shown(10, "Fuming Potato Book", 1_325_500.1, 0, 256);
+        assert_eq!(next(&[one.clone()]), Some(Step::Order(256, 1_326_000.1)));
+        assert_eq!(next(&[one, empty.clone()]), Some(Step::TakeDown(empty)));
+    }
+
+    #[test]
+    fn units_that_wait_in_the_inventory_count_towards_the_planned_ones() {
+        let plan = Plan::parse(BOOKS).unwrap();
+        let next = |orders: &[ShownBuy], held: u64| {
+            next_step(&plan.goods[0], orders, held, (1_325_000.0, 1_365_000.0), REBID_AFTER)
+        };
+        assert_eq!(next(&[], 500), Some(Step::Order(100, 1_325_000.1)));
+        assert_eq!(next(&[], 600), None);
+        let full = shown(9, "Fuming Potato Book", 1_324_000.0, 256, 256);
+        assert_eq!(next(&[full], 300), Some(Step::Order(44, 1_325_000.1)));
+
+        // Goods that don't stack were sold at once: they are bought again.
+        for (tag, name) in [("UNITS_TEST_GOOD", "Units Test Good"), ("ENCHANTMENT_UNITS_TEST_1", "Units Test I")] {
+            collected(tag, name, 1);
+            crate::bazaar_ledger::record_buy_claim(name, 12, 1_000.0);
+        }
+        let held = |name: &str| held_back(PLAN.read().active(name, Utc::now()).unwrap());
+        assert_eq!((held("Units Test Good"), held("Units Test I")), (12, 0));
+    }
+
+    #[test]
+    fn units_handed_out_early_wait_in_the_inventory() {
+        let json = BOOKS.replace("FUMING_POTATO_BOOK", "PUMPKIN_GUTS").replace("Fuming Potato Book", "Pumpkin Guts");
+        let plan = Plan::parse(&json).unwrap();
+        let waits = |name: &str, tag: Option<&str>, now: &str| plan.for_later(name, tag, at(now));
+        assert!(!waits("Pumpkin Guts", Some("PUMPKIN_GUTS"), "09:59"), "still a good like any other");
+        assert!(waits("Pumpkin Guts", None, "10:00"));
+        assert!(waits("§5Pumpkin Guts", Some("PUMPKIN_GUTS"), "20:59"));
+        assert!(!waits("Pumpkin Guts", Some("PUMPKIN_GUTS"), "21:00"), "its time has come");
+        // Every book would take an inventory slot of its own.
+        assert!(!waits("Swarm I", Some("ENCHANTMENT_ULTIMATE_SWARM_1"), "15:00"));
+        assert!(!waits("Kismet Feather", Some("KISMET_FEATHER"), "15:00"));
+
+        // No sell path offers them.
+        use crate::bazaar_pricing::never_sell;
+        collected("HAND_TEST_LATER", "Hand Test Later", 1);
+        collected("HAND_TEST_NOW", "Hand Test Now", 0);
+        assert!(never_sell("Hand Test Later", None) && never_sell("Hand Test Later", Some("HAND_TEST_LATER")));
+        assert!(!never_sell("Hand Test Now", Some("HAND_TEST_NOW")));
+    }
+
+    #[test]
     fn a_step_fits_into_the_purse_and_the_daily_limit() {
         let order = Step::Order(200, 1e6);
         let down = Step::TakeDown(shown(9, "Fuming Potato Book", 1e6, 3, 200));
@@ -776,7 +876,7 @@ pub(crate) mod tests {
         assert!(plan.goods[0].under_offer && !plan.goods[1].under_offer);
         let g = &plan.goods[0];
         let next = |orders: &[ShownBuy], bid: f64, ask: f64, outbid_min: u64| {
-            next_step(g, orders, (bid, ask), Duration::from_secs(60 * outbid_min))
+            next_step(g, orders, 0, (bid, ask), Duration::from_secs(60 * outbid_min))
         };
         let book = |price: f64, filled: u64, units: u64| shown(9, "Fuming Potato Book", price, filled, units);
         let order = |units: u64, price: f64| Some(Step::Order(units, price));
