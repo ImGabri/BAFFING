@@ -702,6 +702,11 @@ pub struct Config {
     #[serde(default)]
     pub stealth_nap_median_minutes: u64,
 
+    /// Every night starts this many minutes later and ends as before (at most
+    /// 60, so a night never gets under 6 h). Default: 0.
+    #[serde(default)]
+    pub stealth_night_shorter_minutes: u64,
+
     /// Online time one day is allowed before the macro logs off for the night,
     /// in minutes; the real allowance is redrawn ±9% every day (10-12 h for 660) so no two days
     /// match. 0 = no daily cap, only the spans above apply. Default: 600.
@@ -1054,6 +1059,7 @@ impl Default for Config {
             stealth_max_session_minutes: default_stealth_max_session_minutes(),
             stealth_min_break_minutes: default_stealth_min_break_minutes(),
             stealth_nap_median_minutes: 0,
+            stealth_night_shorter_minutes: 0,
             stealth_max_break_minutes: default_stealth_max_break_minutes(),
             stealth_daily_online_minutes: default_stealth_daily_online_minutes(),
             // Persisted session state

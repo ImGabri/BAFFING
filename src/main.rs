@@ -882,6 +882,10 @@ async fn main() -> Result<()> {
     let config_loader = Arc::new(ConfigLoader::new());
     let mut config = config_loader.load()?;
 
+    // Before anything asks when the next night starts.
+    let night_cut_minutes =
+        frikadellen_baf::stealth::configure_night(config.stealth_night_shorter_minutes);
+
     // Opt-in packet recording for the vanilla-client oracle (tools/vanilla-oracle).
     // Before the bot connects, so the login configuration phase is in the file.
     frikadellen_baf::bot::packet_dump::init(config.packet_dump);
@@ -8189,13 +8193,14 @@ async fn main() -> Result<()> {
                 }
             );
             if config.stealth_daily_online_minutes > 0 {
-                let base = frikadellen_baf::stealth::night_base_secs(&ingame_name);
+                let cut = night_cut_minutes * 60;
+                let base = frikadellen_baf::stealth::night_base_secs(&ingame_name) + cut;
                 info!(
-                    "[Stealth] Nights start around {:02}:{:02} UTC (±45m), {}-{}h long",
+                    "[Stealth] Nights start around {:02}:{:02} UTC (±45m), {:.1}-{:.1}h long",
                     base / 3600,
                     base % 3600 / 60,
-                    frikadellen_baf::stealth::NIGHT_MIN_SECS / 3600,
-                    frikadellen_baf::stealth::NIGHT_MAX_SECS / 3600
+                    (frikadellen_baf::stealth::NIGHT_MIN_SECS - cut) as f64 / 3600.0,
+                    (frikadellen_baf::stealth::NIGHT_MAX_SECS - cut) as f64 / 3600.0
                 );
             }
         } else {

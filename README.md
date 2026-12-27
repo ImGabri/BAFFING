@@ -597,6 +597,7 @@ The bot rewrites the file only when a setting changes (that drops comments). A s
 | `stealth_min_break_minutes` | integer | `30` | Minimum offline gap in minutes. When the day is so tight that every gap would be this short, gaps vary ±30% around it instead |
 | `stealth_max_break_minutes` | integer | `180` | Maximum offline gap in minutes |
 | `stealth_nap_median_minutes` | integer | `0` | Median offline gap in minutes, for gaps as uneven as a person's: 5 to 75 minutes, mostly short (14 gives an average of about 17). `0` = the two limits above decide. Needs a daily cap (`stealth_daily_online_minutes`) |
+| `stealth_night_shorter_minutes` | integer | `0` | Every night starts this many minutes later and ends as before (at most 60, so a night never gets under 6 h) |
 | `stealth_daily_online_minutes` | integer | `600` | Online allowance per day before logging off for the night (`0` = no cap) |
 
 ### Proxy

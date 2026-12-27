@@ -94,6 +94,20 @@ pub const NIGHT_JITTER_SECS: u64 = 45 * 60;
 pub const NIGHT_MIN_SECS: u64 = 7 * 60 * 60;
 /// Longest night.
 pub const NIGHT_MAX_SECS: u64 = 9 * 60 * 60;
+/// The most a night may start later: it never gets under 6 h.
+pub const NIGHT_MAX_CUT_SECS: u64 = 60 * 60;
+
+/// Seconds every night starts later than drawn; its end stays where it was.
+static NIGHT_CUT_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// `stealth_night_shorter_minutes`: nights start this much later and end as
+/// before. Called once at startup, before anything asks for a night. Returns
+/// the minutes that count.
+pub fn configure_night(shorter_minutes: u64) -> u64 {
+    let cut = (shorter_minutes * 60).min(NIGHT_MAX_CUT_SECS);
+    NIGHT_CUT_SECS.store(cut, Ordering::Relaxed);
+    cut / 60
+}
 /// Shortest stretch [`plan_break`] plays on until the night: anything less
 /// just starts the night.
 pub const PLAY_ON_MIN_SECS: u64 = 60;
@@ -151,8 +165,13 @@ impl Night {
 
 /// The night that starts on UTC day `day` (days since the epoch): the
 /// account's base start ±45 min, 7–9 h long, both drawn from the name and
-/// the date so a restart never redraws them.
+/// the date so a restart never redraws them. [`configure_night`] can let it
+/// start up to an hour later.
 pub fn night_of_day(ign: &str, day: u64) -> Night {
+    night_with_cut(ign, day, NIGHT_CUT_SECS.load(Ordering::Relaxed))
+}
+
+fn night_with_cut(ign: &str, day: u64, cut_secs: u64) -> Night {
     let seed = name_seed(ign);
     let jitter = (tri_unit(seed, day.wrapping_mul(4)) * (2 * NIGHT_JITTER_SECS + 1) as f64) as i64
         - NIGHT_JITTER_SECS as i64;
@@ -162,7 +181,7 @@ pub fn night_of_day(ign: &str, day: u64) -> Night {
             as u64;
     let start = start.max(0) as u64;
     Night {
-        start_unix: start,
+        start_unix: start + cut_secs,
         end_unix: start + len,
     }
 }
@@ -1028,6 +1047,21 @@ mod tests {
                 assert_eq!(night, night_of_day(name, day));
                 // Nights never overlap the next one.
                 assert!(night.end_unix < night_of_day(name, day + 1).start_unix);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shorter_night_starts_later_and_ends_as_before() {
+        for name in NAMES {
+            for day in 20_000..20_400u64 {
+                let (usual, short) = (
+                    night_with_cut(name, day, 0),
+                    night_with_cut(name, day, NIGHT_MAX_CUT_SECS),
+                );
+                assert_eq!(short.start_unix, usual.start_unix + 3_600);
+                assert_eq!(short.end_unix, usual.end_unix);
+                assert!(short.end_unix - short.start_unix >= 6 * 3_600);
             }
         }
     }
