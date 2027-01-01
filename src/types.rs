@@ -263,6 +263,7 @@ mod tests {
             BotState::InstaSelling,
             BotState::SellingInventoryBz,
             BotState::Crafting,
+            BotState::SellingToNpc,
             BotState::CheckingCookie,
             BotState::BuyingCookie,
         ] {
@@ -296,8 +297,11 @@ pub enum BotState {
     CancellingAuction,
     /// Selling whole inventory instantly via /bz → slot 47 → slot 11
     SellingInventoryBz,
-    /// On the recipe page that /viewrecipe opened (src/craft_page.rs)
+    /// On the recipe page that /viewrecipe opened (src/craft_page.rs), or on the
+    /// pages of src/book_combine.rs. Only the task of the visit clicks there.
     Crafting,
+    /// In the window of /trades, which buys goods (src/npc_sell.rs)
+    SellingToNpc,
 }
 
 impl BotState {
@@ -361,6 +365,11 @@ pub struct BazaarOrderTarget {
     pub price_per_unit: Option<f64>,
 }
 
+/// `SellToAuction::priced_count` of a price Coflnet named. Its message doesn't say
+/// whether a stack's price is for all of it or for each piece: `ah_ledger::stack_price`
+/// settles that with the stack that lies in the slot.
+pub const COFLNET_PRICE: u32 = 0;
+
 /// Types of commands
 #[derive(Debug, Clone)]
 pub enum CommandType {
@@ -397,8 +406,9 @@ pub enum CommandType {
         item_id: Option<String>,
         /// Stack size `starting_bid` was priced for. The finder prices the whole
         /// held stack (`listAt` for a 32x stack is the 32x price) and sends that
-        /// count; COFL `createAuction` and manual listings price ONE item, so 1.
-        /// The lister only lists a slot whose count equals this value.
+        /// count, the panel does the same; a price without a count is for ONE item,
+        /// so 1. Coflnet's is [`COFLNET_PRICE`]. For a slot with another count the
+        /// price is scaled.
         priced_count: u32,
     },
     /// Trigger a bazaar order management cycle.
@@ -441,6 +451,14 @@ pub enum CommandType {
         recipe: String,
         click: bool,
     },
+    /// Sell what was bought for the NPC in the window of `/trades`
+    /// (src/npc_sell.rs).
+    NpcSell,
+    /// One visit of the bazaar's "Instant Buy" page or the anvil that
+    /// src/book_combine.rs asked for: it knows what for.
+    Books {
+        visit: u64,
+    },
 }
 
 impl CommandType {
@@ -465,6 +483,8 @@ impl CommandType {
             CommandType::SellInventoryBz => "selling inventory via bazaar",
             CommandType::GoToIsland => "returning to island",
             CommandType::Supercraft { .. } => "crafting",
+            CommandType::NpcSell => "selling to the NPC",
+            CommandType::Books { .. } => "combining books",
         }
     }
 }

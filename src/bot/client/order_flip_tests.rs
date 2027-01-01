@@ -256,7 +256,7 @@ impl Game {
         self.receive(Packet::OpenSignEditor(sign)).await;
     }
 
-    async fn chat(&self, line: &str) {
+    pub(super) async fn chat(&self, line: &str) {
         let line = ClientboundSystemChat {
             content: line.into(),
             overlay: false,

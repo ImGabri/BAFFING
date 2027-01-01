@@ -60,7 +60,7 @@ const MIN_PICK_PROFIT: f64 = 500_000.0;
 /// Smallest [`rank`] of a pick. Coflnet's tips need none: in a replay with
 /// every tip as it came (12-22 to 12-26) they made more per slot-hour than our
 /// picks, and turning the low-ranked ones away gained nothing.
-const MIN_RANK: f64 = 150_000.0;
+pub(crate) const MIN_RANK: f64 = 150_000.0;
 /// Coins of sell offers put up per coin bought (a relist counts again).
 const OFFERED_PER_BOUGHT: f64 = 1.5;
 /// The same item is not picked again within this long.
@@ -610,14 +610,21 @@ pub async fn run(
             excluded.extend(SENT.lock().resting(Instant::now(), REPICK_AFTER).cloned());
         }
         excluded.extend(papers.iter().map(|p| p.pick.tag.clone()));
-        let picks = pick_now(&quotes, excluded, |_| MAX_UNITS, &cfg);
+        let picks = pick_now(&quotes, excluded.clone(), |_| MAX_UNITS, &cfg);
         if let Some(tx) = &buy {
             // Only what the bazaar search will find under its name, and not
             // what the gate blocks for a day for lack of a way out.
-            let Some((best, name)) = picks.iter().find_map(|p| {
+            let best = picks.iter().find_map(|p| {
                 let name = market::display_name(&p.tag)?;
                 (!crate::bazaar_gates::is_no_exit(&name)).then_some((p, name))
-            }) else {
+            });
+            // Goods for the NPC may bring more in this slot.
+            let own = best.as_ref().map(|(p, _)| (p.rank, p.fill));
+            if crate::npc_sell::takes_slot((at, &quotes), &excluded, own, &cfg) {
+                last_pick = Some(Instant::now());
+                continue;
+            }
+            let Some((best, name)) = best else {
                 debug!("[BzPicker] Nothing to pick");
                 continue;
             };

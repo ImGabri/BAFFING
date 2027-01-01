@@ -14,5 +14,6 @@ pub use client::{
     note_sell_recommendation, old_orders_wait, parse_sell_undercut, set_remove_drill_parts, BotClient,
     BotEvent,
 };
+pub(crate) use client::{inventory_age, pauses, silent};
 pub use handlers::BotEventHandlers;
 pub use resource_packs::RealisticResourcePacksPlugin;

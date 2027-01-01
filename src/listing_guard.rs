@@ -10,6 +10,14 @@
 //!   item for [`MANUAL_HOLD`], which used to go up first at another price
 //!   (17 of 104 panel listings). The held listing is only delayed, never
 //!   dropped, so an item the panel gave up on still gets listed.
+//! * **Price.** Whatever asked for a listing: [`too_dear`] refuses a price that
+//!   can't be right. On 2026-12-28 fifteen Golemhearts worth 4M went up for 69M,
+//!   937M and 12,656M, because a script named the price of the stack and the bot
+//!   took it for the price of one: 341M of listing fees. Coflnet names the price
+//!   of the stack too (2027-01-01: 24 Berberis Bunches worth 4.5M went up at
+//!   107.8M), so [`price_for_all`] settles what its price is for. A good refused at
+//!   Coflnet's price stays out of the inventory sent to Coflnet for
+//!   [`REFUSED_KEEP`], else it is asked for again and again before the others.
 //! * **Fresh claims.** Notes the last createAuction per item, so a claimed
 //!   flip Coflnet hasn't asked to list yet triggers one inventory request.
 
@@ -133,6 +141,91 @@ pub fn has_count_prefix(name: &str) -> bool {
         .trim()
         .split_once("x ")
         .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+// ── Prices that can't be right ───────────────────────────────
+
+/// Nothing is listed above this. The owner never buys over 1.1B.
+pub const MAX_LIST_PRICE: u64 = 1_500_000_000;
+/// Nor above this many times what it cost or was expected to bring.
+const MAX_TIMES_WORTH: u64 = 3;
+/// Cheaper listings may be: a wrong one costs 400,000 coins at most.
+const WORTH_COUNTS_FROM: u64 = 20_000_000;
+
+/// Why a stack must not go up at `price` for all of it, None = it may. `worth` =
+/// `ah_ledger::worth` of it, None for crafted and for unknown goods.
+pub fn too_dear(price: u64, worth: Option<u64>) -> Option<String> {
+    if price > MAX_LIST_PRICE {
+        return Some(format!("nothing goes up above {MAX_LIST_PRICE}"));
+    }
+    worth
+        .filter(|w| price > WORTH_COUNTS_FROM && price > w.saturating_mul(MAX_TIMES_WORTH))
+        .map(|w| format!("over {MAX_TIMES_WORTH} times the {w} it cost or should bring"))
+}
+
+/// Coflnet's `price` for a stack of `count` as one for all of it. Its message doesn't
+/// say whether the price is for all or for each: the reading closer to the stack's
+/// `worth` counts, in times, not in coins. Without a worth it is for all of them, as
+/// all three were that it named for a stack so far (2026-12-27 to 2027-01-01).
+pub fn price_for_all(price: u64, count: u32, worth: Option<u64>) -> u64 {
+    let each = price.saturating_mul(count.into());
+    let square = |a: u64, b: u64| u128::from(a) * u128::from(b);
+    if worth.is_some_and(|w| square(w, w) > square(price, each)) {
+        each
+    } else {
+        price
+    }
+}
+
+// ── Goods refused at Coflnet's price ─────────────────────────
+
+/// How long such a good is left out of what Coflnet gets to see. Coflnet asks for the
+/// first good that isn't listed about every 20 s, and the ones behind it wait.
+pub const REFUSED_KEEP: Duration = Duration::from_secs(30 * 60);
+/// ([`listing_key`], until when).
+static REFUSED: Lazy<Mutex<Vec<(String, Instant)>>> = Lazy::new(Default::default);
+
+/// Coflnet's price for this item can't be right.
+pub fn note_refused(item_name: &str, item_id: Option<&str>) {
+    let key = listing_key(item_name, item_id);
+    let now = Instant::now();
+    let mut refused = REFUSED.lock();
+    refused.retain(|(k, until)| *k != key && *until > now);
+    refused.push((key, now + REFUSED_KEEP));
+}
+
+/// The bot's cached inventory JSON as Coflnet gets it: the slots of refused goods
+/// are empty.
+pub fn without_refused(inventory_json: String) -> String {
+    hide_refused(inventory_json, Instant::now())
+}
+
+fn hide_refused(inventory_json: String, now: Instant) -> String {
+    let refused: Vec<String> = {
+        let refused = REFUSED.lock();
+        let live = refused.iter().filter(|(_, until)| *until > now);
+        live.map(|(key, _)| key.clone()).collect()
+    };
+    let hidden: Vec<HeldItem> = if refused.is_empty() {
+        Vec::new()
+    } else {
+        let mut held = held_items(&inventory_json);
+        held.retain(|h| {
+            let name = h.name.as_deref().unwrap_or_default();
+            refused.contains(&listing_key(name, h.uuid.as_deref())) || refused.contains(&name_key(name))
+        });
+        held
+    };
+    if hidden.is_empty() {
+        return inventory_json;
+    }
+    let Ok(mut inventory) = serde_json::from_str::<serde_json::Value>(&inventory_json) else {
+        return inventory_json;
+    };
+    for item in hidden {
+        inventory["slots"][item.slot] = serde_json::Value::Null;
+    }
+    inventory.to_string()
 }
 
 // ── Panel listings before Coflnet's ──────────────────────────
@@ -384,6 +477,57 @@ mod tests {
         assert!(needs_listing_request("Claim Test Bow", claimed));
         // That request covers everything claimed before it.
         assert!(!needs_listing_request("Claim Test Shield", claimed));
+    }
+
+    #[test]
+    fn a_stacks_price_is_read_by_its_worth() {
+        // Every price Coflnet named for a stack so far: (price, pieces, target).
+        for (price, count, worth) in [
+            (3_599_000, 15, 4_000_000),
+            (3_599_999, 15, 4_000_000),
+            (4_490_000, 24, 4_537_124),
+        ] {
+            assert_eq!(price_for_all(price, count, Some(worth)), price);
+            assert_eq!(price_for_all(price, count, None), price);
+        }
+        // Three phones bought for 12M each: 11.9M is one's price, 35M that of all.
+        assert_eq!(price_for_all(11_900_000, 3, Some(36_000_000)), 35_700_000);
+        assert_eq!(price_for_all(35_000_000, 3, Some(36_000_000)), 35_000_000);
+        // Two pieces worth 10M: in the middle between both readings lies 7.07M.
+        assert_eq!(price_for_all(7_080_000, 2, Some(10_000_000)), 7_080_000);
+        assert_eq!(price_for_all(7_060_000, 2, Some(10_000_000)), 14_120_000);
+        assert_eq!(price_for_all(u64::MAX, 64, Some(u64::MAX)), u64::MAX);
+    }
+
+    /// Coflnet asks for the first good it sees, so a refused one must not be there.
+    #[test]
+    fn a_refused_good_is_not_shown_to_coflnet() {
+        const ID: &str = "3d703744-71f6-4932-aa7b-6ee092b36dd4";
+        let named = |name: &str, count: u32, uuid: Option<&str>| {
+            serde_json::json!({"displayName": name, "count": count,
+                "nbt": {"minecraft:custom_data": {"uuid": uuid}}})
+        };
+        let mut slots = vec![serde_json::Value::Null; 46];
+        slots[9] = named("§aRefuse Test Bunch", 24, None);
+        slots[10] = named("Refuse Test Sword", 1, Some(ID));
+        slots[11] = named("Refuse Test Sword", 1, Some(HELMET));
+        slots[12] = named("Refuse Test Bow", 1, Some(TIGER));
+        let all = serde_json::json!({"type": "minecraft:inventory", "slots": slots}).to_string();
+        let shown = |at: Instant| -> Vec<usize> {
+            held_items(&hide_refused(all.clone(), at)).iter().map(|h| h.slot).collect()
+        };
+        let now = Instant::now();
+        assert_eq!(shown(now), [9, 10, 11, 12]);
+        // Coflnet names a good without a uuid by its tag; of two swords one is refused.
+        note_refused("Refuse Test Bunch", Some("REFUSE_TEST_BUNCH"));
+        note_refused("Refuse Test Sword.", Some(ID));
+        assert_eq!(shown(now), [11, 12]);
+        let sent: serde_json::Value = serde_json::from_str(&without_refused(all.clone())).unwrap();
+        assert_eq!(sent["type"], "minecraft:inventory");
+        assert_eq!(sent["slots"].as_array().map(Vec::len), Some(46), "the others keep their slots");
+        // Later Coflnet may name another price.
+        assert_eq!(shown(now + REFUSED_KEEP + Duration::from_secs(1)), [9, 10, 11, 12]);
+        assert_eq!(hide_refused("not json".to_string(), now), "not json");
     }
 
     #[test]

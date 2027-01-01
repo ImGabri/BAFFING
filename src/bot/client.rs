@@ -28,16 +28,22 @@ use super::sign_text;
 use super::vanilla_stack;
 use crate::craft_engine::{self, Settled, VisitEnd};
 use crate::craft_page::{self, Page};
+use crate::own_flips;
 use crate::state::CommandQueue;
-use crate::types::{BotState, QueuedCommand};
+use crate::types::{BotState, QueuedCommand, COFLNET_PRICE};
 use crate::websocket::CoflWebSocket;
 
+mod book_visit;
+pub(crate) use book_visit::{inventory_age, pauses, silent};
 mod item_text;
 use item_text::*;
+mod npc_visit;
 mod order_flip;
 
 #[cfg(test)]
 mod craft_visit_tests;
+#[cfg(test)]
+mod listing_tests;
 #[cfg(test)]
 mod order_flip_tests;
 
@@ -1216,13 +1222,14 @@ fn instant_buy_on_packet(
             if let Some(mut opened) = state.bin_view_open_time.try_write() {
                 opened.get_or_insert_with(std::time::Instant::now);
             }
+            own_flips::mark(own_flips::Step::View);
             state.instant_buy.store(window_id, Ordering::Release);
             return;
         }
         InstantBuyStep::ReadSlot(window_id) => window_id,
     };
 
-    let slot_31 = {
+    let (slot_31, own_flip_ok) = {
         use azalea::entity::inventory::Inventory;
         let Some(inventory) = ecs.get::<Inventory>(entity) else {
             return;
@@ -1230,15 +1237,20 @@ fn instant_buy_on_packet(
         if inventory.id != window_id as i32 {
             return;
         }
-        match inventory.menu().slots().get(31) {
-            Some(stack) if stack.is_present() => stack.kind().to_string().to_lowercase(),
+        let slots = inventory.menu().slots();
+        match slots.get(31) {
+            Some(stack) if stack.is_present() => (
+                stack.kind().to_string().to_lowercase(),
+                own_flip_view_ok(&slots),
+            ),
             _ => return,
         }
     };
 
-    // The first item in slot 31 decides, as on the fast path.
+    // The first item in slot 31 decides, as on the fast path. A view that an own
+    // flip may not buy is closed by the Event::Packet handler.
     state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
-    if !slot_31.contains("gold_nugget") || !purchasing() {
+    if !slot_31.contains("gold_nugget") || !own_flip_ok || !purchasing() {
         return;
     }
     if state.fast_buy_clicked.swap(true, Ordering::AcqRel) {
@@ -1260,6 +1272,12 @@ fn instant_buy_on_packet(
     }
 
     // Logging waits until both clicks are queued.
+    if buy.is_ok() {
+        own_flips::mark(own_flips::Step::BuyClick);
+    }
+    if matches!(pre_click, Some(Ok(_))) {
+        own_flips::mark(own_flips::Step::ConfirmClick);
+    }
     if let Some(t0) = state.purchase_start_time.try_read().and_then(|t| *t) {
         info!(
             "[Timing] /viewauction → in-frame buy click: {:.1}ms",
@@ -1276,6 +1294,102 @@ fn instant_buy_on_packet(
     } else if buy.is_ok() {
         info!("[AH] In-frame: gold_nugget confirmed — buy click sent");
     }
+}
+
+/// What an auction view shows of its item (slot 13) and its buy button (slot 31).
+fn read_auction_view(slots: &[azalea_inventory::ItemStack]) -> own_flips::View {
+    let (item, slot_31) = (slots.get(13), slots.get(31));
+    let button = slot_31.filter(|s| s.kind().to_string().contains("gold_nugget"));
+    let name = |slot: Option<&_>| slot.and_then(get_item_display_name_from_slot);
+    let lore = |slot: Option<&_>| slot.map(get_item_lore_from_slot).unwrap_or_default();
+    own_flips::View {
+        item: name(item),
+        count: item.map_or(0, |i| i.count()),
+        tag: item.and_then(|i| i.as_present()).and_then(|data| {
+            let tag = extract_skyblock_tag_from_custom_data(data)?;
+            Some(resolve_pet_tag(&tag, &extract_item_nbt_components(data)))
+        }),
+        uuid: item.and_then(item_uuid_from_slot),
+        item_price: extract_price_from_lore(&lore(item)).and_then(|p| u64::try_from(p).ok()),
+        button: button.map(|b| get_item_display_name_from_slot(b).unwrap_or_default()),
+        // The bed of a grace period has this line too.
+        button_price: BotEventHandlers::parse_price_from_lore(&lore(slot_31)).map(|p| p as u64),
+    }
+}
+
+/// False when an own flip was opened a moment ago and this is not the auction
+/// the running purchase named (src/own_flips.rs). At any other time every
+/// purchase passes after one atomic load.
+fn own_flip_view_ok(slots: &[azalea_inventory::ItemStack]) -> bool {
+    !own_flips::checks_view() || own_flips::view_refusal(&read_auction_view(slots)).is_none()
+}
+
+/// The same for the Event::Packet handler, which closes a refused view: gives an
+/// item that comes a packet after the button a moment, and logs a refusal with
+/// what the view showed.
+async fn own_flip_view_refused(bot: &Client) -> bool {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(250);
+    loop {
+        let slots = bot.menu().expect("client inventory unavailable").slots();
+        let item_there = slots.get(13).is_some_and(|s| !s.is_empty());
+        if !item_there && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            continue;
+        }
+        let view = read_auction_view(&slots);
+        let Some(why) = own_flips::view_refusal(&view) else {
+            return false;
+        };
+        let lore = |i: usize| {
+            let mut lines = slots
+                .get(i)
+                .map(get_item_lore_from_slot)
+                .unwrap_or_default();
+            lines.retain(|line| !line.contains("Seller:"));
+            lines
+        };
+        warn!(
+            "[OwnFlip] The auction view is not the flip: {} | {:?} | item lore {:?} | button lore {:?}",
+            why,
+            view,
+            lore(13),
+            lore(31)
+        );
+        own_flips::note_refused(&view, &why);
+        return true;
+    }
+}
+
+/// The last look before a click on slot 31 goes out, under the same lock as the
+/// click: true when it could buy an auction [`own_flip_view_ok`] refuses. The
+/// view of an own flip can open late, and then the next purchase, a claim or a
+/// click loop finds it. A claim's own views have another button and buy nothing.
+fn could_buy_the_wrong_auction(
+    ecs: &bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    window_id: u8,
+    slot: i16,
+) -> bool {
+    if slot != 31 || !own_flips::checks_view() {
+        return false;
+    }
+    let Some(inventory) = ecs.get::<azalea::entity::inventory::Inventory>(entity) else {
+        return true;
+    };
+    if inventory.id != i32::from(window_id) {
+        return true;
+    }
+    let title = inventory.container_menu_title.as_ref();
+    if !title.is_some_and(|t| remove_mc_colors(&t.to_string()).contains("Auction View")) {
+        return false;
+    }
+    let slots = inventory.menu().slots();
+    let buys = slots.get(31).is_none_or(|item| {
+        let name = get_item_display_name_from_slot(item).unwrap_or_default();
+        let bed = item.kind().to_string().to_lowercase().contains("bed");
+        bed || name.trim().is_empty() || name.trim().eq_ignore_ascii_case(own_flips::BUY_BUTTON)
+    });
+    buys && !own_flip_view_ok(&slots)
 }
 
 /// ECS Observer: fires during apply_deferred when the server sends OpenScreen.
@@ -1496,6 +1610,8 @@ pub enum BotEvent {
         item_name: String,
         starting_bid: u64,
         duration_hours: u64,
+        /// Pieces in the stack that went up, `starting_bid` is for all of them.
+        count: u32,
     },
     /// A bazaar buy/sell order was fully filled and is ready to collect.
     /// Carries the parsed item name and order type so the tracker can mark
@@ -1534,6 +1650,14 @@ pub enum BotEvent {
         item_name: String,
         count: u32,
         priced_count: u32,
+    },
+    /// Listing refused because of its price, see `listing_guard::too_dear`.
+    AuctionRefusedPrice {
+        item_name: String,
+        /// For all `count` pieces.
+        price: u64,
+        count: u32,
+        reason: String,
     },
     /// Reconciliation snapshot: the set of orders visible in the in-game
     /// Bazaar Orders window.  Each entry is (item_name, is_buy_order, amount, price_per_unit).
@@ -2007,6 +2131,13 @@ impl BotClient {
     /// handler which calls `JSON.stringify(bot.inventory)` directly.
     pub fn get_cached_inventory_json(&self) -> Option<String> {
         self.cached_inventory_json.read().clone()
+    }
+
+    /// The same as it is sent to Coflnet: without the goods whose price was refused
+    /// a short while ago (`listing_guard::without_refused`).
+    pub fn inventory_json_for_coflnet(&self) -> Option<String> {
+        self.get_cached_inventory_json()
+            .map(crate::listing_guard::without_refused)
     }
 
     /// Get the cached GUI window JSON for the web panel "Game View" tab.
@@ -3147,6 +3278,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             {
                 let refused_in = *state.bot_state.read();
                 info!("[AH] Hypixel refused ({:?}): \"{}\"", refused_in, clean_message);
+                own_flips::note_answer(&clean_message);
             }
 
             // Claiming a sold auction frees its listing slot. Sales made while
@@ -3200,6 +3332,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             } else if clean_message.contains("Putting coins in escrow") {
                 // "Putting coins in escrow..." — purchase accepted by server.
                 state.escrow_seen.store(true, Ordering::Relaxed);
+                own_flips::mark(own_flips::Step::Escrow);
                 *state.last_buy_escrow_at_ms.write() = Some(chrono::Utc::now().timestamp_millis());
                 // Buy speed is measured from when the BIN Auction View opened
                 // (act-on-open speed), falling back to the /viewauction send time
@@ -3557,6 +3690,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                         item_name: item,
                         starting_bid: bid,
                         duration_hours: dur,
+                        // place_listing_item made it the stack size of the slot.
+                        count: *state.auction_priced_count.read(),
                     });
                 }
             } else if clean_message.contains("This BIN sale is still in its grace period!") {
@@ -3670,6 +3805,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
             }
             crate::bazaar_night::note_chat(&clean_message);
             order_flip::note_chat(&state, &clean_message);
+            crate::npc_sell::note_chat(&clean_message);
 
             // Detect bazaar order limit ("You reached your maximum of XY Bazaar orders!")
             // and clear it when an order fills ("Claimed ... coins from ...").
@@ -3839,6 +3975,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
         }
 
         Event::Packet(packet) => {
+            book_visit::heard(&packet);
             // Handle specific packets for window open/close and inventory updates
             match packet.as_ref() {
                 ClientboundGamePacket::OpenScreen(open_screen) => {
@@ -4329,6 +4466,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // Nor does an open window: its id means nothing on the next
                     // server, so no click or close may go out for it.
                     state.handlers.clear_window_tracking();
+                    crate::npc_sell::note_inventory_old();
                     state.instant_buy.store(INSTANT_BUY_OFF, Ordering::Release);
                     state.bed_timing_active.store(false, Ordering::Relaxed);
                     state
@@ -4438,6 +4576,7 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
 
         Event::Disconnect(reason) => {
             info!("Bot disconnected: {:?}", reason);
+            crate::npc_sell::note_inventory_old();
             let reason_str = format!("{:?}", reason);
             if state
                 .event_tx
@@ -5246,6 +5385,13 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                 }
             }
 
+            // An own flip the queue has given up meanwhile is not opened: nobody
+            // waits for its view any more.
+            if !own_flips::may_send(flip) {
+                info!("[OwnFlip] {} not opened: given up or too old by now", uuid);
+                return;
+            }
+
             info!("Sending chat command: {}", chat_command);
 
             // Clear stale observer data from any previous window so the timing
@@ -5380,6 +5526,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                     // TCP segment (common), the ECS frame processes both before
                     // releasing the World lock, so slot 31 is already populated when
                     // we read it.
+                    let mut own_flip_ok;
                     let slot_31_kind = {
                         let poll_deadline =
                             tokio::time::Instant::now() + tokio::time::Duration::from_millis(500);
@@ -5388,6 +5535,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                             let notified = fast_state.slot_data_notify.notified();
                             let menu = fast_bot.menu().expect("client inventory unavailable");
                             let slots = menu.slots();
+                            own_flip_ok = own_flip_view_ok(&slots);
                             kind = slots
                                 .get(31)
                                 .map(|s| {
@@ -5418,6 +5566,10 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         // with non-buyable cases.
                         return;
                     }
+                    if !own_flip_ok {
+                        // Not the auction the own flip named: that handler closes it.
+                        return;
+                    }
 
                     // Claim the buy click BEFORE sending it. The Event::Packet
                     // fallback runs concurrently and checks this same flag; the old
@@ -5441,8 +5593,13 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         );
                     }
 
-                    // Buy click on the confirmed window/slot 31.
-                    send_raw_click(&fast_bot, window_id, 31);
+                    // Buy click on the confirmed window/slot 31. When it did not go
+                    // out, no Confirm window opens for the pre-click.
+                    if !send_raw_click(&fast_bot, window_id, 31) {
+                        fast_state.fast_buy_clicked.store(false, Ordering::Release);
+                        return;
+                    }
+                    own_flips::mark(own_flips::Step::BuyClick);
 
                     if fast_state.skip {
                         // Same-burst pre-click. The gold_nugget is confirmed present,
@@ -5454,6 +5611,9 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
                         // Only claim the pre-click happened if the spacing floor let it
                         // out; otherwise the Confirm Purchase handler must click itself.
                         let pre_clicked = send_raw_click(&fast_bot, next_wid, 11);
+                        if pre_clicked {
+                            own_flips::mark(own_flips::Step::ConfirmClick);
+                        }
                         fast_state
                             .skip_click_sent
                             .store(pre_clicked, Ordering::Relaxed);
@@ -5597,13 +5757,26 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             priced_count,
         } => {
             info!(
-                "Creating auction: {} at {} coins for {} hours (priced for {}x)",
-                item_name, starting_bid, duration_hours, priced_count
+                "Creating auction: {} at {} coins for {} hours ({})",
+                item_name,
+                starting_bid,
+                duration_hours,
+                priced_for(*priced_count)
             );
+            if refuses_listing_price(
+                state,
+                item_name,
+                *starting_bid,
+                *priced_count,
+                *item_slot,
+                item_id.as_deref(),
+            ) {
+                return;
+            }
             // Store context for window/sign handlers (matches TypeScript sellHandler.ts)
             *state.auction_item_name.write() = item_name.clone();
             *state.auction_starting_bid.write() = *starting_bid;
-            *state.auction_priced_count.write() = (*priced_count).max(1);
+            *state.auction_priced_count.write() = *priced_count;
             *state.auction_duration_hours.write() = *duration_hours;
             *state.auction_item_slot.write() = *item_slot;
             *state.auction_item_id.write() = item_id.clone();
@@ -5807,8 +5980,12 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
         }
         CommandType::SellInventoryBz => {
             // The button sells everything, the parts of a craft too.
-            if crate::craft_engine::reserves_anything() {
+            if crate::craft_engine::reserves_anything() || crate::book_combine::reserves_anything() {
                 warn!("[SellInventoryBz] Not selling the inventory: goods are kept for a craft");
+                return;
+            }
+            if crate::npc_sell::holds_anything() {
+                warn!("[SellInventoryBz] Not selling the inventory: goods wait for the NPC");
                 return;
             }
             info!("[SellInventoryBz] Opening /bz to sell inventory instantly");
@@ -5842,6 +6019,18 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             info!("[Craft] Opening the recipe page of {}", recipe);
             send_chat_command(bot, &format!("/viewrecipe {recipe}"));
             tokio::spawn(visit.run(*click));
+        }
+        CommandType::NpcSell => npc_visit::begin(bot, state),
+        CommandType::Books { visit } => {
+            use crate::book_combine::{permit, visit_over, End};
+            // With a menu open it might be taken for the one that is asked for.
+            let free = open_menu_id(bot) == Some(0);
+            let Some(plan) = free.then(|| permit(*visit)).flatten() else {
+                visit_over(*visit, End::NotRun);
+                return;
+            };
+            *state.bot_state.write() = BotState::Crafting;
+            book_visit::start(bot, state, *visit, plan);
         }
     }
 }
@@ -5942,6 +6131,7 @@ async fn handle_window_interaction(
                         *w = Some(std::time::Instant::now());
                     }
                 }
+                own_flips::mark(own_flips::Step::View);
 
                 // Log the time from /viewauction to the spawned task
                 // actually starting.  The delta between this and the
@@ -6020,6 +6210,21 @@ async fn handle_window_interaction(
                         slot_31_kind,
                         t0.elapsed().as_secs_f64() * 1000.0
                     );
+                }
+
+                // An own flip only buys the item and the price it named, and no
+                // bed. Its view can open late, so for a while the next purchases
+                // must show their own item and price too. A refusal claims the buy
+                // click without sending it, so that no other path can click while
+                // the view is closed below.
+                let mut slot_31_kind = slot_31_kind;
+                if own_flips::checks_view()
+                    && (slot_31_kind.contains("gold_nugget") || slot_31_kind.contains("bed"))
+                    && !state.fast_buy_clicked.load(Ordering::Acquire)
+                    && own_flip_view_refused(bot).await
+                    && !state.fast_buy_clicked.swap(true, Ordering::AcqRel)
+                {
+                    slot_31_kind = "not the flip".to_string();
                 }
 
                 if slot_31_kind.contains("bed") {
@@ -6407,7 +6612,9 @@ async fn handle_window_interaction(
                             );
                         }
                         // Buy click on the confirmed window/slot 31.
-                        send_raw_click(bot, window_id, 31);
+                        if send_raw_click(bot, window_id, 31) {
+                            own_flips::mark(own_flips::Step::BuyClick);
+                        }
 
                         // No skip pre-click on this path. A gold_nugget in slot 31
                         // does not promise a confirm window: on your own auction it
@@ -6421,6 +6628,7 @@ async fn handle_window_interaction(
                     }
                 } else if !slot_31_kind.contains("air") {
                     // ---- Non-buyable auction ----
+                    own_flips::note_answer(&format!("not buyable, slot 31 is {}", slot_31_kind));
                     // Slot 31 is a non-purchasable item placed by the server:
                     // feather = auction not available / cannot be purchased,
                     // potato = already bought by someone else,
@@ -6478,6 +6686,7 @@ async fn handle_window_interaction(
                         t0.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                own_flips::mark(own_flips::Step::ConfirmWindow);
                 // CRITICAL: exactly ONE confirm click per purchase. Every confirm
                 // click that reaches Hypixel runs an escrow transaction, and a
                 // second click on an auction we already bought runs another one
@@ -6494,6 +6703,7 @@ async fn handle_window_interaction(
                 let bed_skip_pair_sent_at = BED_SKIP_PAIR.lock().take();
                 if !skip_was_sent {
                     send_raw_click(bot, window_id, 11);
+                    own_flips::mark(own_flips::Step::ConfirmClick);
                 }
 
                 let opened_at = tokio::time::Instant::now();
@@ -9310,6 +9520,7 @@ fn resolve_pet_tag(tag: &str, nbt_data: &serde_json::Value) -> String {
 /// `BotClient::get_cached_inventory_json()` always returns fresh data.
 /// The serialised format matches TypeScript `JSON.stringify(bot.inventory)`.
 fn rebuild_cached_inventory_json(bot: &Client, state: &BotClientState) {
+    let as_of = book_visit::slots_as_of();
     let menu = bot.menu().expect("client inventory unavailable");
     let all_slots = menu.slots();
     let player_range = menu.player_slots_range();
@@ -9503,6 +9714,8 @@ fn rebuild_cached_inventory_json(bot: &Client, state: &BotClientState) {
 
     if let Ok(json_str) = serde_json::to_string(&inventory_json) {
         *state.cached_inventory_json.write() = Some(json_str);
+        crate::npc_sell::note_inventory_read();
+        book_visit::inventory_cached(as_of);
     }
 }
 
@@ -11082,6 +11295,8 @@ fn send_raw_click(bot: &Client, window_id: u8, slot: i16) -> bool {
 /// Why [`write_click`] did not send a click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClickNotSent {
+    /// See [`could_buy_the_wrong_auction`].
+    WrongAuction,
     /// The opt-in spacing floor suppressed it.
     Gated,
     /// The connection is not in the game protocol state.
@@ -11132,6 +11347,9 @@ fn write_click_with(
 
     // Before the gate and the prediction, so a click that cannot go out
     // neither counts as sent nor moves the predicted slots.
+    if could_buy_the_wrong_auction(ecs, entity, window_id, slot) {
+        return Err(ClickNotSent::WrongAuction);
+    }
     match ecs.get::<RawConnection>(entity) {
         None => return Err(ClickNotSent::Unavailable),
         Some(conn) if !raw_game_write_allowed(conn.state, "click") => {
@@ -11219,6 +11437,13 @@ fn report_click(window_id: u8, slot: i16, result: Result<u32, ClickNotSent>) -> 
         }
         // click_gate already logged it.
         Err(ClickNotSent::Gated) => false,
+        Err(ClickNotSent::WrongAuction) => {
+            warn!(
+                "[OwnFlip] Not clicking slot {} in window {}: not the auction of the running purchase",
+                slot, window_id
+            );
+            false
+        }
         Err(ClickNotSent::NotInGame) => {
             warn!(
                 "Not clicking slot {} in window {}: the connection left game state",
@@ -12183,9 +12408,10 @@ async fn close_window_and_reopen_bz(
 ///
 /// The finder prices the WHOLE held stack (key `ID x{count}`, `listAt` is the
 /// price of all N) and tells us N, so a 32x slot priced for 32 lists as-is.
-/// COFL `createAuction` and manual listings price ONE item (priced_count 1):
-/// listing a count-N slot at that price sells N copies for the price of one
-/// (user report: two drills sold for a single drill's price, -60M).
+/// Manual listings without a count price ONE item (priced_count 1): listing a
+/// count-N slot at that price sells N copies for the price of one (user report:
+/// two drills sold for a single drill's price, -60M). What Coflnet's price for a
+/// stack is for is settled first (`COFLNET_PRICE`).
 fn stack_price_mismatch(slot_count: i32, priced_count: u32) -> bool {
     slot_count.max(1) as u32 != priced_count.max(1)
 }
@@ -12198,21 +12424,47 @@ fn scaled_stack_bid(starting_bid: u64, priced_count: u32, slot_count: u32) -> Op
     (v > 0 && v <= u64::MAX as u128).then_some(v as u64)
 }
 
+/// What a price is for, for the log.
+fn priced_for(priced_count: u32) -> String {
+    match priced_count {
+        COFLNET_PRICE => "Coflnet's price".to_string(),
+        count => format!("priced for {count}x"),
+    }
+}
+
+/// Price for the `count` pieces of `held` (Hypixel's spelling, as the ledger has it)
+/// that lie in the slot, when `starting_bid` was named for `priced_count`.
+fn price_for_slot(held: &str, starting_bid: u64, priced_count: u32, count: u32) -> Option<u64> {
+    if priced_count == COFLNET_PRICE && starting_bid > 0 {
+        return Some(crate::ah_ledger::stack_price(held, starting_bid, count));
+    }
+    scaled_stack_bid(starting_bid, priced_count, count)
+}
+
 /// A stacked slot (e.g. 3x Sunny Side Goblin Omelette) whose price was set
-/// for another count: list the whole stack at the per-item price times the
-/// stack size instead of refusing it. Returns false if it can't be scaled.
-fn rescale_stacked_listing(state: &BotClientState, item_name: &str, count: u32) -> bool {
+/// for another count, or by Coflnet: list the whole stack at [`price_for_slot`]
+/// instead of refusing it. Returns false if it can't be scaled.
+fn rescale_stacked_listing(
+    state: &BotClientState,
+    item_name: &str,
+    held: &str,
+    count: u32,
+) -> bool {
     let bid = *state.auction_starting_bid.read();
-    let priced = (*state.auction_priced_count.read()).max(1);
-    let Some(new_bid) = scaled_stack_bid(bid, priced, count) else {
+    let priced = *state.auction_priced_count.read();
+    let Some(new_bid) = price_for_slot(held, bid, priced, count) else {
         return false;
     };
     info!(
-        "[Auction] \"{}\": slot holds {}x, price was for {}x — listing the stack at {} ({} each)",
-        item_name, count, priced, new_bid, new_bid / count.max(1) as u64
+        "[Auction] \"{}\": slot holds {}x, asked at {} ({}) — listing the stack at {} ({} each)",
+        item_name,
+        count,
+        bid,
+        priced_for(priced),
+        new_bid,
+        new_bid / count.max(1) as u64
     );
     *state.auction_starting_bid.write() = new_bid;
-    *state.auction_priced_count.write() = count.max(1);
     true
 }
 
@@ -12238,6 +12490,59 @@ fn refuse_stacked_listing(
     });
     send_raw_close(bot, window_id, &state.handlers);
     *state.bot_state.write() = BotState::Idle;
+}
+
+/// Whether the pieces in `item` must not go up at `price` for all of them
+/// (`listing_guard::too_dear`). Then the main program is told, which warns in the log
+/// and in the chat, and Coflnet, if the price is its own, doesn't see them for a while.
+fn refuses_price(
+    state: &BotClientState,
+    item_name: &str,
+    item: &crate::listing_guard::HeldItem,
+    price: u64,
+    priced_count: u32,
+) -> bool {
+    let count = item.count.max(1) as u32;
+    let held_name = item.name.as_deref().unwrap_or(item_name);
+    let worth = crate::ah_ledger::worth(held_name, count);
+    let Some(reason) = crate::listing_guard::too_dear(price, worth) else {
+        return false;
+    };
+    if priced_count == COFLNET_PRICE {
+        crate::listing_guard::note_refused(held_name, item.uuid.as_deref());
+    }
+    let _ = state.event_tx.send(BotEvent::AuctionRefusedPrice {
+        item_name: item_name.to_string(),
+        price,
+        count,
+        reason,
+    });
+    true
+}
+
+/// The same before any window opens, by the inventory as the bot last read it.
+/// Coflnet asks for a good that isn't listed about every 20 s: each time the bot
+/// would open the auction house only to close it again. `place_listing_item` looks
+/// once more at what really lies in the slot.
+fn refuses_listing_price(
+    state: &BotClientState,
+    item_name: &str,
+    starting_bid: u64,
+    priced_count: u32,
+    item_slot: Option<u64>,
+    item_id: Option<&str>,
+) -> bool {
+    use crate::listing_guard::{held_items, resolve_listing};
+    let Some(inventory) = state.cached_inventory_json.read().clone() else {
+        return false;
+    };
+    let held = held_items(&inventory);
+    let Some(item) = resolve_listing(&held, item_name, item_slot, item_id) else {
+        return false;
+    };
+    let held_name = item.name.as_deref().unwrap_or(item_name);
+    price_for_slot(held_name, starting_bid, priced_count, item.count.max(1) as u32)
+        .is_some_and(|price| refuses_price(state, item_name, item, price, priced_count))
 }
 
 /// If the auction item preview slot (slot 13) in "Create BIN Auction" is already
@@ -12273,7 +12578,8 @@ async fn clear_auction_preview_slot(
 /// Click the item to list in a "Create BIN Auction" window, wherever it lies
 /// in the inventory now (`listing_guard::resolve_listing`). Returns false when
 /// nothing was clicked: the item isn't there for certain (window closed, bot
-/// idle), its stack can't be priced, or another window has opened meanwhile.
+/// idle), its stack can't be priced or its price can't be right, or another
+/// window has opened meanwhile.
 async fn place_listing_item(
     bot: &Client,
     state: &BotClientState,
@@ -12287,7 +12593,7 @@ async fn place_listing_item(
     // Read the slots now, not when the window opened: an item just returned
     // from the preview slot is only in the inventory now, sometimes a moment
     // later still.
-    let mut found: Option<(usize, usize, i32)> = None;
+    let mut found: Option<(usize, crate::listing_guard::HeldItem)> = None;
     for attempt in 0..3 {
         if attempt > 0 {
             tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
@@ -12311,12 +12617,12 @@ async fn place_listing_item(
             item_slot,
             item_id.as_deref(),
         )
-        .map(|h| (h.slot, player_start + h.slot - 9, h.count as i32));
+        .map(|h| (player_start + h.slot - 9, h.clone()));
         if found.is_some() {
             break;
         }
     }
-    let Some((held_slot, window_slot, count)) = found else {
+    let Some((window_slot, item)) = found else {
         warn!(
             "[Auction] NOT LISTING \"{}\": it isn't in the inventory (id {:?}, expected slot {:?}) — nothing clicked, going idle",
             item_name, item_id, item_slot
@@ -12325,17 +12631,29 @@ async fn place_listing_item(
         end_flow(state, BotState::Selling, generation);
         return false;
     };
-    if item_slot.is_some_and(|s| s != held_slot as u64) {
+    if item_slot.is_some_and(|s| s != item.slot as u64) {
         info!(
             "[Auction] \"{}\" moved from slot {:?} to {} — listing it from there",
-            item_name, item_slot, held_slot
+            item_name, item_slot, item.slot
         );
     }
+    let count = item.count.max(1) as u32;
+    let held_name = item.name.as_deref().unwrap_or(item_name);
     let priced_count = *state.auction_priced_count.read();
-    if stack_price_mismatch(count, priced_count)
-        && !rescale_stacked_listing(state, item_name, count.max(0) as u32)
+    if stack_price_mismatch(count as i32, priced_count)
+        && !rescale_stacked_listing(state, item_name, held_name, count)
     {
-        refuse_stacked_listing(bot, state, window_id, item_name, count.max(0) as u32);
+        refuse_stacked_listing(bot, state, window_id, item_name, count);
+        return false;
+    }
+    // From here on the price is for what lies in the slot.
+    *state.auction_priced_count.write() = count;
+    // The last look at the price before anything is clicked, for every listing
+    // whoever asked for it.
+    let price = *state.auction_starting_bid.read();
+    if refuses_price(state, item_name, &item, price, priced_count) {
+        send_raw_close(bot, window_id, &state.handlers);
+        end_flow(state, BotState::Selling, generation);
         return false;
     }
     info!("[Auction] Clicking item at slot {}", window_slot);
@@ -13004,8 +13322,9 @@ mod tests {
     #[test]
     fn single_item_lists() {
         assert!(!super::stack_price_mismatch(1, 1));
-        // missing/zero priced count is treated as 1
-        assert!(!super::stack_price_mismatch(1, 0));
+        // Coflnet's price (0) for a single item is that of the item.
+        assert!(!super::stack_price_mismatch(1, super::COFLNET_PRICE));
+        assert_eq!(super::price_for_slot("Price Test Sword", 5_000_000, super::COFLNET_PRICE, 1), Some(5_000_000));
     }
 
     #[tokio::test]
@@ -14425,6 +14744,143 @@ mod tests {
             name: FormattedText::Text(TextComponent::new(display_name.to_string())),
         };
         ItemStack::from(ItemKind::Paper).with_component(cn)
+    }
+
+    /// A BIN auction view: the item in slot 13, `button` in slot 31.
+    fn make_bin_view(button: ItemKind, price: &str) -> Vec<ItemStack> {
+        use azalea_chat::{text_component::TextComponent, FormattedText};
+        use azalea_inventory::components::{CustomName, Lore};
+        let text = |t: &str| FormattedText::Text(TextComponent::new(t.to_string()));
+        let item = |kind: ItemKind, name: &str, lore: &[String]| {
+            ItemStack::from(kind)
+                .with_component(CustomName { name: text(name) })
+                .with_component(Lore {
+                    lines: lore.iter().map(|l| text(l)).collect(),
+                })
+        };
+        let mut slots = vec![ItemStack::Empty; 54];
+        slots[13] = item(
+            ItemKind::PlayerHead,
+            "\u{e068} Titanium Relic",
+            &[
+                "LEGENDARY ACCESSORY".to_string(),
+                "Seller: Someone".to_string(),
+                format!("Buy it now: {price} coins"),
+                "Ends in: 13h 59m".to_string(),
+            ],
+        );
+        slots[31] = item(
+            button,
+            "Buy Item Right Now",
+            &[
+                String::new(),
+                format!("Price: {price} coins"),
+                String::new(),
+                "Click to purchase!".to_string(),
+            ],
+        );
+        slots
+    }
+
+    #[test]
+    fn an_auction_view_shows_its_item_price_and_buy_button() {
+        let view = read_auction_view(&make_bin_view(ItemKind::GoldNugget, "8,000,000"));
+        assert_eq!(view.item.as_deref(), Some("\u{e068} Titanium Relic"));
+        assert_eq!(view.item_price, Some(8_000_000));
+        assert_eq!(view.button.as_deref(), Some("Buy Item Right Now"));
+        assert_eq!(view.button_price, Some(8_000_000));
+
+        // Anything else in slot 31 is no buy button, whatever it is called.
+        for kind in [ItemKind::RedBed, ItemKind::Feather, ItemKind::PoisonousPotato] {
+            let view = read_auction_view(&make_bin_view(kind, "8,000,000"));
+            assert_eq!(view.button, None, "{kind}");
+            assert_eq!(view.button_price, Some(8_000_000), "{kind}");
+        }
+
+        // An empty or short window reads as nothing and doesn't panic.
+        for slots in [vec![], vec![ItemStack::Empty; 54]] {
+            let view = read_auction_view(&slots);
+            assert_eq!((view.item, view.item_price, view.button), (None, None, None));
+        }
+    }
+
+    /// The view of an own flip opens after the queue has given it up: no click
+    /// on its button goes out, whichever path sends it. All of them end in
+    /// `write_click`, which stops here for want of a connection when it may click.
+    #[test]
+    fn a_late_view_of_an_own_flip_is_not_clicked() {
+        use azalea::entity::inventory::Inventory;
+        let _turn = own_flips::test_turn();
+        let mut world = bevy_ecs::world::World::new();
+        let entity = world.spawn(Inventory::default()).id();
+        let mut show = |title: &str, slots: &[ItemStack], (window, slot): (u8, i16)| {
+            let mut open = world.get_mut::<Inventory>(entity).unwrap();
+            let kind = azalea::registry::builtin::MenuKind::Generic9x6;
+            let mut menu = azalea_inventory::Menu::from_kind(kind);
+            for (i, item) in slots.iter().enumerate() {
+                *menu.slot_mut(i).unwrap() = item.clone();
+            }
+            open.id = 9;
+            open.container_menu = Some(menu);
+            open.container_menu_title = Some(title.to_string().into());
+            write_click(&mut world, entity, window, slot).unwrap_err()
+        };
+        let (goes, stopped) = (ClickNotSent::Unavailable, ClickNotSent::WrongAuction);
+        let view = |price: &str| make_bin_view(ItemKind::GoldNugget, price);
+        let bed = |price: &str| make_bin_view(ItemKind::RedBed, price);
+        let own_view = view("8,000,000");
+        let (title, buy) = ("BIN Auction View", (9, 31));
+        // Without own flips nothing is looked at.
+        assert_eq!(show(title, &own_view, buy), goes);
+
+        let flip = |price: u64, finder: &str| crate::types::Flip {
+            item_name: "Titanium Relic".to_string(),
+            starting_bid: price,
+            target: price * 2,
+            finder: Some(finder.to_string()),
+            profit_perc: None,
+            purchase_at_ms: None,
+            uuid: Some(format!("{price:032x}")),
+            list_at: None,
+            received_at: None,
+        };
+        let own = flip(8_000_000, own_flips::FINDER);
+        own_flips::configure(&crate::config::Config {
+            finder_buy_flips: true,
+            ..Default::default()
+        });
+        let quiet = own_flips::Scene {
+            free_slots: 20,
+            ..Default::default()
+        };
+        let opened = own_flips::start(&own, &quiet);
+        assert!(opened.is_some() && own_flips::may_send(&own));
+        assert_eq!(show(title, &own_view, buy), goes);
+        assert_eq!(show(title, &view("80,000,000"), buy), stopped);
+        assert_eq!(show(title, &bed("8,000,000"), buy), stopped);
+
+        // Given up: its command can't go out any more, its view is not bought.
+        drop(opened);
+        assert!(!own_flips::may_send(&own));
+        assert_eq!(show(title, &own_view, buy), stopped);
+        // Nor in the next purchase, which gets its own auction, bed or not.
+        assert!(own_flips::may_send(&flip(9_000_000, "SNIPER_MEDIAN")));
+        assert_eq!(show(title, &own_view, buy), stopped);
+        assert_eq!(show(title, &view("9,000,000"), buy), goes);
+        assert_eq!(show(title, &bed("9,000,000"), buy), goes);
+        // A click for a window that is not the open one.
+        assert_eq!(show(title, &view("9,000,000"), (8, 31)), stopped);
+
+        // A claim still collects. As long as the button isn't there nobody knows.
+        let mut sold = own_view.clone();
+        sold[31] = make_named_item("Collect Auction");
+        assert_eq!(show(title, &sold, buy), goes);
+        sold[31] = ItemStack::Empty;
+        assert_eq!(show(title, &sold, buy), stopped);
+        // Other slots and menus are not looked at.
+        assert_eq!(show(title, &own_view, (9, 29)), goes);
+        assert_eq!(show("Manage Auctions", &own_view, buy), goes);
+        own_flips::configure(&Default::default());
     }
 
     #[test]

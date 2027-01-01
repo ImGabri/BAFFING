@@ -111,11 +111,17 @@ fn listed(keys: &[String], name: &str, tag: Option<&str>) -> bool {
             .any(|n| keys.contains(&crate::bazaar_ledger::item_key(n)))
 }
 
-/// On `bazaar_never_sell_items`, kept for a craft, or bought to be sold later: no
-/// sell path may offer it.
+/// On `bazaar_never_sell_items`, kept for a craft or a set of books, or bought to
+/// be sold later or to an NPC: no sell path may offer it.
 pub fn never_sell(item_name: &str, item_tag: Option<&str>) -> bool {
+    kept_for_others(item_name, item_tag) || crate::npc_sell::holds(item_name, item_tag)
+}
+
+/// The same without the goods that wait for the NPC (`npc_sell`).
+pub(crate) fn kept_for_others(item_name: &str, item_tag: Option<&str>) -> bool {
     listed(&NEVER_SELL.lock(), item_name, item_tag)
         || crate::craft_engine::reserved(item_name, item_tag)
+        || crate::book_combine::reserved(item_name, item_tag)
         || crate::bazaar_stock::for_later(item_name, item_tag)
 }
 

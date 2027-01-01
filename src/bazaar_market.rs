@@ -77,6 +77,44 @@ struct Market {
 
 static MARKET: Lazy<RwLock<Market>> = Lazy::new(|| RwLock::new(Market::default()));
 
+/// Sell offers per product, the cheapest first: (units, price each).
+type Offers = HashMap<String, Vec<(u64, f64)>>;
+
+/// The sell offers of a few products ([`watch_offers`]). Of all others only the
+/// cheapest is kept, in [`MarketQuote`].
+#[derive(Default)]
+struct Depth {
+    watched: HashSet<String>,
+    offers: Offers,
+}
+
+static DEPTH: Lazy<RwLock<Depth>> = Lazy::new(|| RwLock::new(Depth::default()));
+
+/// Keep every sell offer of these products from the next refresh on.
+pub fn watch_offers(tags: HashSet<String>) {
+    let mut depth = DEPTH.write();
+    depth.offers.retain(|tag, _| tags.contains(tag));
+    depth.watched = tags;
+}
+
+/// The sell offers of a watched product, as old as the quotes ([`age`]). Hypixel
+/// names the 30 cheapest prices.
+pub fn sell_offers(tag: &str) -> Option<Vec<(u64, f64)>> {
+    DEPTH.read().offers.get(tag).cloned()
+}
+
+/// The sell offers of the `watched` products in Hypixel's answer.
+fn parse_offers(v: &serde_json::Value, watched: &HashSet<String>) -> Offers {
+    let offer = |o: &serde_json::Value| {
+        Some((o.get("amount")?.as_u64()?, o.get("pricePerUnit")?.as_f64()?))
+    };
+    let of = |tag: &String| {
+        let rows = v.get("products")?.get(tag)?.get("buy_summary")?.as_array()?;
+        Some((tag.clone(), rows.iter().filter_map(offer).collect()))
+    };
+    watched.iter().filter_map(of).collect()
+}
+
 /// Mid-price and spread samples, one per product every `HISTORY_STEP_SECS`,
 /// for the last 24 h. Persisted next to the executable so a rest-break restart
 /// keeps it.
@@ -365,6 +403,21 @@ fn day_medians_of(mids: &[(u64, f64)], spreads: &[(u64, f64)], now: u64) -> Opti
     })
 }
 
+/// Median lowest sell offer of the last 24 h, None like [`day_medians`].
+pub fn median_ask_24h(tag: &str) -> Option<f64> {
+    let h = HISTORY.read();
+    median_ask_of(h.mids.get(tag)?, h.spreads.get(tag)?, now_secs())
+}
+
+fn median_ask_of(mids: &[(u64, f64)], spreads: &[(u64, f64)], now: u64) -> Option<f64> {
+    day_medians_of(mids, spreads, now)?;
+    // mid = (ask + bid) / 2, and the bid follows from the two samples.
+    let mid_at: HashMap<u64, f64> = mids.iter().copied().collect();
+    let asks: Vec<(u64, f64)> =
+        bids_of(mids, spreads).into_iter().map(|(t, bid)| (t, 2.0 * mid_at[&t] - bid)).collect();
+    median_of_samples(&asks)
+}
+
 /// The best bid at every mid sample, worked out with the spread sample nearest
 /// in time. The two are sampled a few minutes apart for most products; none
 /// within a step means no bid.
@@ -454,7 +507,13 @@ async fn fetch_market(client: &reqwest::Client) -> Option<HashMap<String, Market
         .await
         .ok()?;
     let m = parse_bazaar(&v);
-    (!m.is_empty()).then_some(m)
+    if m.is_empty() {
+        return None;
+    }
+    let mut depth = DEPTH.write();
+    depth.offers = parse_offers(&v, &depth.watched);
+    drop(depth);
+    Some(m)
 }
 
 /// [`norm`]alised name -> product id, and product id -> [`shown_name`].
@@ -681,6 +740,33 @@ pub(crate) mod tests {
         let mut h = HISTORY.write();
         h.mids.insert(tag.to_string(), samples(q.mid()));
         h.spreads.insert(tag.to_string(), samples(q.spread_ratio().unwrap()));
+    }
+
+    #[test]
+    fn only_watched_products_keep_their_sell_offers() {
+        let v = serde_json::json!({"products": {
+            "BOOK": {"buy_summary": [
+                {"amount": 1, "pricePerUnit": 1_300_000.0, "orders": 1},
+                {"amount": 3, "pricePerUnit": 1_310_000.5, "orders": 2}]},
+            "OTHER": {"buy_summary": [{"amount": 9, "pricePerUnit": 5.0, "orders": 1}]},
+        }});
+        let watched = ["BOOK", "GONE"].map(String::from).into();
+        let offers = parse_offers(&v, &watched);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers["BOOK"], [(1, 1_300_000.0), (3, 1_310_000.5)]);
+    }
+
+    #[test]
+    fn the_median_offer_needs_a_whole_day() {
+        let now = 1_800_000_000;
+        let at = |i: u64| now - (143 - i) * HISTORY_STEP_SECS;
+        // Bid 100, offer 120 in the first 100 samples, then 90.
+        let ask = |i: u64| if i < 100 { 120.0 } else { 90.0 };
+        let mids: Vec<_> = (0..144).map(|i| (at(i), (100.0 + ask(i)) / 2.0)).collect();
+        let spreads: Vec<_> = (0..144).map(|i| (at(i), (ask(i) - 0.1) / 100.1)).collect();
+        let median = median_ask_of(&mids, &spreads, now).unwrap();
+        assert!((median - 120.0).abs() < 0.01, "{median}");
+        assert_eq!(median_ask_of(&mids[80..], &spreads[80..], now), None, "ten hours only");
     }
 
     /// The same: its highest buy order was at `bid` all week.

@@ -4,8 +4,10 @@
 //! corrected afterwards, and read about 43% too high. This ledger books a flip
 //! when its money arrives instead:
 //!
-//! - `You purchased X for N coins!` opens a lot (one lot per copy of an item).
-//! - Every listing, relists included, adds its listing fee to the lot.
+//! - `You purchased X for N coins!` opens a lot (one lot per copy of an item, one
+//!   for a stack bought as such, "15x Golemheart").
+//! - Every listing, relists included, adds its listing fee to the lot. Single
+//!   buys that lay in one slot and go up as one auction become one lot.
 //! - `You collected N coins from selling X to Y in an auction!` closes it:
 //!   realised = coins − buy price − all its listing fees. Hypixel's figure is
 //!   already after the 1% claim tax. The line is also sent when a sale made
@@ -86,6 +88,26 @@ pub fn item_key(name: &str) -> String {
     out
 }
 
+/// The pieces a name speaks of and the name without them. Hypixel names a stack
+/// "15x Reassembled Golemheart" when it is bought, but not when it is listed,
+/// cancelled or sold.
+fn split_count(name: &str) -> (u32, String) {
+    let clean = crate::utils::remove_minecraft_colors(name);
+    let clean = clean.trim();
+    clean
+        .split_once("x ")
+        .filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|(n, plain)| Some((n.parse().ok()?, plain.trim().to_string())))
+        .filter(|(n, _)| *n > 0)
+        .unwrap_or_else(|| (1, clean.to_string()))
+}
+
+/// What the lots are matched by. [`item_key`] keeps the count: new_item_pricing
+/// compares other people's auctions with it, and a stack's price is not a piece's.
+fn lot_key(name: &str) -> String {
+    item_key(&split_count(name).1)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum AhChatLine {
     /// Money for a sold auction, after the claim tax.
@@ -152,6 +174,27 @@ pub struct AhLot {
     /// The craft it comes from (src/craft_engine.rs); `cost` is that of its parts.
     #[serde(default)]
     pub job: Option<u64>,
+    /// How many pieces, when it is a stack; all prices here are for the whole of
+    /// it. 0 = a single one, or from an older file with the count in its name.
+    #[serde(default)]
+    pub count: u32,
+    /// The expected price before its first listing. `target` follows the list
+    /// price, so a wrong one would soon look right.
+    #[serde(default)]
+    pub first_target: Option<u64>,
+}
+
+impl AhLot {
+    pub fn pieces(&self) -> u32 {
+        self.count.max(split_count(&self.name).0)
+    }
+
+    /// What it was to bring when it was bought. Without a purchase the target is
+    /// only our own last list price.
+    fn expected(&self) -> Option<u64> {
+        self.first_target
+            .or(self.target.filter(|_| self.cost.is_some()))
+    }
 }
 
 /// Realised results since the profit session started.
@@ -212,8 +255,10 @@ struct Ledger {
 
 impl Ledger {
     fn buy(&mut self, name: &str, price: u64, target: Option<u64>, now: u64) {
+        let (count, name) = split_count(name);
         self.lots.push(AhLot {
-            name: name.trim().to_string(),
+            name,
+            count,
             cost: Some(price),
             target: target.filter(|t| *t > 0),
             touched_unix: now,
@@ -235,8 +280,8 @@ impl Ledger {
     /// Cost and paid listing fees of the open copy that needs the highest price
     /// to stay within the loss cap. None without a crafted copy.
     fn crafted_cost(&self, name: &str) -> Option<(u64, u64)> {
-        let key = item_key(name);
-        let same = || self.lots.iter().filter(|l| item_key(&l.name) == key);
+        let key = lot_key(name);
+        let same = || self.lots.iter().filter(|l| lot_key(&l.name) == key);
         if !same().any(|l| l.job.is_some()) {
             return None;
         }
@@ -249,49 +294,173 @@ impl Ledger {
     fn find(&self, key: &str, pred: impl Fn(&AhLot) -> bool) -> Option<usize> {
         self.lots
             .iter()
-            .position(|l| pred(l) && item_key(&l.name) == key)
+            .position(|l| pred(l) && lot_key(&l.name) == key)
     }
 
+    /// For one piece: the prices it is compared with are for one.
     fn highest_cost(&self, name: &str) -> Option<u64> {
-        let key = item_key(name);
+        let key = lot_key(name);
         let costs: Option<Vec<u64>> = self
             .lots
             .iter()
-            .filter(|l| item_key(&l.name) == key)
-            .map(|l| l.cost)
+            .filter(|l| lot_key(&l.name) == key)
+            .map(|l| Some(l.cost?.div_ceil(l.pieces().into())))
             .collect();
         costs?.into_iter().max()
     }
 
-    /// The copy in the inventory whose expected price is closest to `price`, the
-    /// oldest on a tie. Copies of one item can differ a lot in value (enchants).
-    fn unlisted_lot(&self, key: &str, price: u64) -> Option<usize> {
+    /// What `count` pieces cost or were expected to bring when they were bought,
+    /// whichever is more, going by the dearest copy. None = the ledger has neither,
+    /// or a copy is crafted: then the craft engine knows the price.
+    fn worth(&self, name: &str, count: u32) -> Option<u64> {
+        let key = lot_key(name);
+        let same = || self.lots.iter().filter(|l| lot_key(&l.name) == key);
+        if same().any(|l| l.job.is_some()) {
+            return None;
+        }
+        same()
+            .filter_map(|l| {
+                let all = u128::from(l.cost.max(l.expected())?) * u128::from(count);
+                u64::try_from(all.div_ceil(l.pieces().into())).ok()
+            })
+            .max()
+    }
+
+    /// What a stack of `count` goes up at, all of it, when Coflnet names `price`: see
+    /// `listing_guard::price_for_all`. Like a single good it loses 5% at most; only
+    /// the lowest BIN of comparable goods could tell that it crashed, and stacks have
+    /// none.
+    fn stack_price(&self, name: &str, price: u64, count: u32) -> u64 {
+        // What these very pieces are worth says more than the dearest copy.
+        let lots = self.in_slot(name, count);
+        let worth: Option<u64> = lots.iter().map(|l| l.cost.max(l.expected())).sum();
+        let worth = worth.filter(|w| *w > 0).or_else(|| self.worth(name, count));
+        let price = crate::listing_guard::price_for_all(price, count, worth);
+        price.max(self.stack_cost(name, count).map_or(0, |cost| {
+            crate::new_item_pricing::max_loss_floor(cost, 0)
+        }))
+    }
+
+    /// The copies in the inventory that are the `count` pieces in one slot: bought as
+    /// such, or else one by one. Of several such stacks the dearest, which keeps each
+    /// of them inside the loss limit.
+    fn in_slot(&self, name: &str, count: u32) -> Vec<&AhLot> {
+        let key = lot_key(name);
+        let whole = |l: &&AhLot| {
+            l.listed_price.is_none() && l.pieces() == count && lot_key(&l.name) == key
+        };
+        let bought = self.lots.iter().filter(whole).filter(|l| l.cost.is_some());
+        match bought.max_by_key(|l| l.cost) {
+            Some(stack) => vec![stack],
+            None => {
+                let parts = self.parts(&key, count).unwrap_or_default();
+                parts.into_iter().map(|i| &self.lots[i]).collect()
+            }
+        }
+    }
+
+    /// What the `count` pieces in one slot cost, None when that isn't known for all.
+    fn stack_cost(&self, name: &str, count: u32) -> Option<u64> {
+        let cost: Option<u64> = self.in_slot(name, count).iter().map(|l| l.cost).sum();
+        cost.filter(|c| *c > 0)
+    }
+
+    /// The copy in the inventory of a size that `fits` whose expected price is
+    /// closest to `price`, the oldest on a tie. Copies of one item can differ a lot
+    /// in value (enchants).
+    fn unlisted_lot(&self, key: &str, price: u64, fits: impl Fn(u32) -> bool) -> Option<usize> {
         self.lots
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.listed_price.is_none() && item_key(&l.name) == key)
+            .filter(|(_, l)| l.listed_price.is_none() && fits(l.pieces()) && lot_key(&l.name) == key)
             .min_by_key(|(_, l)| l.target.map_or(price, |t| t.abs_diff(price)))
             .map(|(i, _)| i)
     }
 
-    /// Add one listing's fee. It belongs to the best fitting copy in the
-    /// inventory; when every copy looks listed, the oldest came back unnoticed.
-    fn list(&mut self, name: &str, price: u64, now: u64) {
-        let key = item_key(name);
+    /// The oldest copies in the inventory that are exactly `count` pieces together,
+    /// None = no choice of them is. Crafts stay apart, each has its own job.
+    fn parts(&self, key: &str, count: u32) -> Option<Vec<usize>> {
+        let free: Vec<(usize, usize)> = self
+            .lots
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.listed_price.is_none() && l.job.is_none() && lot_key(&l.name) == key)
+            .map(|(i, l)| (i, l.pieces() as usize))
+            .collect();
+        let count = count as usize;
+        if free.iter().map(|(_, pieces)| pieces).sum::<usize>() < count {
+            return None;
+        }
+        // For every number of pieces up to `count` the first choice that has it.
+        let mut choices: Vec<Option<Vec<usize>>> = vec![None; count + 1];
+        choices[0] = Some(Vec::new());
+        for (i, pieces) in free {
+            for sum in (pieces..=count).rev() {
+                if choices[sum].is_none() {
+                    choices[sum] = choices[sum - pieces].clone().map(|mut lots| {
+                        lots.push(i);
+                        lots
+                    });
+                }
+            }
+        }
+        choices.pop()?
+    }
+
+    /// Make one lot of these [`parts`](Self::parts): bought one by one, they lie in one
+    /// slot and are sold as one auction.
+    fn join(&mut self, key: &str, count: u32) -> Option<usize> {
+        let parts = self.parts(key, count)?;
+        let (first, rest) = parts.split_first()?;
+        // From the back, so the places of the others stay right.
+        for i in rest.iter().rev() {
+            let part = self.lots.remove(*i);
+            let lot = &mut self.lots[*first];
+            let sum = |a: Option<u64>, b: Option<u64>| Some(a? + b?);
+            lot.first_target = sum(lot.expected(), part.expected());
+            lot.cost = sum(lot.cost, part.cost);
+            lot.target = sum(lot.target, part.target);
+            lot.fees += part.fees;
+        }
+        let lot = &mut self.lots[*first];
+        lot.name = split_count(&lot.name).1;
+        lot.count = count;
+        info!(
+            "[AhLedger] {} buys of {} are one stack of {} now, cost {:?}",
+            parts.len(),
+            lot.name,
+            count,
+            lot.cost
+        );
+        Some(*first)
+    }
+
+    /// Add the fee of one listing of `count` pieces. It belongs to the best fitting
+    /// copy in the inventory, or to the single ones that make up the stack; when
+    /// every copy looks listed, the oldest came back unnoticed.
+    fn list(&mut self, name: &str, price: u64, count: u32, now: u64) {
+        let key = lot_key(name);
+        let count = count.max(split_count(name).0);
         let found = self
-            .unlisted_lot(&key, price)
-            .or_else(|| self.find(&key, |_| true));
+            .unlisted_lot(&key, price, |pieces| pieces == count)
+            .or_else(|| self.join(&key, count))
+            .or_else(|| self.find(&key, |l| l.pieces() == count))
+            // Some pieces came without a purchase the bot saw.
+            .or_else(|| self.unlisted_lot(&key, price, |pieces| pieces < count))
+            .or_else(|| self.find(&key, |l| l.pieces() < count));
         let i = match found {
             Some(i) => i,
             None => {
                 self.lots.push(AhLot {
-                    name: name.trim().to_string(),
+                    name: split_count(name).1,
+                    count,
                     ..AhLot::default()
                 });
                 self.lots.len() - 1
             }
         };
         let lot = &mut self.lots[i];
+        lot.first_target = lot.expected();
         lot.fees += listing_fee(price);
         lot.listed_price = Some(price);
         lot.touched_unix = now;
@@ -299,7 +468,7 @@ impl Ledger {
 
     /// The item is back in the inventory. Returns whether a lot changed.
     fn unlist(&mut self, name: &str) -> bool {
-        let key = item_key(name);
+        let key = lot_key(name);
         match self.find(&key, |l| l.listed_price.is_some()) {
             Some(i) => {
                 let lot = &mut self.lots[i];
@@ -326,7 +495,7 @@ impl Ledger {
     /// Close the lot of a sale and add it to the session.
     fn collect(&mut self, name: &str, coins: u64) -> CollectReport {
         let lot = self
-            .sold_lot(&item_key(name), coins)
+            .sold_lot(&lot_key(name), coins)
             .map(|i| self.lots.remove(i))
             .unwrap_or_default();
         let after_fees = coins as i64 - lot.fees as i64;
@@ -524,15 +693,16 @@ pub fn crafted_cost(name: &str) -> Option<(u64, u64)> {
     LEDGER.lock().crafted_cost(name)
 }
 
-/// A listing (or relist) went up at `price`. The name in Hypixel's "BIN Auction
-/// started" line wins over `name`, which can be Coflnet's abbreviated spelling.
-pub fn record_listing(name: &str, price: u64) {
+/// A listing (or relist) of `count` pieces went up at `price` for all of them. The
+/// name in Hypixel's "BIN Auction started" line wins over `name`, which can be
+/// Coflnet's abbreviated spelling.
+pub fn record_listing(name: &str, price: u64, count: u32) {
     let hypixel_name = LISTED_NAME.lock().take();
     let name = match &hypixel_name {
         Some((n, at)) if at.elapsed() < LISTED_NAME_TTL => n.as_str(),
         _ => name,
     };
-    LEDGER.lock().list(name, price, now_unix());
+    LEDGER.lock().list(name, price, count, now_unix());
     mark_dirty();
 }
 
@@ -564,15 +734,38 @@ pub fn observe_chat_line(clean: &str) -> Option<CollectReport> {
 pub fn preview_sale(name: &str, price: u64) -> Option<(i64, u64)> {
     let coins = after_claim_tax(price);
     let ledger = LEDGER.lock();
-    let lot = &ledger.lots[ledger.sold_lot(&item_key(name), coins)?];
+    let lot = &ledger.lots[ledger.sold_lot(&lot_key(name), coins)?];
     let cost = lot.cost?;
     Some((coins as i64 - cost as i64 - lot.fees as i64, cost))
 }
 
-/// The highest buy price among the unsold copies of `name`. `None` when there
-/// is none or one copy's buy price is unknown.
+/// The highest buy price of one piece among the unsold copies of `name`. `None`
+/// when there is none or one copy's buy price is unknown.
 pub fn highest_open_cost(name: &str) -> Option<u64> {
     LEDGER.lock().highest_cost(name)
+}
+
+/// See [`Ledger::worth`].
+pub fn worth(name: &str, count: u32) -> Option<u64> {
+    LEDGER.lock().worth(name, count.max(1))
+}
+
+/// See [`Ledger::stack_price`]. Of a single good Coflnet's price stays as it is.
+pub fn stack_price(name: &str, price: u64, count: u32) -> u64 {
+    if count <= 1 {
+        return price;
+    }
+    LEDGER.lock().stack_price(name, price, count)
+}
+
+/// See [`Ledger::stack_cost`].
+pub fn stack_cost(name: &str, count: u32) -> Option<u64> {
+    LEDGER.lock().stack_cost(name, count)
+}
+
+/// The unsold items, in purchase order.
+pub fn open_lots() -> Vec<AhLot> {
+    LEDGER.lock().lots.clone()
 }
 
 /// Realised totals of this session.
@@ -645,7 +838,7 @@ mod tests {
             l.craft("Catacombs Gobbler", 25_767_453, 31_530_000, job, NOW);
         }
         assert_eq!(l.lots.iter().map(|l| l.job).collect::<Vec<_>>(), [Some(7), Some(8)]);
-        l.list("Catacombs Gobbler", 31_530_000, NOW);
+        l.list("Catacombs Gobbler", 31_530_000, 1, NOW);
         let sale = l.collect("Catacombs Gobbler", 31_214_700);
         assert_eq!((sale.job.is_some(), sale.fees, sale.cost), (true, 630_600, Some(25_767_453)));
         assert_eq!(l.lots.len(), 1);
@@ -669,7 +862,7 @@ mod tests {
 
         // Each listing goes up at the floor of its time or above, and costs a fee.
         for price in [31_530_000, 28_377_000, 26_500_000] {
-            l.list("Catacombs Gobbler", price, NOW);
+            l.list("Catacombs Gobbler", price, 1, NOW);
             let (paid, fees) = l.crafted_cost("Catacombs Gobbler").unwrap();
             let floor = max_loss_floor(paid, fees);
             let left = floor - floor * 2 / 100 - floor / 100 - fees;
@@ -714,9 +907,9 @@ mod tests {
     fn realised_profit_has_every_fee() {
         let mut l = Ledger::default();
         l.buy("Midas' Sword", 9_000_000, Some(24_000_000), NOW);
-        l.list("Midas' Sword", 20_000_000, NOW); // fee 400,000
+        l.list("Midas' Sword", 20_000_000, 1, NOW); // fee 400,000
         assert!(l.unlist("Midas' Sword"));
-        l.list("Midas' Sword", 18_000_000, NOW); // fee 360,000
+        l.list("Midas' Sword", 18_000_000, 1, NOW); // fee 360,000
         let r = l.collect("Midas' Sword", 17_820_000); // 18M − 1%
         assert_eq!(r.fees, 760_000);
         assert_eq!(r.profit, Some(17_820_000 - 9_000_000 - 760_000));
@@ -730,8 +923,8 @@ mod tests {
         let mut l = Ledger::default();
         l.buy("Snowflake Dye", 20_000_000, None, NOW);
         l.buy("Snowflake Dye", 26_000_000, None, NOW + 1);
-        l.list("Snowflake Dye", 30_000_000, NOW + 2);
-        l.list("Snowflake Dye", 35_000_000, NOW + 3);
+        l.list("Snowflake Dye", 30_000_000, 1, NOW + 2);
+        l.list("Snowflake Dye", 35_000_000, 1, NOW + 3);
         // The second copy sells first.
         let r = l.collect("Snowflake Dye", after_claim_tax(35_000_000));
         assert_eq!(r.cost, Some(26_000_000));
@@ -743,6 +936,253 @@ mod tests {
         assert_eq!(l.collect("Snowflake Dye", 1_000_000).profit, None);
     }
 
+    /// Real case, 2026-12-27: bought as "15x", listed and sold without the count. The
+    /// lot never matched, and 341M of fees stood under "buy price unknown".
+    #[test]
+    fn a_stack_is_found_without_its_count() {
+        let mut l = Ledger::default();
+        l.buy("15x Reassembled Golemheart", 1_800_000, Some(4_000_000), NOW);
+        assert_eq!((l.lots[0].name.as_str(), l.lots[0].pieces()), ("Reassembled Golemheart", 15));
+        // Prices are compared for one piece.
+        assert_eq!(l.highest_cost("Reassembled Golemheart"), Some(120_000));
+        for (price, fee) in [(5_145_000, 51_450), (69_450_000, 1_389_000), (3_675_000, 36_750)] {
+            let before = l.lots[0].fees;
+            l.list("Reassembled Golemheart", price, 15, NOW);
+            assert_eq!((l.lots.len(), l.lots[0].fees - before), (1, fee));
+            assert!(price == 3_675_000 || l.unlist("Reassembled Golemheart"));
+        }
+        let sale = l.collect("Reassembled Golemheart", 3_638_250);
+        assert_eq!((sale.cost, sale.fees), (Some(1_800_000), 1_477_200));
+        assert_eq!(sale.profit, Some(361_050));
+        assert!(l.lots.is_empty(), "no dead lot stays open");
+    }
+
+    /// Real case, 2026-12-29 and 2027-01-01: three phones bought one by one lay in
+    /// one slot and went up as one auction.
+    #[test]
+    fn single_buys_in_one_slot_are_sold_as_one() {
+        let name = "Abiphone Contacts Trio";
+        let mut l = Ledger::default();
+        l.buy("Midas' Sword", 9_000_000, None, NOW);
+        for at in 0..3 {
+            l.buy(name, 9_200_000, Some(12_022_079), NOW + at);
+        }
+        l.buy("Hyperion", 900_000_000, None, NOW);
+        l.list(name, 19_000_000, 3, NOW + 9);
+        let names: Vec<_> = l.lots.iter().map(|l| (l.name.as_str(), l.pieces())).collect();
+        assert_eq!(names, [("Midas' Sword", 1), (name, 3), ("Hyperion", 1)]);
+        let lot = &l.lots[1];
+        assert_eq!((lot.cost, lot.target), (Some(27_600_000), Some(36_066_237)));
+        assert_eq!((lot.fees, lot.listed_price), (380_000, Some(19_000_000)));
+
+        // It comes back as a stack, one more is bought, and all four go up.
+        assert!(l.unlist(name));
+        l.buy(name, 6_000_000, Some(8_000_000), NOW + 10);
+        l.list(name, 24_000_000, 4, NOW + 11);
+        let sale = l.collect(name, after_claim_tax(24_000_000));
+        assert_eq!((sale.cost, sale.fees), (Some(33_600_000), 860_000));
+        assert_eq!(sale.profit, Some(23_760_000 - 33_600_000 - 860_000));
+        assert_eq!((l.lots.len(), l.session.sales), (2, 1));
+    }
+
+    #[test]
+    fn a_stack_takes_only_what_lies_in_it() {
+        let lots = |l: &Ledger| -> Vec<_> {
+            l.lots.iter().map(|l| (l.pieces(), l.cost, l.listed_price)).collect()
+        };
+        // One piece of a stack is not the stack, and a listed copy is not in the slot.
+        let mut l = Ledger::default();
+        l.buy("15x Golem", 15, None, NOW);
+        l.list("Golem", 7, 1, NOW);
+        assert_eq!(lots(&l), [(15, Some(15), None), (1, None, Some(7))]);
+        l.buy("Golem", 1, None, NOW);
+        l.list("Golem", 32, 16, NOW);
+        assert_eq!(lots(&l), [(16, Some(16), Some(32)), (1, None, Some(7))]);
+
+        // Too few are known: one lot takes the fee, as ever.
+        let mut l = Ledger::default();
+        l.buy("Golem", 1, None, NOW);
+        l.buy("Golem", 2, None, NOW);
+        l.list("Golem", 9, 3, NOW);
+        assert_eq!(lots(&l), [(1, Some(1), Some(9)), (1, Some(2), None)]);
+
+        // A cost that isn't known makes that of the stack unknown.
+        let mut l = Ledger::default();
+        l.lots.push(AhLot { name: "Golem".to_string(), ..AhLot::default() });
+        l.buy("Golem", 2, None, NOW);
+        l.list("Golem", 9, 2, NOW);
+        assert_eq!(lots(&l), [(2, None, Some(9))]);
+
+        // Crafts stay apart: the craft engine waits for the sale of each job.
+        let mut l = Ledger::default();
+        l.craft("Golem", 1, 5, 7, NOW);
+        l.craft("Golem", 1, 5, 8, NOW);
+        l.list("Golem", 9, 2, NOW);
+        assert_eq!(l.lots.iter().map(|l| l.job).collect::<Vec<_>>(), [Some(7), Some(8)]);
+    }
+
+    /// Taking the oldest first, the 3 would leave one piece missing.
+    #[test]
+    fn a_stack_is_made_of_the_lots_that_fit() {
+        let mut l = Ledger::default();
+        for (name, cost) in [("3x Golem", 3_000_000), ("2x Golem", 2_000_000), ("2x Golem", 2_000_000)] {
+            l.buy(name, cost, None, NOW);
+        }
+        assert_eq!(l.stack_cost("Golem", 4), Some(4_000_000));
+        l.list("Golem", 8_000_000, 4, NOW);
+        let lots: Vec<_> = l.lots.iter().map(|l| (l.pieces(), l.cost, l.listed_price)).collect();
+        assert_eq!(lots, [(3, Some(3_000_000), None), (4, Some(4_000_000), Some(8_000_000))]);
+        // Of several choices the one that is complete first, oldest lots first.
+        let mut l = Ledger::default();
+        for name in ["Golem", "2x Golem", "Golem", "3x Golem", "Golem"] {
+            l.buy(name, 1, None, NOW);
+        }
+        assert_eq!(l.parts("golem", 3), Some(vec![0, 1]));
+        assert_eq!(l.parts("golem", 4), Some(vec![0, 1, 2]));
+        assert_eq!(l.parts("golem", 8), Some(vec![0, 1, 2, 3, 4]));
+        assert_eq!((l.parts("golem", 9), l.parts("golem", u32::MAX)), (None, None));
+    }
+
+    /// Coflnet's price for a stack, with the purchases as the ledger has them.
+    #[test]
+    fn coflnets_price_for_a_stack() {
+        let mut l: Ledger = serde_json::from_str(
+            r#"{"lots":[
+                {"name":"24x Wilted Berberis Bunch","cost":2000000,"target":4537124},
+                {"name":"Wilted Berberis Bunch","cost":null,"target":107760000,"fees":2694000}]}"#,
+        )
+        .unwrap();
+        let name = "Wilted Berberis Bunch";
+        assert_eq!(l.stack_price(name, 4_490_000, 24), 4_490_000, "2027-01-01: went up at 107.76M");
+        // Should Coflnet ever name the price of one.
+        assert_eq!(l.stack_price(name, 190_000, 24), 4_560_000);
+        // Fallen under the cost: 5% loss at most, 1.9M after the fee and the tax.
+        assert_eq!(l.stack_price(name, 1_200_000, 24), 1_938_774);
+        // One bought dearly some day says nothing about these 24.
+        l.buy(name, 1_000_000, None, NOW);
+        assert_eq!(l.worth(name, 24), Some(24_000_000));
+        assert_eq!(l.stack_price(name, 4_490_000, 24), 4_490_000);
+
+        // Bought one by one, they cost what all of them did.
+        for cost in [9_200_000, 9_200_000, 6_000_000] {
+            l.buy("Phone", cost, Some(12_022_079), NOW);
+        }
+        assert_eq!(l.stack_cost("Phone", 3), Some(24_400_000));
+        assert_eq!(l.stack_price("Phone", 11_900_000, 3), 35_700_000);
+        assert_eq!(l.stack_price("Phone", 33_000_000, 3), 33_000_000);
+        // Nothing known of it: Coflnet's price, for all of them.
+        assert_eq!(l.stack_cost("Omelette", 3), None);
+        assert_eq!(l.stack_price("Omelette", 19_200_000, 3), 19_200_000);
+    }
+
+    /// What `place_listing_item` asks before it clicks.
+    fn refused(l: &Ledger, name: &str, price: u64, count: u32) -> bool {
+        crate::listing_guard::too_dear(price, l.worth(name, count)).is_some()
+    }
+
+    #[test]
+    fn a_price_for_the_stack_is_not_one_for_each() {
+        // 2026-12-27 to 12-29, each price as it went up.
+        let name = "Reassembled Golemheart";
+        let mut l = Ledger::default();
+        l.buy("15x Reassembled Golemheart", 1_800_000, Some(4_000_000), NOW);
+        assert!(!refused(&l, name, 343_000 * 15, 15));
+        l.list(name, 5_145_000, 15, NOW);
+        assert!(l.unlist(name));
+        // The script meant 4,630,000 for all of them.
+        for price in [4_630_000 * 15, 62_500_000 * 15, 843_750_000 * 15] {
+            assert!(refused(&l, name, price, 15), "{price}");
+        }
+        assert!(!refused(&l, name, 4_630_000, 15));
+        assert!(!refused(&l, name, 245_000 * 15, 15), "Coflnet's price for each");
+
+        // 2027-01-01: Coflnet's price was for all 24.
+        l.buy("24x Wilted Berberis Bunch", 2_000_000, Some(4_537_124), NOW);
+        assert!(refused(&l, "Wilted Berberis Bunch", 4_490_000 * 24, 24));
+
+        // Three buys in one slot are worth three times one, also once they are one lot.
+        let phone = "Abiphone Contacts Trio";
+        for _ in 0..3 {
+            l.buy(phone, 9_200_000, Some(12_022_079), NOW);
+        }
+        let check = |l: &Ledger| {
+            assert!(!refused(l, phone, 36_000_000, 3) && !refused(l, phone, 108_000_000, 3));
+            assert!(refused(l, phone, 109_000_000, 3) && refused(l, phone, 37_000_000, 1));
+        };
+        check(&l);
+        l.list(phone, 19_000_000, 3, NOW);
+        check(&l);
+    }
+
+    /// A stack of two or three: each wrong relist alone stays under 3 times the last.
+    #[test]
+    fn a_wrong_list_price_does_not_raise_the_limit() {
+        let mut l = Ledger::default();
+        l.buy("3x Omelette", 30_000_000, Some(40_000_000), NOW);
+        let (mut price, mut listed) = (40_000_000, 0);
+        while !refused(&l, "Omelette", price, 3) {
+            l.list("Omelette", price, 3, NOW);
+            assert!(l.unlist("Omelette"));
+            price = price * 9 / 10 * 3;
+            listed += 1;
+        }
+        assert_eq!((listed, price), (2, 291_600_000));
+    }
+
+    /// As build 44 left it on 2027-01-01: the bought stack, and beside it the
+    /// listing of the same good that found no lot.
+    #[test]
+    fn a_listing_without_a_purchase_says_nothing_about_the_worth() {
+        let mut l: Ledger = serde_json::from_str(
+            r#"{"lots":[
+                {"name":"24x Wilted Berberis Bunch","cost":2000000,"target":4537124},
+                {"name":"Wilted Berberis Bunch","cost":null,"target":null,"fees":2694000,
+                 "listed_price":107760000}]}"#,
+        )
+        .unwrap();
+        let name = "Wilted Berberis Bunch";
+        assert!(l.unlist(name));
+        assert_eq!((l.lots[1].target, l.worth(name, 24)), (Some(107_760_000), Some(4_537_124)));
+        assert!(refused(&l, name, 96_980_000, 24) && !refused(&l, name, 4_490_000, 24));
+        l.list(name, 4_490_000, 24, NOW);
+        assert_eq!(l.collect(name, after_claim_tax(4_490_000)).cost, Some(2_000_000));
+    }
+
+    #[test]
+    fn dear_and_cheaply_bought_goods_go_up() {
+        let mut l = Ledger::default();
+        l.buy("Rose Dragon", 530_000_000, None, NOW);
+        assert!(!refused(&l, "Rose Dragon", 589_000_000, 1));
+        // Coflnet's "CraftCost" flips: bought for next to nothing.
+        l.buy("Netherrack-Looking Sunshade", 12_345, Some(4_994_612), NOW);
+        assert!(!refused(&l, "Netherrack-Looking Sunshade", 4_994_612, 1));
+        l.buy("Strong Dragon Helmet", 1_000, Some(45_000_000), NOW);
+        assert!(!refused(&l, "Strong Dragon Helmet", 45_000_000, 1));
+        assert!(refused(&l, "Strong Dragon Helmet", 136_000_000, 1));
+        // Its target isn't known: 3 times the cost, from 20M on.
+        l.buy("Aspect of the Dragons", 5_000_000, None, NOW);
+        assert!(!refused(&l, "Aspect of the Dragons", 20_000_000, 1));
+        assert!(refused(&l, "Aspect of the Dragons", 20_000_001, 1));
+        // Crafted or unknown: only the limit for everything.
+        l.craft("Catacombs Gobbler", 25_767_453, 31_530_000, 7, NOW);
+        for name in ["Catacombs Gobbler", "Rune of Nobody"] {
+            assert!(!refused(&l, name, 1_500_000_000, 1));
+            assert!(refused(&l, name, 1_500_000_001, 1));
+        }
+        assert!(refused(&l, "Rose Dragon", 1_500_000_001, 1));
+    }
+
+    #[test]
+    fn a_count_is_only_what_stands_in_front() {
+        let split = |name: &str| split_count(name);
+        assert_eq!(split("§f15x §5Reassembled Golemheart"), (15, "Reassembled Golemheart".into()));
+        for name in ["Reassembled Golemheart", "Ax x Axe", "x 3", "0x Thing", "[Lvl 100] Bat"] {
+            assert_eq!(split(name), (1, name.to_string()));
+        }
+        // Foreign auctions are compared with it: fifteen for a price are not one.
+        assert_ne!(item_key("15x Golemheart"), item_key("Golemheart"));
+    }
+
     #[test]
     fn a_listing_goes_to_the_copy_it_fits() {
         // Real case, 2026-12-19: Moonglade Helix Chopper ✪✪✪✪✪.
@@ -750,13 +1190,13 @@ mod tests {
         l.buy("Chopper", 20_000_000, Some(30_351_212), NOW);
         l.buy("Chopper", 35_000_000, Some(56_853_036), NOW + 1);
         l.buy("Chopper", 15_700_000, Some(21_347_057), NOW + 2);
-        l.list("Chopper", 56_199_999, NOW + 3);
-        l.list("Chopper", 21_100_000, NOW + 4);
+        l.list("Chopper", 56_199_999, 1, NOW + 3);
+        l.list("Chopper", 21_100_000, 1, NOW + 4);
         let r = l.collect("Chopper", after_claim_tax(21_100_000));
         assert_eq!(r.cost, Some(15_700_000));
         // The cancelled copy is found again by its last price.
         assert!(l.unlist("Chopper"));
-        l.list("Chopper", 53_380_000, NOW + 5);
+        l.list("Chopper", 53_380_000, 1, NOW + 5);
         let r = l.collect("Chopper", after_claim_tax(53_380_000));
         assert_eq!(r.cost, Some(35_000_000));
     }
@@ -764,7 +1204,7 @@ mod tests {
     #[test]
     fn unknown_cost_is_never_profit() {
         let mut l = Ledger::default();
-        l.list("Rooted Peony Belt", 8_000_000, NOW); // fee 80,000
+        l.list("Rooted Peony Belt", 8_000_000, 1, NOW); // fee 80,000
         assert_eq!(l.held().unknown_cost_items, 1);
         assert_eq!(l.held().expected_profit, 0);
         let r = l.collect("Rooted Peony Belt", 7_920_000);
@@ -780,7 +1220,7 @@ mod tests {
         let mut l = Ledger::default();
         l.buy("A", 10_000_000, Some(20_000_000), NOW); // unlisted: target
         l.buy("B", 10_000_000, Some(50_000_000), NOW);
-        l.list("B", 30_000_000, NOW); // listed: list price
+        l.list("B", 30_000_000, 1, NOW); // listed: list price
         l.buy("C", 5_000_000, None, NOW); // no price: at cost
         let h = l.held();
         assert_eq!((h.items, h.cost, h.fees_paid), (3, 25_000_000, 600_000));
@@ -794,7 +1234,7 @@ mod tests {
     fn survives_a_restart_and_prunes_old_lots() {
         let mut l = Ledger::default();
         l.buy("Withered Hyperion ✪✪✪✪✪", 850_000_000, None, NOW);
-        l.list("Withered Hyperion ✪✪✪✪✪", 948_300_000, NOW);
+        l.list("Withered Hyperion ✪✪✪✪✪", 948_300_000, 1, NOW);
         l.session.realised_profit = -5;
         let json = serde_json::to_string(&l).unwrap();
         let mut back: Ledger = serde_json::from_str(&json).unwrap();
@@ -809,5 +1249,14 @@ mod tests {
             serde_json::from_str(r#"{"lots":[{"name":"X","cost":5}]}"#).unwrap();
         seeded.prune(NOW);
         assert_eq!(seeded.lots[0].cost, Some(5));
+        // As the ledger of build 44 wrote it, with the count in the name.
+        let mut old: Ledger = serde_json::from_str(
+            r#"{"lots":[{"name":"15x Reassembled Golemheart","cost":1800000,"target":4000000,
+                "fees":0,"listed_price":null,"touched_unix":1798398693,"job":null}],"session":{}}"#,
+        )
+        .unwrap();
+        assert_eq!((old.lots[0].count, old.lots[0].pieces()), (0, 15));
+        old.list("Reassembled Golemheart", 3_675_000, 15, NOW);
+        assert_eq!(old.collect("Reassembled Golemheart", 3_638_250).cost, Some(1_800_000));
     }
 }

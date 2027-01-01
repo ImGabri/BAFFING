@@ -1100,6 +1100,10 @@ impl CoflWebSocket {
 
     /// Send a message to the COFL WebSocket
     pub async fn send_message(&self, message: &str) -> Result<()> {
+        // Every inventory upload comes through here: Coflnet asks to list the first
+        // good it sees, so one that has to wait would hide the ones behind it.
+        let shortened = crate::own_flips::without_hidden_goods(message);
+        let message = shortened.as_deref().unwrap_or(message);
         // Full inventory payloads are ~50 KB each; only dump them at debug level
         // (RUST_LOG=debug). The JSON re-parse is skipped entirely otherwise.
         if tracing::enabled!(tracing::Level::DEBUG) {

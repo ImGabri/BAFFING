@@ -2280,7 +2280,8 @@ fn reject_empty_panel_password(config: &crate::config::Config) -> Result<(), Str
     )
 }
 
-/// Save the config, then let the craft engine and the order flips work with it:
+/// Save the config, then let the craft engine, the books, the order flips and the NPC
+/// sales work with it:
 /// a mode that didn't reach the file must not buy or click anything.
 fn save_for_craft_engine(
     loader: &crate::config::ConfigLoader,
@@ -2288,7 +2289,9 @@ fn save_for_craft_engine(
 ) -> Result<(), String> {
     loader.save(config).map_err(|e| format!("Failed to save config: {e}"))?;
     crate::craft_engine::configure(config);
+    crate::book_combine::configure(config);
     crate::bazaar_flip::configure(&config.bazaar_flip_orders);
+    crate::npc_sell::configure(config);
     Ok(())
 }
 
@@ -2319,6 +2322,7 @@ async fn save_config(
         enable_ah.store(config.enable_ah_flips, Ordering::Relaxed);
         enable_bz.store(config.enable_bazaar_flips, Ordering::Relaxed);
         crate::auction_ownership::set_enabled(config.only_claim_own_auctions);
+        crate::own_flips::configure(&config);
         // Save validated config
         save_for_craft_engine(&loader, &config)?;
         Ok((duration_changed, config.auction_duration_hours))
@@ -2432,17 +2436,40 @@ fn merge_config_patch(
 
 /// Settings the running bot picks up as soon as they are saved. All others are
 /// read once at startup.
-const LIVE_SETTINGS: [&str; 10] = [
+const LIVE_SETTINGS: [&str; 33] = [
     "enable_ah_flips",
     "enable_bazaar_flips",
     "only_claim_own_auctions",
     "web_gui_password",
     "auction_duration_hours",
+    "finder_buy_flips",
+    "finder_skip_items",
+    "finder_max_price",
+    "own_flips_per_hour",
+    "own_flips_max_waiting",
+    "own_flips_max_open_coins",
+    "own_flips_minutes_before_break",
+    "own_flips_list_percent",
+    "finder_day_stop_loss",
+    "finder_stop_after_losses",
+    "ah_hide_held_goods",
     "craft_mode",
     "craft_max_job_coins",
     "craft_max_per_day",
     "craft_only",
+    "book_combine",
+    "book_max_set_coins",
+    "book_max_open_sets",
+    "book_max_per_day",
+    "book_only",
+    "book_anvil_lines",
     "bazaar_flip_orders",
+    "npc_sell",
+    "npc_sell_max_coins_per_day",
+    "npc_sell_min_gap_percent",
+    "npc_sell_max_orders",
+    "npc_sell_least_profit",
+    "npc_sell_only",
 ];
 
 /// The panel's answer to a save: says so when a restart is still needed.
@@ -2489,6 +2516,7 @@ async fn save_config_json(
         enable_ah.store(config.enable_ah_flips, Ordering::Relaxed);
         enable_bz.store(config.enable_bazaar_flips, Ordering::Relaxed);
         crate::auction_ownership::set_enabled(config.only_claim_own_auctions);
+        crate::own_flips::configure(&config);
         save_for_craft_engine(&loader, &config)?;
         Ok((
             config.web_gui_password.clone(),
@@ -2805,20 +2833,29 @@ mod tests {
     fn the_craft_engine_works_only_with_a_saved_mode() {
         let config = |mode: &str| crate::config::Config {
             craft_mode: mode.into(),
+            book_combine: mode.into(),
             bazaar_flip_orders: mode.into(),
+            npc_sell: mode.into(),
             ..Default::default()
         };
-        let mode = crate::craft_engine::tests::mode_set;
+        let mode = || {
+            let books = crate::book_combine::tests::mode_set();
+            assert_eq!(books, crate::craft_engine::tests::mode_set());
+            books
+        };
         let flips = crate::bazaar_flip::mode;
+        let npc = crate::npc_sell::tests::mode_set;
         let dir = temp_dir("craft-mode");
         let file = crate::config::ConfigLoader::at(dir.join("config.toml"));
         assert_eq!(save_for_craft_engine(&file, &config("log")), Ok(()));
         assert_eq!((mode(), flips()), ("log", crate::bazaar_flip::Mode::Log));
+        assert_eq!(npc(), crate::npc_sell::Mode::Log);
         // Not a folder: every save fails.
         let nowhere = crate::config::ConfigLoader::at("/dev/null/config.toml".into());
         let answer = save_for_craft_engine(&nowhere, &config("on"));
         assert!(answer.unwrap_err().starts_with("Failed to save config"));
         assert_eq!((mode(), flips()), ("log", crate::bazaar_flip::Mode::Log));
+        assert_eq!(npc(), crate::npc_sell::Mode::Log);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

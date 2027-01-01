@@ -221,6 +221,20 @@ pub fn undercut_price(lbin: u64, undercut_percent: f64, floor: u64) -> u64 {
     tidy.max(floor)
 }
 
+/// What `pieces` of a new item go up at together: each at [`undercut_price`], all of
+/// them no lower than `floor`. None = the guard would refuse that by their `worth`
+/// (`listing_guard::too_dear`), so the lowest BIN says nothing.
+pub fn new_item_price(
+    lbin: u64,
+    undercut_percent: f64,
+    pieces: u32,
+    floor: u64,
+    worth: Option<u64>,
+) -> Option<u64> {
+    let all = undercut_price(lbin, undercut_percent, 0).saturating_mul(pieces.into());
+    Some(all.max(floor)).filter(|p| crate::listing_guard::too_dear(*p, worth).is_none())
+}
+
 async fn own_uuid(client: &reqwest::Client, ingame_name: &str) -> Option<String> {
     if let Some(uuid) = OWN_UUID.lock().clone() {
         return Some(uuid);
@@ -1218,6 +1232,22 @@ mod tests {
         let be = break_even_price(23_999_980);
         // 2% listing fee + 1% claim tax on a ~24.7M price
         assert!(be > 24_700_000 && be < 24_800_000, "{be}");
+    }
+
+    #[test]
+    fn a_stack_of_a_new_item_is_priced_as_a_whole() {
+        // 2026-12-27 and 12-29: 15 Golemhearts, bought for 1.8M with a target of 4M.
+        let floor = break_even_price(1_800_000);
+        assert_eq!(new_item_price(350_000, 2.0, 15, floor, Some(4_000_000)), Some(5_145_000));
+        assert_eq!(new_item_price(250_000, 2.0, 15, floor, Some(4_000_000)), Some(3_675_000));
+        assert_eq!(new_item_price(100_000, 2.0, 15, floor, Some(4_000_000)), Some(floor));
+        // The only BIN is a joke: Coflnet's price instead of a refusal every 20 s.
+        assert_eq!(new_item_price(5_000_000, 2.0, 15, floor, Some(4_000_000)), None);
+        // A single one as ever.
+        for floor in [0, 24_000_000] {
+            let single = new_item_price(24_490_000, 5.0, 1, floor, None);
+            assert_eq!(single, Some(undercut_price(24_490_000, 5.0, floor)));
+        }
     }
 
     #[test]

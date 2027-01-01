@@ -133,6 +133,10 @@ pub fn hold_cut_off_buy(
     if crate::craft_engine::reserved(item_name, item_tag) {
         return;
     }
+    // As an own pick it would be a normal order; `npc_sell` picks anew.
+    if crate::npc_sell::holds(item_name, item_tag) {
+        return;
+    }
     info!(
         "[BazaarFlips] BUY {} x{} @ {:.1} gave way to an AH buy — trying again when the AH flip window is over",
         item_name.trim(),
@@ -255,13 +259,16 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_off_part_is_left_to_the_craft_engine() {
+    fn a_cut_off_part_or_npc_order_is_left_to_its_engine() {
         crate::craft_engine::tests::run_job(9);
         let held = |name: &str| {
             hold_cut_off_buy(name, None, 5, 1_839_004.2, Instant::now());
             BUFFER.lock().take_fresh(Instant::now()).0.len()
         };
         assert_eq!([held("Wither Catalyst"), held("Glacite Jewel")], [0, 1]);
+        // As a normal order later its goods would be sold as others are.
+        crate::npc_sell::tests::bought(&[("GLACITE_JEWEL", "Glacite Jewel", 1_000, 5)]);
+        assert_eq!(held("Glacite Jewel"), 0);
     }
 
     #[test]

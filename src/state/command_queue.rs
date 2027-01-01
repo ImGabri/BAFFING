@@ -25,9 +25,11 @@ pub struct CommandQueue {
 }
 
 /// Expected profit of a queued buy, `target·0.965 − starting bid` (0 for
-/// anything else).
+/// anything else). 0 for our own finder too: its target must not put a flip in
+/// front of Coflnet's.
 fn buy_expected_profit(command_type: &CommandType) -> i64 {
     match command_type {
+        CommandType::PurchaseAuction { flip } if crate::own_flips::is_own(flip) => 0,
         CommandType::PurchaseAuction { flip } => {
             (flip.target as f64 * 0.965) as i64 - flip.starting_bid as i64
         }
@@ -122,8 +124,8 @@ impl CommandQueue {
 
         // Enforce maximum queue size by removing low-priority droppable
         // commands from the back.  Important commands (sell offers, AH
-        // listings and cancels, purchase claims, ManageOrders, recipe pages)
-        // are never dropped.
+        // listings and cancels, purchase claims, ManageOrders, recipe pages,
+        // sales to the NPC) are never dropped.
         while queue.len() > MAX_QUEUE_SIZE {
             // Find the last droppable (non-essential) command
             if let Some(drop_idx) = queue.iter().rposition(|c| {
@@ -139,6 +141,8 @@ impl CommandQueue {
                         | CommandType::CancelAuction { .. }
                         | CommandType::ClaimPurchasedItem
                         | CommandType::Supercraft { .. }
+                        | CommandType::NpcSell
+                        | CommandType::Books { .. }
                 )
             }) {
                 let dropped = queue.remove(drop_idx).unwrap();
@@ -602,6 +606,19 @@ mod tests {
     }
 
     #[test]
+    fn an_own_flip_waits_behind_coflnets_whatever_its_target() {
+        let q = CommandQueue::new();
+        let mut own = buy("own", 1_000_000, 900_000_000);
+        if let CommandType::PurchaseAuction { flip } = &mut own {
+            flip.finder = Some(crate::own_flips::FINDER.into());
+        }
+        q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
+        q.enqueue(own, CommandPriority::Critical, false);
+        q.enqueue(buy("coflnet", 1_000_000, 3_000_000), CommandPriority::Critical, false);
+        assert_eq!(names(&q), vec!["coflnet", "own", "claiming sold item"]);
+    }
+
+    #[test]
     fn requeued_command_keeps_its_id_and_goes_behind_buys() {
         let q = CommandQueue::new();
         let id = q.enqueue(CommandType::ClaimSoldItem, CommandPriority::High, false);
@@ -640,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_keeps_cancels_purchase_claims_and_recipe_pages() {
+    fn a_full_queue_keeps_cancels_claims_recipe_pages_and_npc_sales() {
         let q = CommandQueue::new();
         q.enqueue(
             CommandType::CancelAuction { item_name: "Squid".into(), starting_bid: 34_300_000 },
@@ -650,6 +667,8 @@ mod tests {
         q.enqueue(CommandType::ClaimPurchasedItem, CommandPriority::Normal, false);
         let page = CommandType::Supercraft { recipe: "CATACOMBS_GOBBLER".into(), click: true };
         q.enqueue(page, CommandPriority::High, false);
+        q.enqueue(CommandType::NpcSell, CommandPriority::High, false);
+        q.enqueue(CommandType::Books { visit: 1 }, CommandPriority::High, false);
         for _ in 0..MAX_QUEUE_SIZE {
             q.enqueue(dummy_manage_orders(), CommandPriority::High, false);
         }
@@ -659,6 +678,8 @@ mod tests {
         assert!(left.iter().any(|c| matches!(c.command_type, CommandType::CancelAuction { .. })));
         assert!(left.iter().any(|c| matches!(c.command_type, CommandType::ClaimPurchasedItem)));
         assert!(left.iter().any(|c| matches!(c.command_type, CommandType::Supercraft { .. })));
+        assert!(left.iter().any(|c| matches!(c.command_type, CommandType::NpcSell)));
+        assert!(left.iter().any(|c| matches!(c.command_type, CommandType::Books { .. })));
         assert!(!left.iter().any(|c| matches!(c.command_type, CommandType::BazaarBuyOrder { .. })));
     }
 

@@ -23,6 +23,20 @@ fn rounded_profit(sale: &SaleReport) -> Option<i64> {
     sale.profit.map(|p| p.round() as i64)
 }
 
+/// Goods sold to an NPC (`npc_sell`), at a price without tax. The line has the
+/// form of a claimed sell offer: the reports read the day's profit from those.
+pub(crate) fn report_npc_sale(sale: &SaleReport, profit_tracker: &ProfitTracker, digest: bool) {
+    let profit = rounded_profit(sale).unwrap_or_default();
+    profit_tracker.record_bz_profit(profit);
+    if digest {
+        frikadellen_baf::webhook::digest_bazaar_profit(profit);
+    }
+    info!(
+        "[BazaarProfit] SELL {} — {} units, received: {:.0}, buy: {:.0} (ledger FIFO, NPC), profit: {}",
+        sale.item, sale.count, sale.coins, sale.cost, profit
+    );
+}
+
 /// Book one ledger event. Every sale with a known cost goes into the session
 /// BZ total here, once, when Hypixel's line arrives; the "order collected"
 /// report only displays a sell claim's profit (see

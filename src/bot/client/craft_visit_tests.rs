@@ -1,7 +1,7 @@
 //! [`CraftVisit`] in a game without a network: packets of the server go through
 //! azalea and [`event_handler`] like real ones, and what the bot sends is noted.
-//! The clocks are real, so each case takes its seconds. `order_flip_tests` plays
-//! in the same [`Game`].
+//! The clocks are real, so each case takes its seconds. `order_flip_tests` and
+//! `npc_visit_tests` play in the same [`Game`], `book_visit_tests` too.
 
 use super::*;
 use crate::craft_engine::tests as craft;
@@ -142,7 +142,7 @@ impl Game {
         self.until("the click", || self.clicks() == 1).await;
     }
 
-    fn flip_comes(&self) {
+    pub(super) fn flip_comes(&self) {
         let flip = Flip {
             item_name: "Hyperion".into(),
             starting_bid: 1,
@@ -183,7 +183,7 @@ impl Game {
     }
 
     /// The menu the client has open and the clicks so far.
-    fn menu_and_clicks(&self) -> (Option<i32>, u64) {
+    pub(super) fn menu_and_clicks(&self) -> (Option<i32>, u64) {
         (open_menu_id(&self.bot), self.clicks())
     }
 
@@ -217,13 +217,13 @@ impl Game {
         self.open(6, "Are you sure?", &window(0, " ")).await;
     }
 
-    async fn idle(&self) {
+    pub(super) async fn idle(&self) {
         self.until("the end", || self.state() == BotState::Idle).await;
         self.until("the close", || open_menu_id(&self.bot) == Some(0)).await;
     }
 
     /// The bot is free and shuts the menu that the visit left.
-    async fn closes(&self) {
+    pub(super) async fn closes(&self) {
         assert_eq!(self.state(), BotState::Idle);
         self.until("the close", || open_menu_id(&self.bot) == Some(0)).await;
         assert_eq!(self.state.handlers.current_window_id(), None);
@@ -259,19 +259,33 @@ pub(super) fn content(container_id: i32, page: &Value) -> Packet {
 }
 
 /// A slot of a saved page as the server sends it.
-fn item(slot: &Value) -> ItemStack {
+pub(super) fn item(slot: &Value) -> ItemStack {
     if slot["empty"] == true {
         return ItemStack::Empty;
     }
+    // Books don't stack.
+    let book = slot["enchantments"].as_object();
+    let kind = if book.is_some() { ItemKind::EnchantedBook } else { ItemKind::Stone };
     let text = |v: &Value| FormattedText::from(v.as_str().unwrap_or_default());
-    let mut item = ItemStack::new(ItemKind::Stone, slot["count"].as_i64().unwrap() as i32)
+    let mut item = ItemStack::new(kind, slot["count"].as_i64().unwrap() as i32)
         .with_component::<CustomName>(CustomName { name: text(&slot["displayName"]) });
     if let Some(lore) = slot["lore"].as_array() {
         item = item.with_component::<Lore>(Lore { lines: lore.iter().map(text).collect() });
     }
     if let Some(tag) = slot["tag"].as_str() {
-        let id = NbtCompound::from_values(vec![("id".into(), NbtTag::String(tag.into()))]);
-        item = item.with_component::<CustomData>(CustomData { nbt: Nbt::Some(BaseNbt::new("", id)) });
+        let mut data = vec![("id".into(), NbtTag::String(tag.into()))];
+        if let Some(uuid) = slot["uuid"].as_str() {
+            data.push(("uuid".into(), NbtTag::String(uuid.into())));
+        }
+        if let Some(book) = book {
+            let level = |(name, level): (&String, &Value)| {
+                (name.as_str().into(), NbtTag::Int(level.as_i64().unwrap() as i32))
+            };
+            let levels = NbtCompound::from_values(book.iter().map(level).collect());
+            data.push(("enchantments".into(), NbtTag::Compound(levels)));
+        }
+        let data = NbtCompound::from_values(data);
+        item = item.with_component::<CustomData>(CustomData { nbt: Nbt::Some(BaseNbt::new("", data)) });
     }
     item
 }

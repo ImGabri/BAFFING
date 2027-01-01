@@ -79,9 +79,11 @@ pub fn at_stack_cap(inventory_json: Option<&str>) -> Option<usize> {
 }
 
 fn bot_stacks(inventory_json: &str) -> usize {
+    // The books of a set are gone within minutes and must not stop the buys.
+    let counts = |t: &str| !crate::book_combine::reserved(t, Some(t));
     bot_stack_count(
         inventory_json,
-        |t| crate::bazaar_market::quote_by_tag(t).is_some(),
+        |t| counts(t) && crate::bazaar_market::quote_by_tag(t).is_some(),
         crate::bazaar_ledger::held_units,
     )
 }
@@ -644,6 +646,9 @@ pub fn forced_instasell_ok_now(inventory_json: &str) -> Result<(), String> {
     use crate::bazaar_market::{age, quote_by_tag};
     if crate::craft_engine::reserves_anything() {
         return Err("goods are kept for a craft".into());
+    }
+    if crate::npc_sell::holds_anything() {
+        return Err("goods wait for the NPC".into());
     }
     if age().is_none_or(|a| a > Duration::from_secs(300)) {
         return Err("no current bazaar prices".into());
@@ -1761,6 +1766,10 @@ pub(crate) mod tests {
         // An engine that died frees everything.
         craft::hang();
         assert!(!kept());
+        // The button would sell what waits for the NPC as well.
+        crate::npc_sell::tests::bought(&[("NPC_KEPT", "Npc Kept", 1_000, 64)]);
+        assert!(forced_instasell_ok_now(&inv).is_err_and(|why| why.contains("for the NPC")));
+        assert!(never_sell("Npc Kept", None) && !never_sell("Enchanted Titanium", None));
     }
 
     #[test]

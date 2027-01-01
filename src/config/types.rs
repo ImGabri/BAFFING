@@ -106,9 +106,11 @@ pub struct Config {
 
     // ═══════════════════ Private finder (baf-flip-finder) ══════════
     /// baf-flip-finder websocket feed (e.g. "ws://192.168.0.250:15101").
-    /// When set, flips found by the private finder are bought through the
-    /// same pipeline as COFL flips (deduped by auction UUID, first source
-    /// wins). The flip's `target` is used for listing, like COFL targets.
+    /// When set, flips found by the private finder go through the same pipeline
+    /// as COFL flips (one purchase per auction UUID, first source wins), but
+    /// they are only bought with `finder_buy_flips` on and inside its limits.
+    /// Next to COFL the listing price is COFL's and the bot's usual one, not
+    /// the finder's.
     #[serde(default)]
     pub finder_ws_url: Option<String>,
 
@@ -128,11 +130,74 @@ pub struct Config {
     /// In finder-only mode COFL never sends createAuction, so nothing lists the
     /// items the bot buys or reclaims from expired auctions. When enabled the
     /// bot uploads its inventory to the finder every minute and lists what the
-    /// finder prices (its listing recommendation). Safe: only items the finder
-    /// can value as sellable AH items are listed; blacklist ids in the finder
-    /// config to exclude any. Default on.
-    #[serde(default = "default_true")]
+    /// finder prices (its listing recommendation), but never under the 5% loss
+    /// limit of what the bot paid. Ignored next to COFL: there the bot's usual
+    /// pricing lists every buy. Default off.
+    #[serde(default)]
     pub finder_auto_list: bool,
+
+    /// Buy the flips of the private finder. Off (the default) only logs them,
+    /// with what the limits below would have done; a flip that would be bought
+    /// uses up its hour like a real buy. COFL's blacklist, minimum
+    /// profit and price cap never see these flips, so the limits here and
+    /// `max_auction_price` are the only ones. All of them apply as soon as they
+    /// are saved in the web panel (src/own_flips.rs).
+    #[serde(default)]
+    pub finder_buy_flips: bool,
+
+    /// Private finder: never buy these. An entry blocks every item whose name or
+    /// SkyBlock id contains its words: "Skin" covers `PET_SKIN_WOLF` too.
+    #[serde(default = "default_finder_skip_items")]
+    pub finder_skip_items: Vec<String>,
+
+    /// Private finder: highest price of one item in coins. 0 buys nothing.
+    #[serde(default = "default_finder_max_price")]
+    pub finder_max_price: u64,
+
+    /// Private finder: buys per hour at most. 0 buys nothing.
+    #[serde(default = "default_own_flips_per_hour")]
+    pub own_flips_per_hour: u64,
+
+    /// Private finder: with a full auction house it goes on buying as long as
+    /// fewer goods than this wait in the inventory for a place. COFL's flips count
+    /// too, a stack once; items kept back by `ah_hold.json` and what cost less than
+    /// 100k don't. 0 buys nothing.
+    #[serde(default = "default_own_flips_max_waiting")]
+    pub own_flips_max_waiting: u64,
+
+    /// Private finder: coins in its unsold goods at most, the next buy included.
+    #[serde(default = "default_own_flips_max_open_coins")]
+    pub own_flips_max_open_coins: u64,
+
+    /// Private finder: no buy this many minutes before a rest break and later. What
+    /// is bought then is often not listed any more, or unsold all night. 0 = off.
+    #[serde(default = "default_own_flips_minutes_before_break")]
+    pub own_flips_minutes_before_break: u64,
+
+    /// Private finder: the bot puts its goods up at this many percent of the
+    /// finder's target, never under the 5% loss limit. Taken as 80 to 100. What
+    /// would cost more than 3 times its buy price is left to COFL.
+    #[serde(default = "default_own_flips_list_percent")]
+    pub own_flips_list_percent: f64,
+
+    /// Private finder: no more buys for 24 hours once its sales of the last 24
+    /// hours, plus the losses its unsold ones would bring at their list price,
+    /// reach this many coins. 0 = at the first loss.
+    #[serde(default = "default_finder_day_stop_loss")]
+    pub finder_day_stop_loss: u64,
+
+    /// Private finder: no more buys for 24 hours after this many losing buys in a
+    /// row: sold at a loss, listed under what they cost, or still unsold 24 hours
+    /// after their first listing. Any other unsold one doesn't end the row. After
+    /// such a stop the sales start anew.
+    #[serde(default = "default_finder_stop_after_losses")]
+    pub finder_stop_after_losses: u64,
+
+    /// Leave items kept back by `ah_hold.json` out of the inventory sent to COFL.
+    /// COFL asks to list one item at a time and names a held one again and again,
+    /// while the goods behind it wait. Default off.
+    #[serde(default)]
+    pub ah_hide_held_goods: bool,
 
     // ═══════════════════════ Auto-relist blocklist ═════════════════
     /// SkyBlock item IDs which the private finder must never automatically
@@ -426,6 +491,53 @@ pub struct Config {
     /// less than others, but never a loss. Empty = all of craft_recipes.json.
     #[serde(default)]
     pub craft_only: Vec<String>,
+    /// Buy orders under the price an NPC pays, sold through /trades
+    /// (src/npc_sell.rs): "log" = only log what it would order and follow it on
+    /// paper, "one" = one order of up to 3M and its sale, then only log, "on" =
+    /// do it, "off" = nothing. Needs `bazaar_own_picks = "on"`.
+    #[serde(default = "default_npc_sell")]
+    pub npc_sell: String,
+    /// Most coins a day from the NPC. Hypixel's own limit is 500M, from 0:00 UTC.
+    #[serde(default = "default_npc_sell_max_coins_per_day")]
+    pub npc_sell_max_coins_per_day: u64,
+    /// How much more than the order the NPC has to pay, in percent of the order.
+    #[serde(default = "default_npc_sell_min_gap_percent")]
+    pub npc_sell_min_gap_percent: f64,
+    /// Most such orders at a time.
+    #[serde(default = "default_npc_sell_max_orders")]
+    pub npc_sell_max_orders: usize,
+    /// Least an order has to bring, after the price of the daily bazaar limit it
+    /// uses. The own picks have the same floor. Stage "one" ignores it.
+    #[serde(default = "default_npc_sell_least_profit")]
+    pub npc_sell_least_profit: u64,
+    /// Only these goods (product ids). Empty = all.
+    #[serde(default)]
+    pub npc_sell_only: Vec<String>,
+    /// Buy equal enchanted books instantly, combine them on the anvil and sell the
+    /// high one on the bazaar (src/book_combine.rs): "log" = only log what it would
+    /// buy, "probe" = also open the two pages and save them, without a click that
+    /// buys or combines, "one" = one real set, then only log, "on" = sets within the
+    /// limits below, "off" = nothing, the books of a set go to the sell offers. Back
+    /// on "log" or "probe" a set is only combined, no missing book is bought for it.
+    #[serde(default = "default_book_combine")]
+    pub book_combine: String,
+    /// Most coins the books of one set may cost.
+    #[serde(default = "default_book_max_set_coins")]
+    pub book_max_set_coins: u64,
+    /// Most sets at a time that are bought and not sold yet.
+    #[serde(default = "default_book_max_open_sets")]
+    pub book_max_open_sets: usize,
+    /// Most sets within 24 hours.
+    #[serde(default = "default_book_max_per_day")]
+    pub book_max_per_day: usize,
+    /// Only these lines: enchantment, level of the books to buy, level to sell.
+    /// Empty = all that are known to combine (`COMBINES`).
+    #[serde(default = "default_book_only")]
+    pub book_only: Vec<String>,
+    /// Lines on the anvil's "Combine Items" that the owner has read and allows. A
+    /// line the bot doesn't know stops the click: it might name a cost.
+    #[serde(default)]
+    pub book_anvil_lines: Vec<String>,
     /// How many buy orders of its own the bot puts up right before a rest break
     /// of 3 h or more and leaves open during it (src/bazaar_night.rs). 0 = off.
     #[serde(default)]
@@ -878,6 +990,37 @@ fn default_craft_max_job_coins() -> u64 {
 fn default_craft_max_per_day() -> u64 {
     8
 }
+fn default_npc_sell() -> String {
+    "off".to_string()
+}
+fn default_npc_sell_max_coins_per_day() -> u64 {
+    100_000_000
+}
+fn default_npc_sell_min_gap_percent() -> f64 {
+    2.5
+}
+fn default_npc_sell_max_orders() -> usize {
+    3
+}
+fn default_npc_sell_least_profit() -> u64 {
+    150_000
+}
+fn default_book_combine() -> String {
+    "off".to_string()
+}
+fn default_book_max_set_coins() -> u64 {
+    8_000_000
+}
+fn default_book_max_open_sets() -> usize {
+    2
+}
+fn default_book_max_per_day() -> usize {
+    6
+}
+/// The two lines with four books that people buy most (study of 2026-12-27).
+fn default_book_only() -> Vec<String> {
+    vec!["QUANTUM_3_5".to_string(), "BIG_BRAIN_3_5".to_string()]
+}
 fn frikadellen_default_bz_skip_items() -> Vec<String> {
     crate::bazaar_gates::default_skip_items()
 }
@@ -902,6 +1045,67 @@ fn default_max_items_in_inventory() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+/// What the owner's Coflnet blacklist blocks or only takes at a high margin
+/// (read 2026-12-26), goods that are hard to value (scroll weapons, Midas,
+/// Terminators, Divan armour) and two that can't be auctioned.
+fn default_finder_skip_items() -> Vec<String> {
+    [
+        "Skin",
+        "Rune",
+        "Dye",
+        "Travel Scroll",
+        "Clover Helmet",
+        "Edible Mace",
+        "Prospecting",
+        "Pooch Sword",
+        "Plasma Nucleus",
+        "Ender Dragon",
+        "Midas",
+        "Hyperion",
+        "Valkyrie",
+        "Scylla",
+        "Astraea",
+        "Terminator",
+        "Divan",
+        "Runeblade Talisman",
+        "Pocket Espresso Machine",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn default_finder_max_price() -> u64 {
+    20_000_000
+}
+
+fn default_own_flips_per_hour() -> u64 {
+    3
+}
+
+fn default_own_flips_max_waiting() -> u64 {
+    2
+}
+
+fn default_own_flips_max_open_coins() -> u64 {
+    200_000_000
+}
+
+fn default_own_flips_minutes_before_break() -> u64 {
+    60
+}
+
+fn default_own_flips_list_percent() -> f64 {
+    98.5
+}
+
+fn default_finder_day_stop_loss() -> u64 {
+    15_000_000
+}
+
+fn default_finder_stop_after_losses() -> u64 {
+    3
 }
 
 fn default_humanization_min_interval_minutes() -> u64 {
@@ -953,7 +1157,18 @@ impl Default for Config {
             finder_ws_url: None,
             finder_ws_token: None,
             finder_report_purse: false,
-            finder_auto_list: true,
+            finder_auto_list: false,
+            finder_buy_flips: false,
+            finder_skip_items: default_finder_skip_items(),
+            finder_max_price: default_finder_max_price(),
+            own_flips_per_hour: default_own_flips_per_hour(),
+            own_flips_max_waiting: default_own_flips_max_waiting(),
+            own_flips_max_open_coins: default_own_flips_max_open_coins(),
+            own_flips_minutes_before_break: default_own_flips_minutes_before_break(),
+            own_flips_list_percent: default_own_flips_list_percent(),
+            finder_day_stop_loss: default_finder_day_stop_loss(),
+            finder_stop_after_losses: default_finder_stop_after_losses(),
+            ah_hide_held_goods: false,
             // Auto-relist blocklist
             do_not_relist_ids: default_do_not_relist_ids(),
             do_not_relist_finders: default_do_not_relist_finders(),
@@ -1010,6 +1225,18 @@ impl Default for Config {
             craft_max_job_coins: default_craft_max_job_coins(),
             craft_max_per_day: default_craft_max_per_day(),
             craft_only: Vec::new(),
+            npc_sell: default_npc_sell(),
+            npc_sell_max_coins_per_day: default_npc_sell_max_coins_per_day(),
+            npc_sell_min_gap_percent: default_npc_sell_min_gap_percent(),
+            npc_sell_max_orders: default_npc_sell_max_orders(),
+            npc_sell_least_profit: default_npc_sell_least_profit(),
+            npc_sell_only: Vec::new(),
+            book_combine: default_book_combine(),
+            book_max_set_coins: default_book_max_set_coins(),
+            book_max_open_sets: default_book_max_open_sets(),
+            book_max_per_day: default_book_max_per_day(),
+            book_only: default_book_only(),
+            book_anvil_lines: Vec::new(),
             bazaar_night_orders: 0,
             bazaar_break_orders: 0,
             only_claim_own_auctions: false,
@@ -1308,6 +1535,28 @@ mod tests {
             "wss://sky.coflnet.com/modsocket"
         );
         assert!(Config::default().reset_regional_websocket_url().is_none());
+    }
+
+    #[test]
+    fn a_config_without_the_finder_limits_buys_no_own_flips() {
+        let config: Config = toml::from_str("finder_ws_url = \"ws://127.0.0.1:15101\"")
+            .expect("missing keys have defaults");
+        assert!(!config.finder_buy_flips);
+        assert!(!config.finder_auto_list);
+        assert!(config.finder_skip_items.iter().any(|item| item == "Skin"));
+        assert_eq!(config.finder_max_price, 20_000_000);
+        assert_eq!(config.own_flips_per_hour, 3);
+        assert_eq!(config.own_flips_max_waiting, 2);
+        assert_eq!(config.own_flips_max_open_coins, 200_000_000);
+        assert_eq!(config.own_flips_minutes_before_break, 60);
+        assert_eq!(config.own_flips_list_percent, 98.5);
+        assert_eq!(config.finder_day_stop_loss, 15_000_000);
+        assert_eq!(config.finder_stop_after_losses, 3);
+        assert!(!config.ah_hide_held_goods);
+        assert_eq!(
+            config.finder_skip_items,
+            Config::default().finder_skip_items
+        );
     }
 
     #[test]
@@ -1841,6 +2090,10 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.craft_mode, "off");
         assert_eq!((config.craft_max_job_coins, config.craft_max_per_day), (45_000_000, 8));
         assert!(config.craft_only.is_empty());
+        assert_eq!((config.book_combine.as_str(), config.book_max_set_coins), ("off", 8_000_000));
+        assert_eq!((config.book_max_open_sets, config.book_max_per_day), (2, 6));
+        assert_eq!(config.book_only, ["QUANTUM_3_5", "BIG_BRAIN_3_5"]);
+        assert!(config.book_anvil_lines.is_empty());
         let config: Config = toml::from_str(
             "bazaar_min_order_profit = 0\nbazaar_own_picks = \"off\"\nbazaar_night_orders = 4\n\
              bazaar_break_orders = 8\nbazaar_sell_reserved_slots = 0\nbazaar_flip_orders = \"probe\"",
@@ -1850,6 +2103,26 @@ proxy_credentials = "myuser:mypassword"
         assert_eq!(config.bazaar_own_picks, "off");
         assert_eq!(config.bazaar_flip_orders, "probe");
         assert_eq!((config.bazaar_night_orders, config.bazaar_break_orders), (4, 8));
+    }
+
+    #[test]
+    fn selling_to_the_npc_is_off_unless_asked_for() {
+        let numbers = |c: &Config| {
+            (c.npc_sell_max_coins_per_day, c.npc_sell_min_gap_percent, c.npc_sell_max_orders)
+        };
+        for config in [toml::from_str::<Config>("").unwrap(), Config::default()] {
+            assert_eq!((config.npc_sell.as_str(), config.npc_sell_only.len()), ("off", 0));
+            assert_eq!(numbers(&config), (100_000_000, 2.5, 3));
+            assert_eq!(config.npc_sell_least_profit, 150_000);
+        }
+        let config: Config = toml::from_str(
+            "npc_sell = \"one\"\nnpc_sell_max_coins_per_day = 5000000\nnpc_sell_min_gap_percent = 3\n\
+             npc_sell_max_orders = 1\nnpc_sell_least_profit = 50000\nnpc_sell_only = [\"HELIXIS\"]",
+        )
+        .unwrap();
+        assert_eq!((config.npc_sell.as_str(), config.npc_sell_only[0].as_str()), ("one", "HELIXIS"));
+        assert_eq!(numbers(&config), (5_000_000, 3.0, 1));
+        assert_eq!(config.npc_sell_least_profit, 50_000);
     }
 
     #[test]

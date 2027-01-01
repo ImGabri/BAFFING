@@ -359,7 +359,7 @@ pub(super) fn find_slot_by_name(
 }
 
 /// SkyBlock item uuid of a stack, if it has one.
-fn item_uuid_from_slot(item: &azalea_inventory::ItemStack) -> Option<String> {
+pub(super) fn item_uuid_from_slot(item: &azalea_inventory::ItemStack) -> Option<String> {
     use azalea_inventory::components::CustomData;
     let item_data = item.as_present()?;
     let custom_data = item_data.component_patch.get::<CustomData>()?;

@@ -6,7 +6,7 @@ use frikadellen_baf::{
     config::ConfigLoader,
     logging::{init_logger, print_mc_chat},
     state::CommandQueue,
-    types::Flip,
+    types::{Flip, COFLNET_PRICE},
     web::WebSharedState,
     websocket::CoflWebSocket,
 };
@@ -379,9 +379,9 @@ static CLAIM_WAITING: AtomicBool = AtomicBool::new(false);
 /// 20-30 s after the countdown; a listing's hold starts up to 9 s before).
 const AH_WINDOW_HOLD_MAX_SECS: u64 = 40;
 
-/// Auction House GUI work and recipe pages, which can wait until the AH flip
-/// window is over: buys can't interrupt it, and it needs several seconds of GUI
-/// time.
+/// Auction House GUI work, recipe pages and sales to the NPC, which can wait
+/// until the AH flip window is over: buys can't interrupt it, and it needs
+/// several seconds of GUI time.
 fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) -> bool {
     matches!(
         command_type,
@@ -390,6 +390,8 @@ fn holds_for_ah_flip_window(command_type: &frikadellen_baf::types::CommandType) 
             | frikadellen_baf::types::CommandType::ClaimPurchasedItem
             | frikadellen_baf::types::CommandType::CancelAuction { .. }
             | frikadellen_baf::types::CommandType::Supercraft { .. }
+            | frikadellen_baf::types::CommandType::NpcSell
+            | frikadellen_baf::types::CommandType::Books { .. }
     )
 }
 
@@ -425,6 +427,10 @@ fn gate_bazaar_buy(
         info!("[BzGate] Not buying {}: it is collected for later in orders of its own", name.trim());
         return None;
     }
+    if frikadellen_baf::npc_sell::holds(name, tag) {
+        info!("[BzGate] Not buying {}: it has an order for the NPC", name.trim());
+        return None;
+    }
     // The user's cap: at most `bazaar_max_inventory_stacks` (6) inventory
     // slots of bazaar items; at the cap, sell those before buying more.
     if let Some(stacks) = frikadellen_baf::bazaar_cleanup::at_stack_cap(inventory_json.as_deref()) {
@@ -457,7 +463,8 @@ fn gate_bazaar_buy(
         held_units: ledger::held_units(name).max(offered),
         avg_cost: ledger::avg_cost(name),
         no_exit: is_no_exit(name),
-        reserved: frikadellen_baf::craft_engine::reserved(name, tag),
+        reserved: frikadellen_baf::craft_engine::reserved(name, tag)
+            || frikadellen_baf::book_combine::reserved(name, tag),
     };
     let resolved_tag = tag.map(str::to_string).or_else(|| market::tag_for_name(name));
     let max_age = if rec.craft_max.is_some() { 120 } else { 300 };
@@ -525,6 +532,36 @@ fn bazaar_sells_need_room(bot: &frikadellen_baf::bot::BotClient) -> bool {
             .is_some()
 }
 
+/// What the bot is doing right now, for the limits on own flips.
+fn own_flip_scene(
+    bot: &frikadellen_baf::bot::BotClient,
+    ah_flips_on: &AtomicBool,
+    intake_paused: &AtomicBool,
+    max_auction_price: u64,
+) -> frikadellen_baf::own_flips::Scene {
+    use frikadellen_baf::{bazaar_cleanup, own_flips, stealth};
+    own_flips::Scene {
+        ah_flips_off: !ah_flips_on.load(Ordering::Relaxed),
+        on_break: intake_paused.load(Ordering::Relaxed)
+            || bazaar_cleanup::PRE_BREAK.load(Ordering::Relaxed),
+        break_at: Some(stealth::session_end_unix()).filter(|at| *at > 0),
+        short_pause: stealth::micro_pause_active(),
+        cleanup: bazaar_cleanup::is_active(),
+        login: bot.is_startup_in_progress()
+            || bot.state() == frikadellen_baf::types::BotState::Startup,
+        limbo: bot.in_limbo(),
+        // A full auction house is no reason: the goods wait for a place.
+        listing_blocked: bot.is_auction_slot_blocked(),
+        free_slots: if bot.is_inventory_full() {
+            0
+        } else {
+            usize::from(bot.empty_slot_count())
+        },
+        inventory: bot.get_cached_inventory_json(),
+        max_auction_price,
+    }
+}
+
 /// Commands that still run during a short in-session pause: AH buys (top
 /// priority, never delayed), plain chat and the island guard's return to the
 /// island. Bazaar, listing and claim GUI work waits until the pause is over.
@@ -573,37 +610,62 @@ type FlipTrackerMap = Arc<Mutex<HashMap<String, (Flip, u64, Instant, Instant)>>>
 
 /// Take the received flip that "You purchased `item_name` for `price`" is
 /// about. Flip names can end in Coflnet's markers ("§c.", "!", "-us"), which
-/// the chat line lacks; of several offers the one at that price, then the
-/// newest, wins.
+/// the chat line lacks, and lack an icon Hypixel puts in front of the name
+/// ("Candy Artifact", bought 12-27 as a "manual purchase" without a target and
+/// without the 5% loss limit): with the same price the letters are enough.
+/// Of several offers the one at that price wins, then a flip of our own finder
+/// if Hypixel took the coins for it (`own_paid`; else Coflnet's), then the newest.
 fn take_offer(
     offers: &mut HashMap<String, (Flip, Instant)>,
     item_name: &str,
     price: u64,
+    own_paid: impl Fn(&str) -> bool,
 ) -> Option<(Flip, Instant)> {
-    let wanted = frikadellen_baf::challenge::item_key(item_name);
+    use frikadellen_baf::{ah_ledger, challenge, own_flips};
+    let wanted = challenge::item_key(item_name);
+    let letters = ah_ledger::item_key(item_name);
+    let rank = |flip: &Flip| {
+        let same_price = flip.starting_bid == price;
+        let same_name = challenge::item_key(&flip.item_name) == wanted;
+        let same_letters = !letters.is_empty() && ah_ledger::item_key(&flip.item_name) == letters;
+        let source = match flip.uuid.as_deref() {
+            Some(uuid) if own_flips::is_own(flip) => 2 * u8::from(own_paid(uuid)),
+            _ => 1,
+        };
+        (same_name || (same_price && same_letters)).then_some((same_price, source, same_name))
+    };
     let key = offers
         .iter()
-        .filter(|(k, _)| frikadellen_baf::challenge::item_key(k) == wanted)
-        .max_by_key(|(_, (flip, at))| (flip.starting_bid == price, *at))
-        .map(|(k, _)| k.clone())?;
+        .filter_map(|(k, (flip, at))| Some((rank(flip)?, *at, k)))
+        .max()
+        .map(|(_, _, k)| k.clone())?;
     offers.remove(&key)
 }
 
 /// A name's entry in the flip tracker. Coflnet's listing names can carry
 /// markers the flip name lacks ("-us", "!", "."), so a direct key miss falls
-/// back to the marker-free key.
+/// back to the marker-free key, and then to the name without the icons of
+/// Hypixel's texture pack (private Unicode signs), which Coflnet leaves out.
 fn tracker_entry<'a>(
     tracked: &'a HashMap<String, (Flip, u64, Instant, Instant)>,
     item_name: &str,
 ) -> Option<&'a (Flip, u64, Instant, Instant)> {
     let key = frikadellen_baf::utils::remove_minecraft_colors(item_name).to_lowercase();
-    tracked.get(&key).or_else(|| {
-        let wanted = frikadellen_baf::challenge::item_key(item_name);
-        tracked
-            .iter()
-            .find(|(k, _)| frikadellen_baf::challenge::item_key(k) == wanted)
-            .map(|(_, e)| e)
-    })
+    let plain = |name: &str| {
+        let icon = |c: char| ('\u{e000}'..='\u{f8ff}').contains(&c);
+        frikadellen_baf::challenge::item_key(&name.replace(icon, ""))
+    };
+    let find = |same: &dyn Fn(&str) -> bool| tracked.iter().find(|(k, _)| same(k)).map(|(_, e)| e);
+    tracked
+        .get(&key)
+        .or_else(|| {
+            let wanted = frikadellen_baf::challenge::item_key(item_name);
+            find(&|k| frikadellen_baf::challenge::item_key(k) == wanted)
+        })
+        .or_else(|| {
+            let wanted = plain(item_name);
+            find(&|k| plain(k) == wanted)
+        })
 }
 
 /// What the bot paid for ONE `item_name` and the flip's target, for a price
@@ -701,20 +763,13 @@ fn is_challenge_correction(f: &Flip, uuid: &str) -> bool {
 
 /// The bought flip a COFL listing of `item_name` comes from, as (auction uuid,
 /// when the flip arrived, buy price). `None` when it is not tracked or was
-/// not bought. Coflnet's listing names can carry markers the flip name lacks
-/// ("-us", "!", "."), so a direct key miss falls back to the marker-free key.
+/// not bought.
 fn tracked_bought_flip(
     tracker: &FlipTrackerMap,
     item_name: &str,
 ) -> Option<(Option<String>, Instant, u64)> {
-    let key = frikadellen_baf::utils::remove_minecraft_colors(item_name).to_lowercase();
     let t = tracker.lock().ok()?;
-    let entry = t.get(&key).or_else(|| {
-        let wanted = frikadellen_baf::challenge::item_key(item_name);
-        t.iter()
-            .find(|(k, _)| frikadellen_baf::challenge::item_key(k) == wanted)
-            .map(|(_, e)| e)
-    })?;
+    let entry = tracker_entry(&t, item_name)?;
     (entry.1 > 0).then(|| (entry.0.uuid.clone(), entry.3, entry.1))
 }
 
@@ -744,24 +799,23 @@ fn tracked_buy_facts(tracker: &FlipTrackerMap, item_name: &str) -> Option<(u64, 
     Some((*buy, purchased_at.elapsed().as_secs(), profit))
 }
 
-/// Mineflayer slot (9–44) of the single item named `item_name` in the
-/// cached inventory JSON.
-fn inventory_slot_of(inventory_json: &str, item_name: &str) -> Option<u64> {
-    let inv: serde_json::Value = serde_json::from_str(inventory_json).ok()?;
-    let wanted = frikadellen_baf::challenge::item_key(item_name);
-    inv.get("slots")?
-        .as_array()?
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| (9..=44).contains(i))
-        .find(|(_, it)| {
-            it.get("count").and_then(|c| c.as_u64()).unwrap_or(1) == 1
-                && it
-                    .get("displayName")
-                    .and_then(|n| n.as_str())
-                    .is_some_and(|n| frikadellen_baf::challenge::item_key(n) == wanted)
-        })
-        .map(|(i, _)| i as u64)
+/// Mineflayer slot (9–44) of a flip waiting for a place, None when none is to be
+/// made for it, as that costs another good its place and a listing fee: it is gone,
+/// its name is (also) that of a stack, whose price it may be, or the listing would be
+/// refused in the end.
+fn waiting_slot(
+    inventory_json: &str,
+    flip: &frikadellen_baf::ah_slot_swap::WaitingListing,
+) -> Option<u64> {
+    use frikadellen_baf::{ah_ledger, challenge, listing_guard};
+    let wanted = challenge::item_key(&flip.item_name);
+    let mut held = listing_guard::held_items(inventory_json);
+    held.retain(|h| h.name.as_deref().is_some_and(|n| challenge::item_key(n) == wanted));
+    let first = held.first()?;
+    let worth = ah_ledger::worth(first.name.as_deref()?, 1);
+    let fits = held.iter().all(|h| h.count == 1)
+        && listing_guard::too_dear(flip.starting_bid, worth).is_none();
+    fits.then_some(first.slot as u64)
 }
 
 /// The price to list an item at. Coflnet prices a listing from the flips it
@@ -1190,7 +1244,9 @@ async fn main() -> Result<()> {
         &config.bazaar_never_sell_items,
     );
     frikadellen_baf::craft_engine::configure(&config);
+    frikadellen_baf::book_combine::configure(&config);
     frikadellen_baf::bazaar_flip::configure(&config.bazaar_flip_orders);
+    frikadellen_baf::npc_sell::configure(&config);
     {
         // Live bazaar prices/volumes for the buy gates and sell floors
         // (refreshes once a minute, never during the AH flip window).
@@ -1240,7 +1296,8 @@ async fn main() -> Result<()> {
         &ingame_name,
     )));
 
-    // Flips received but not (yet) bought, by the same key: (flip, received at).
+    // Flips received but not (yet) bought, by auction: (flip, received at). By
+    // name one of our own finder would replace Coflnet's of the same second.
     // ItemPurchased moves the bought one into the tracker.
     let flip_offers: Arc<Mutex<HashMap<String, (Flip, Instant)>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -1347,7 +1404,7 @@ async fn main() -> Result<()> {
     let finder_status: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
 
-    let mut ws_rx = {
+    let (mut ws_rx, claim_flip) = {
         use frikadellen_baf::websocket::CoflEvent;
 
         // Bounded FIFO of recently-seen flip UUIDs shared by all forwarders.
@@ -1391,7 +1448,13 @@ async fn main() -> Result<()> {
                             if is_challenge_correction(f, u) {
                                 continue;
                             }
-                            if flip_already_seen(&seen, u) {
+                            // A flip of our own finder claims its UUID only once
+                            // it is taken (own_flips::take), and gives it back if
+                            // it was not opened or its view was refused.
+                            if !frikadellen_baf::own_flips::is_own(f)
+                                && flip_already_seen(&seen, u)
+                                && !frikadellen_baf::own_flips::given_back(u)
+                            {
                                 debug!("[Multisocket] Duplicate flip {} (primary) — dropped", u);
                                 continue;
                             }
@@ -1408,14 +1471,13 @@ async fn main() -> Result<()> {
         // modsockets (no "coflnet"/"/modsocket" in the URL) are treated as
         // baf-flip-finder feeds — so the private finder can simply be added to
         // `multisocket_urls` next to COFL (e.g. "ws://127.0.0.1:15101").
-        let mut finder_feed_urls: Vec<String> = Vec::new();
+        let finder_feed_urls = frikadellen_baf::own_flips::feeds(&config);
         for url in config.multisocket_urls.clone() {
             let url_trim = url.trim().to_string();
             if url_trim.is_empty() || url_trim == config.websocket_url {
                 continue;
             }
-            if !url_trim.contains("coflnet") && !url_trim.contains("/modsocket") {
-                finder_feed_urls.push(url_trim);
+            if frikadellen_baf::own_flips::is_feed(&url_trim) {
                 continue;
             }
             match CoflWebSocket::connect(
@@ -1439,7 +1501,9 @@ async fn main() -> Result<()> {
                                         if is_challenge_correction(f, u) {
                                             continue;
                                         }
-                                        if flip_already_seen(&seen, u) {
+                                        if flip_already_seen(&seen, u)
+                                            && !frikadellen_baf::own_flips::given_back(u)
+                                        {
                                             debug!(
                                                 "[Multisocket] Duplicate flip {} ({}) — dropped",
                                                 u, url_log
@@ -1481,22 +1545,14 @@ async fn main() -> Result<()> {
         // ── baf-flip-finder feeds ────────────────────────────────────────
         // Our own finder pushes flips over a plain websocket the instant it
         // finds them. They enter the same pipeline as COFL flips (identical
-        // Flip struct, same UUID dedupe — whichever source is first wins),
-        // so purchasing, tracking, target-based listing and webhooks all
-        // work unchanged. Auto-reconnects with backoff. Sources: non-COFL
+        // Flip struct), so purchasing, tracking and webhooks work unchanged,
+        // but only inside the limits of src/own_flips.rs. The UUID dedupe
+        // happens there too: a flip that is refused must not hide COFL's copy
+        // of the same auction. Auto-reconnects with backoff. Sources: non-COFL
         // `multisocket_urls` entries and/or the explicit `finder_ws_url`.
-        if let Some(u) = config
-            .finder_ws_url
-            .clone()
-            .filter(|u| !u.trim().is_empty())
-        {
-            if !finder_feed_urls.contains(&u) {
-                finder_feed_urls.push(u);
-            }
-        }
+        // Without an address nothing is connected.
         for finder_url in finder_feed_urls {
             let agg_tx = agg_tx.clone();
-            let seen = seen.clone();
             let token = config.finder_ws_token.clone().unwrap_or_default();
             let finder_status = finder_status.clone();
             let report_purse = config.finder_report_purse;
@@ -1547,11 +1603,6 @@ async fn main() -> Result<()> {
                                         }
                                         let Some(f) = v.get("flip") else { continue };
                                         let uuid = f.get("uuid").and_then(|u| u.as_str()).map(String::from);
-                                        let Some(u) = uuid.as_deref() else { continue };
-                                        if flip_already_seen(&seen, u) {
-                                            debug!("[FinderWS] Duplicate flip {} — dropped (COFL was first)", u);
-                                            continue;
-                                        }
                                         let flip = frikadellen_baf::types::Flip {
                                             item_name: f.get("itemName").and_then(|x| x.as_str()).unwrap_or("?").to_string(),
                                             starting_bid: f.get("price").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -1563,9 +1614,6 @@ async fn main() -> Result<()> {
                                             list_at: f.get("listAt").and_then(|x| x.as_u64()),
                                             received_at: Some(received_at),
                                         };
-                                        if flip.starting_bid == 0 || flip.target == 0 {
-                                            continue;
-                                        }
                                         info!(
                                             "[FinderWS] Flip: {} for {} (target {}, conf {})",
                                             flip.item_name,
@@ -1591,7 +1639,15 @@ async fn main() -> Result<()> {
             });
         }
 
-        agg_rx
+        // For own flips: false when a flip of this auction came before. With
+        // `keep` it counts as seen from now on; the dry run only looks.
+        (agg_rx, move |uuid: &str, keep: bool| {
+            if keep {
+                !flip_already_seen(&seen, uuid)
+            } else {
+                seen.lock().is_ok_and(|g| !g.0.contains(uuid))
+            }
+        })
     };
 
     // When multi-account is enabled, request the COFL licenses list at startup
@@ -1641,6 +1697,7 @@ async fn main() -> Result<()> {
     // on later has something to work with straight away.
     frikadellen_baf::auction_ownership::load_own_listings();
     frikadellen_baf::auction_ownership::set_enabled(config.only_claim_own_auctions);
+    frikadellen_baf::own_flips::configure(&config);
 
     // Account-status reporter for the finder feeds. Every 5s it snapshots the
     // live purse, coins locked in active listings, free inventory slots and
@@ -2316,6 +2373,7 @@ async fn main() -> Result<()> {
 
                     // The answer to a recipe page that is locked.
                     frikadellen_baf::craft_engine::observe_chat_line(&clean);
+                    frikadellen_baf::book_combine::observe_chat_line(&clean);
 
                     // Bazaar ledger: exact cost basis and realised profit from
                     // Hypixel's claim / instasell lines. Runs before the
@@ -2329,11 +2387,24 @@ async fn main() -> Result<()> {
                             || bot_client_clone.get_purse(),
                         );
                         frikadellen_baf::craft_engine::note_ledger_event(&ev);
+                        frikadellen_baf::book_combine::note_ledger_event(&ev);
+                        frikadellen_baf::npc_sell::note_ledger_event(&ev);
+                    }
+                    // Goods the NPC bought: the client has seen the line already.
+                    for sale in frikadellen_baf::npc_sell::take_booked() {
+                        // Keep the local pool in step, as for a sell offer.
+                        let _ = bazaar_tracker_events.take_buy_cost(&sale.item, sale.count);
+                        report_npc_sale(
+                            &sale,
+                            &profit_tracker_events,
+                            config_for_events.active_bazaar_webhook_url().is_some(),
+                        );
                     }
 
                     // AH ledger: realised profit when a sale is collected.
                     if let Some(sale) = frikadellen_baf::ah_ledger::observe_chat_line(&clean) {
                         report_ah_collect(&sale, &profit_tracker_events, &chat_tx_events);
+                        frikadellen_baf::own_flips::note_sold(&sale);
                         frikadellen_baf::craft_engine::note_auction_sale(&sale);
                     }
 
@@ -2354,7 +2425,7 @@ async fn main() -> Result<()> {
                                 ) {
                                     return;
                                 }
-                                let Some(inv_json) = bot.get_cached_inventory_json() else {
+                                let Some(inv_json) = bot.inventory_json_for_coflnet() else {
                                     return;
                                 };
                                 let upload_msg = serde_json::json!({
@@ -2994,7 +3065,12 @@ async fn main() -> Result<()> {
                         let key = frikadellen_baf::utils::remove_minecraft_colors(&item_name)
                             .to_lowercase();
                         let offer = match flip_offers_events.lock() {
-                            Ok(mut offers) => take_offer(&mut offers, &item_name, price),
+                            Ok(mut offers) => take_offer(
+                                &mut offers,
+                                &item_name,
+                                price,
+                                frikadellen_baf::own_flips::paid,
+                            ),
                             Err(_) => None,
                         };
                         match flip_tracker_events.lock() {
@@ -3049,8 +3125,12 @@ async fn main() -> Result<()> {
                     // logic). Only acts if the item is STILL in inventory after the
                     // grace window; `opt_list_at` presence is just the "finder
                     // listing enabled" signal (ws-config listingRecommendations).
+                    // Finder-only mode with `finder_auto_list`: next to COFL the
+                    // bot's usual pricing lists it.
                     if opt_finder.as_deref() == Some("BAF_FINDER")
                         && opt_list_at.filter(|&v| v > 0).is_some()
+                        && config_for_events.finder_auto_list
+                        && ws_client_for_events.is_finder()
                     {
                         const COFL_LISTING_GRACE_SECS: u64 = 150;
                         let bc = bot_client_clone.clone();
@@ -3125,6 +3205,7 @@ async fn main() -> Result<()> {
                     // Keep the buy price for the realised profit, booked when the
                     // sale is collected. Nothing is added to the total here.
                     frikadellen_baf::ah_ledger::record_buy(&item_name, price, opt_target);
+                    frikadellen_baf::own_flips::note_bought(&item_name, price);
                     // Print colorful purchase announcement (item rarity shown via color code)
                     let profit_str = opt_profit
                         .map(|p| {
@@ -3431,7 +3512,7 @@ async fn main() -> Result<()> {
                             // Small delay to let the claim complete first.
                             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                             // Upload fresh inventory then request sellinventory.
-                            if let Some(inv_json) = bot_si.get_cached_inventory_json() {
+                            if let Some(inv_json) = bot_si.inventory_json_for_coflnet() {
                                 let upload_msg = serde_json::json!({
                                     "type": "uploadInventory",
                                     "data": inv_json
@@ -3505,6 +3586,7 @@ async fn main() -> Result<()> {
                     item_name,
                     starting_bid,
                     duration_hours,
+                    count,
                 } => {
                     backend_handle_events.report_event(
                         "list",
@@ -3516,7 +3598,8 @@ async fn main() -> Result<()> {
                         false,
                     );
                     // Listing fee, relists included.
-                    frikadellen_baf::ah_ledger::record_listing(&item_name, starting_bid);
+                    frikadellen_baf::ah_ledger::record_listing(&item_name, starting_bid, count);
+                    frikadellen_baf::own_flips::note_listed(starting_bid);
                     frikadellen_baf::craft_engine::note_listed(&item_name, starting_bid);
                     // Reset the idle-inventory timer so the 30-minute failsafe doesn't fire
                     // while items are being actively listed.
@@ -3598,6 +3681,34 @@ async fn main() -> Result<()> {
                         let baf_msg = format!(
                             "§f[§4BAF§f]: §eWon't list §f{}§e — slot holds {}x but the price is for {}x.",
                             item_name, count, priced_count
+                        );
+                        print_mc_chat(&baf_msg);
+                        let _ = chat_tx_events.send(baf_msg);
+                    }
+                }
+                frikadellen_baf::bot::BotEvent::AuctionRefusedPrice {
+                    item_name,
+                    price,
+                    count,
+                    reason,
+                } => {
+                    // Coflnet asks again every 20 s: one warning per good and while.
+                    let now = std::time::Instant::now();
+                    let due = !last_stacked_warn
+                        .get(&item_name)
+                        .is_some_and(|t| now.duration_since(*t) < STACKED_WARN_COOLDOWN);
+                    if due {
+                        last_stacked_warn.insert(item_name.clone(), now);
+                        warn!(
+                            "[Auction] NOT LISTING {}x \"{}\" at {}: {}. It stays in the inventory",
+                            count, item_name, price, reason
+                        );
+                        let baf_msg = format!(
+                            "§f[§4BAF§f]: §cWon't list §f{}x {}§c at {}: {}. It stays in the inventory.",
+                            count,
+                            item_name,
+                            format_coins(price as i64),
+                            reason
                         );
                         print_mc_chat(&baf_msg);
                         let _ = chat_tx_events.send(baf_msg);
@@ -4134,6 +4245,36 @@ async fn main() -> Result<()> {
             },
         );
     }
+    // Goods bought for the NPC (src/npc_sell.rs); the own picks ask it for orders.
+    {
+        let (purse, inventory, slots) = (bot_client.clone(), bot_client.clone(), bot_client.clone());
+        let (limit, paused) = (bot_client.clone(), bazaar_flips_paused.clone());
+        let place = bot_client.clone();
+        frikadellen_baf::npc_sell::start(frikadellen_baf::npc_sell::Context {
+            queue: command_queue.clone(),
+            tracker: bazaar_tracker.clone(),
+            purse: Box::new(move || purse.get_purse()),
+            inventory: Box::new(move || inventory.get_cached_inventory_json()),
+            empty_slots: Box::new(move || u64::from(slots.empty_slot_count())),
+            on_skyblock: Box::new(move || !place.in_limbo() && !place.is_startup_in_progress()),
+            in_ah_window: Box::new(move || {
+                paused.load(Ordering::Relaxed) || frikadellen_baf::stealth::ah_flip_likely_now()
+            }),
+            at_limit: Box::new(move || limit.is_bazaar_at_limit() || limit.is_bazaar_daily_limit()),
+        });
+    }
+    // What the own finder's flips brought is listed by the bot itself. Without
+    // such a buy this only waits.
+    tokio::spawn({
+        let (bot, on) = (bot_client.clone(), enable_ah_flips.clone());
+        let (paused, cap) = (flip_intake_paused.clone(), config.max_auction_price);
+        frikadellen_baf::own_flips::list_what_was_bought(
+            bot_client.clone(),
+            command_queue.clone(),
+            config.clone(),
+            move || own_flip_scene(&bot, &on, &paused, cap),
+        )
+    });
     // The craft engine (src/craft_engine.rs) buys its parts through the same
     // channel. It runs with `craft_mode` "off" too, to finish what was begun.
     frikadellen_baf::craft_engine::start(
@@ -4143,6 +4284,14 @@ async fn main() -> Result<()> {
         command_queue.clone(),
         bazaar_tracker.clone(),
         bz_replay_tx.clone(),
+    );
+    // The same for enchanted books that are combined (src/book_combine.rs).
+    frikadellen_baf::book_combine::start(
+        ingame_name.clone(),
+        config.stealth_enabled,
+        bot_client.clone(),
+        command_queue.clone(),
+        bazaar_tracker.clone(),
     );
     {
         let paused = bazaar_flips_paused.clone();
@@ -4208,6 +4357,21 @@ async fn main() -> Result<()> {
                     // or not, before any gating. COFL flips never go there.
                     if flip.finder.as_deref() == Some("BAF_FINDER") {
                         frikadellen_baf::webhook::note_found_flip(&flip);
+                    }
+
+                    // Our own finder's flips have to pass the bot's own limits:
+                    // COFL's blacklist and settings never saw them. Asked before
+                    // the gates below, so every one of them leaves a log line.
+                    if frikadellen_baf::own_flips::is_own(&flip) {
+                        let scene = own_flip_scene(
+                            &bot_client_for_ws,
+                            &enable_ah_flips_ws,
+                            &flip_intake_paused_ws,
+                            max_auction_price,
+                        );
+                        if !frikadellen_baf::own_flips::take(&flip, &scene, &claim_flip) {
+                            continue;
+                        }
                     }
 
                     // Skip if AH flips are disabled. This gate used to `continue`
@@ -4352,8 +4516,8 @@ async fn main() -> Result<()> {
                     // tracker. An offer that isn't bought must not replace the
                     // buy price of a held item with the same name (55 of 87 did).
                     {
-                        let key = frikadellen_baf::utils::remove_minecraft_colors(&flip.item_name)
-                            .to_lowercase();
+                        let name = || flip.item_name.clone();
+                        let key = flip.uuid.clone().unwrap_or_else(name);
                         if let Ok(mut offers) = flip_offers_ws.lock() {
                             offers.retain(|_, (_, at)| at.elapsed() < FLIP_OFFER_KEEP);
                             offers.insert(key, (flip, received_at));
@@ -5086,7 +5250,7 @@ async fn main() -> Result<()> {
                                 // For sellinventory: upload the current inventory first so COFL
                                 // has fresh data before processing the sell command.
                                 if is_sellinventory {
-                                    if let Some(inv_json) = inv_client.get_cached_inventory_json() {
+                                    if let Some(inv_json) = inv_client.inventory_json_for_coflnet() {
                                         info!("[Inventory] sellinventory: uploading inventory first ({} bytes)", inv_json.len());
                                         let upload_msg = serde_json::json!({
                                             "type": "uploadInventory",
@@ -5140,7 +5304,7 @@ async fn main() -> Result<()> {
                     // Hypixel and COFL are separate entities; inventory upload never needs to
                     // wait for a Hypixel command slot, so we do the same here.
                     info!("COFL requested getInventory — sending cached inventory");
-                    if let Some(inv_json) = bot_client_for_ws.get_cached_inventory_json() {
+                    if let Some(inv_json) = bot_client_for_ws.inventory_json_for_coflnet() {
                         let payload_bytes = inv_json.len();
                         debug!(
                             "[Inventory] Uploading to COFL: payload {} bytes",
@@ -5249,6 +5413,9 @@ async fn main() -> Result<()> {
                                         info!("[createAuction] {} is our own craft: the craft engine lists it", item_name);
                                         continue;
                                     }
+                                    if frikadellen_baf::book_combine::keeps_from_auction(&item_name, item_id.as_deref()) {
+                                        continue;
+                                    }
 
                                     // The item itself, wherever it lies now: tag and
                                     // rarity are read from there, never from another
@@ -5259,16 +5426,26 @@ async fn main() -> Result<()> {
                                         .as_deref()
                                         .map(frikadellen_baf::listing_guard::held_items)
                                         .unwrap_or_default();
-                                    let (own_slot, single) =
+                                    let (own_slot, pieces) =
                                         match frikadellen_baf::listing_guard::resolve_listing(
                                             &held,
                                             &item_name,
                                             item_slot,
                                             item_id.as_deref(),
                                         ) {
-                                            Some(h) => (Some(h.slot as u64), h.count == 1),
-                                            None => (None, false),
+                                            Some(h) => {
+                                                (Some(h.slot as u64), h.count.max(1) as u32)
+                                            }
+                                            None => (None, 0),
                                         };
+                                    let single = pieces == 1;
+                                    if frikadellen_baf::own_flips::lists_itself(
+                                        inventory_json.as_deref(),
+                                        own_slot,
+                                    ) {
+                                        info!("[createAuction] {} is a flip of our own finder: the bot lists it at the finder's price", item_name);
+                                        continue;
+                                    }
                                     // Bought to be sold at a better time (ah_hold.json).
                                     // Coflnet asks again about every 20 s.
                                     let own_tag = own_slot.zip(inventory_json.as_deref()).and_then(
@@ -5286,10 +5463,11 @@ async fn main() -> Result<()> {
                                         );
                                         continue;
                                     }
-                                    // (buy price, target) for the price floors: only for
-                                    // a single item, Coflnet's price is per item. Of a
-                                    // crafted one the ledger knows cost and paid listing
-                                    // fees; the tracker only knows a flip's price.
+                                    // (buy price, target) for the price floors of a
+                                    // single item; a stack's price and floor are settled
+                                    // when it is listed (COFLNET_PRICE). Of a crafted one
+                                    // the ledger knows cost and paid listing fees; the
+                                    // tracker only knows a flip's price.
                                     let crafted = single
                                         .then(|| frikadellen_baf::ah_ledger::crafted_cost(&item_name))
                                         .flatten();
@@ -5439,8 +5617,7 @@ async fn main() -> Result<()> {
                                                     duration_hours: hours_at(list_price),
                                                     item_slot,
                                                     item_id,
-                                                    // COFL createAuction prices ONE item
-                                                    priced_count: 1,
+                                                    priced_count: COFLNET_PRICE,
                                                 },
                                                 CommandPriority::High,
                                                 false,
@@ -5525,21 +5702,33 @@ async fn main() -> Result<()> {
                                         let tracker = flip_tracker_ws.clone();
                                         tokio::spawn(async move {
                                             let mut list_price = price;
-                                            if let Some((lbin, age)) =
+                                            let mut priced_count = COFLNET_PRICE;
+                                            // The lowest BIN is for one piece, this price and
+                                            // the floor are for all of them.
+                                            let floor = buy_price
+                                                .or_else(|| {
+                                                    frikadellen_baf::ah_ledger::stack_cost(&item_name, pieces)
+                                                        .filter(|_| !single)
+                                                })
+                                                .map_or(0, frikadellen_baf::new_item_pricing::break_even_price);
+                                            let by_lbin =
                                                 frikadellen_baf::new_item_pricing::new_item_lbin(
                                                     &tag, &ign, max_age,
                                                 )
                                                 .await
-                                            {
-                                                let floor = buy_price
-                                                    .map(frikadellen_baf::new_item_pricing::break_even_price)
-                                                    .unwrap_or(0);
-                                                list_price = frikadellen_baf::new_item_pricing::undercut_price(
-                                                    lbin, undercut, floor,
-                                                );
+                                                .and_then(|(lbin, age)| {
+                                                    let worth = frikadellen_baf::ah_ledger::worth(&item_name, pieces);
+                                                    frikadellen_baf::new_item_pricing::new_item_price(
+                                                        lbin, undercut, pieces, floor, worth,
+                                                    )
+                                                    .map(|all| (all, lbin, age))
+                                                });
+                                            if let Some((all, lbin, age)) = by_lbin {
+                                                list_price = all;
+                                                priced_count = pieces;
                                                 info!(
-                                                    "[createAuction] New item {} ({} days old): listing at {} ({}% under lowest BIN {}, floor {}) instead of Coflnet's {}",
-                                                    item_name, age, list_price, undercut, lbin, floor, price
+                                                    "[createAuction] New item {} ({} days old): listing at {} ({}% under lowest BIN {}, floor {}) instead of Coflnet's {} ({} pcs)",
+                                                    item_name, age, list_price, undercut, lbin, floor, price, pieces
                                                 );
                                             } else {
                                                 if let Some((ctag, rarity)) = &comparable {
@@ -5582,7 +5771,7 @@ async fn main() -> Result<()> {
                                                 duration_hours: hours_at(list_price),
                                                 item_slot,
                                                 item_id,
-                                                priced_count: 1,
+                                                priced_count,
                                             };
                                             queue.enqueue(cmd, CommandPriority::High, false);
                                         });
@@ -5660,8 +5849,7 @@ async fn main() -> Result<()> {
                                                     duration_hours: hours_at(starting_bid),
                                                     item_slot,
                                                     item_id,
-                                                    // COFL createAuction prices ONE item
-                                                    priced_count: 1,
+                                                    priced_count: COFLNET_PRICE,
                                                 },
                                                 CommandPriority::High,
                                                 false,
@@ -5677,8 +5865,7 @@ async fn main() -> Result<()> {
                                                 duration_hours: hours_at(starting_bid),
                                                 item_slot,
                                                 item_id,
-                                                // COFL createAuction prices ONE item
-                                                priced_count: 1,
+                                                priced_count: COFLNET_PRICE,
                                             },
                                             CommandPriority::High,
                                             false,
@@ -5966,6 +6153,10 @@ async fn main() -> Result<()> {
                                 continue;
                             }
                             let clean = frikadellen_baf::utils::remove_minecraft_colors(&name);
+                            let list_at = frikadellen_baf::own_flips::listing_price(
+                                list_at,
+                                frikadellen_baf::ah_ledger::highest_open_cost(&clean),
+                            );
                             queue_clone.enqueue(
                                 frikadellen_baf::types::CommandType::SellToAuction {
                                     item_name: clean,
@@ -6009,6 +6200,8 @@ async fn main() -> Result<()> {
     let bazaar_flips_paused_proc = bazaar_flips_paused.clone();
     let bazaar_tracker_proc = bazaar_tracker.clone();
     let macro_paused_proc = macro_paused.clone();
+    let enable_ah_flips_proc = enable_ah_flips.clone();
+    let flip_intake_paused_proc = flip_intake_paused.clone();
     let command_delay_ms = config.command_delay_ms;
     let auction_listing_delay_ms = config.auction_listing_delay_ms;
     let chat_tx_proc = chat_tx.clone();
@@ -6125,6 +6318,29 @@ async fn main() -> Result<()> {
             if let Some(cmd) = command_queue_processor.start_current() {
                 debug!("Processing command: {:?}", cmd.command_type);
 
+                // A flip of our own finder: a break or pause may have begun while
+                // it waited. Once `own_flip` is dropped it can't be opened or
+                // bought any more (own_flips::Watch).
+                let mut own_flip = None;
+                if let frikadellen_baf::types::CommandType::PurchaseAuction { flip } =
+                    &cmd.command_type
+                {
+                    if frikadellen_baf::own_flips::is_own(flip) {
+                        let scene = own_flip_scene(
+                            &bot_client_clone,
+                            &enable_ah_flips_proc,
+                            &flip_intake_paused_proc,
+                            max_auction_price,
+                        );
+                        own_flip = frikadellen_baf::own_flips::start(flip, &scene);
+                        if own_flip.is_none() {
+                            command_queue_processor.complete_current();
+                            rest_unless_critical(&command_queue_processor, 50).await;
+                            continue;
+                        }
+                    }
+                }
+
                 // In Limbo (and the lobby after it) no SkyBlock command works:
                 // only the way back goes out. Coflnet and the periodic checks
                 // ask again for what is dropped here.
@@ -6227,6 +6443,8 @@ async fn main() -> Result<()> {
                     cmd.command_type,
                     frikadellen_baf::types::CommandType::SellToAuction { .. }
                         | frikadellen_baf::types::CommandType::Supercraft { .. }
+                        | frikadellen_baf::types::CommandType::NpcSell
+                        | frikadellen_baf::types::CommandType::Books { .. }
                 );
                 let ah_window = || {
                     bazaar_flips_paused_proc.load(Ordering::Relaxed)
@@ -6347,6 +6565,7 @@ async fn main() -> Result<()> {
                             | frikadellen_baf::types::CommandType::ManageOrders { .. }
                             | frikadellen_baf::types::CommandType::ClaimSoldItem
                             | frikadellen_baf::types::CommandType::SellInventoryBz
+                            | frikadellen_baf::types::CommandType::NpcSell
                             | frikadellen_baf::types::CommandType::CancelAuction { .. }
                             // Adds nothing to the inventory: see the flip handler.
                             | frikadellen_baf::types::CommandType::PurchaseAuction { .. }
@@ -6371,7 +6590,7 @@ async fn main() -> Result<()> {
                             let inv_client = bot_client_proc_inv.clone();
                             tokio::spawn(async move {
                                 // Upload inventory first
-                                if let Some(inv_json) = inv_client.get_cached_inventory_json() {
+                                if let Some(inv_json) = inv_client.inventory_json_for_coflnet() {
                                     let upload_msg = serde_json::json!({
                                         "type": "uploadInventory",
                                         "data": inv_json
@@ -6488,6 +6707,19 @@ async fn main() -> Result<()> {
                     }
                 }
 
+                // No listing may take a book that is kept for the bazaar, whoever
+                // asked for it.
+                if let frikadellen_baf::types::CommandType::SellToAuction {
+                    item_name, item_id, ..
+                } = &cmd.command_type
+                {
+                    if frikadellen_baf::book_combine::keeps_from_auction(item_name, item_id.as_deref()) {
+                        command_queue_processor.complete_current();
+                        rest_unless_critical(&command_queue_processor, 50).await;
+                        continue;
+                    }
+                }
+
                 // Skip SellToAuction when the auction slot is blocked (stuck item).
                 // A ClaimSold / ManageOrders cycle will clear the flag.
                 if matches!(
@@ -6588,6 +6820,10 @@ async fn main() -> Result<()> {
                     frikadellen_baf::types::CommandType::SellToAuction { .. } => 15,
                     // It ends by itself after 15 s at the latest.
                     frikadellen_baf::types::CommandType::Supercraft { .. } => 20,
+                    // After 25 s at the latest: `npc_visit`.
+                    frikadellen_baf::types::CommandType::NpcSell => 30,
+                    // Up to eight purchases one after the other.
+                    frikadellen_baf::types::CommandType::Books { .. } => 60,
                     frikadellen_baf::types::CommandType::PurchaseAuction { ref flip } => {
                         purchase_timeout_secs(flip.purchase_at_ms, now_ms())
                     }
@@ -6648,10 +6884,13 @@ async fn main() -> Result<()> {
                             never_busy_settle,
                             executed_since,
                         );
+                    // An own flip is not given up before the bot task had its
+                    // turn: it would be lost for a stall of 250 ms.
                     let finished = idle
                         && (seen_busy
                             || done_early
-                            || sent_at.elapsed() >= Duration::from_millis(250));
+                            || sent_at.elapsed() >= Duration::from_millis(250))
+                        && (own_flip.is_none() || executed_since.is_some());
                     if finished || std::time::Instant::now() >= deadline {
                         break;
                     }
@@ -6737,6 +6976,7 @@ async fn main() -> Result<()> {
                     );
                     bot_client_clone.set_state(BotState::Idle);
                 }
+                drop(own_flip);
 
                 command_queue_processor.complete_current();
 
@@ -7385,7 +7625,7 @@ async fn main() -> Result<()> {
                 // The most profitable fresh flip waiting in the inventory.
                 let mut best: Option<(swap::WaitingListing, u64, i64)> = None;
                 for w in swap::waiting() {
-                    let Some(slot) = inventory_slot_of(&inv, &w.item_name) else {
+                    let Some(slot) = waiting_slot(&inv, &w) else {
                         swap::forget_waiting(&w.item_name);
                         continue;
                     };
@@ -7558,7 +7798,7 @@ async fn main() -> Result<()> {
                 tokio::spawn(async move {
                     // Small delay to let the claim commands start first.
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    if let Some(inv_json) = bot_inv.get_cached_inventory_json() {
+                    if let Some(inv_json) = bot_inv.inventory_json_for_coflnet() {
                         let upload_msg = serde_json::json!({
                             "type": "uploadInventory",
                             "data": inv_json
@@ -8591,7 +8831,8 @@ async fn main() -> Result<()> {
     // to the finder every minute and list whatever it prices (its listing
     // recommendation). Covers freshly-bought items AND reclaimed expired
     // auctions (both land back in inventory). Own role=lister connection so the
-    // finder never routes flips here.
+    // finder never routes flips here. Never next to COFL: it would put its own
+    // price on every item in the inventory.
     {
         let finder_list_url = config
             .finder_ws_url
@@ -8604,7 +8845,7 @@ async fn main() -> Result<()> {
                     .map(|u| u.trim().to_string())
                     .find(|u| !u.is_empty() && !u.contains("coflnet") && !u.contains("/modsocket"))
             });
-        if config.finder_auto_list {
+        if config.finder_auto_list && ws_client.is_finder() {
             if let Some(url) = finder_list_url {
                 let token = config.finder_ws_token.clone().unwrap_or_default();
                 let bc = bot_client.clone();
@@ -8739,6 +8980,10 @@ async fn main() -> Result<()> {
                                                 if list_at == 0 { continue; }
                                                 if listed_recently.contains_key(&clean) { continue; }
                                                 listed_recently.insert(clean.clone(), std::time::Instant::now());
+                                                let list_at = frikadellen_baf::own_flips::listing_price(
+                                                    list_at,
+                                                    frikadellen_baf::ah_ledger::highest_open_cost(&clean),
+                                                );
                                                 info!("[FinderList] Listing \"{}\" at finder price {}", clean, list_at);
                                                 queue.enqueue(
                                                     frikadellen_baf::types::CommandType::SellToAuction {
@@ -8825,6 +9070,28 @@ mod tests {
                 received_at: None,
             },
         }
+    }
+
+    #[test]
+    fn own_flips_are_judged_by_what_the_bot_is_doing() {
+        use frikadellen_baf::types::BotState;
+        use std::sync::atomic::AtomicBool;
+        let bot = frikadellen_baf::bot::BotClient::new();
+        let (yes, no) = (AtomicBool::new(true), AtomicBool::new(false));
+
+        // AH flips on, intake not paused, playing.
+        bot.set_state(BotState::Idle);
+        let scene = super::own_flip_scene(&bot, &yes, &no, 5);
+        assert!(!scene.ah_flips_off && !scene.on_break && !scene.login);
+        assert!(!scene.short_pause && !scene.cleanup && !scene.limbo);
+        assert!(!scene.listing_blocked && scene.inventory.is_none());
+        assert_eq!(scene.free_slots, usize::from(bot.empty_slot_count()));
+        assert_eq!(scene.max_auction_price, 5);
+
+        assert!(super::own_flip_scene(&bot, &no, &no, 5).ah_flips_off);
+        assert!(super::own_flip_scene(&bot, &yes, &yes, 5).on_break);
+        bot.set_state(BotState::Startup);
+        assert!(super::own_flip_scene(&bot, &yes, &no, 5).login);
     }
 
     #[test]
@@ -9165,9 +9432,31 @@ mod tests {
                 (flip, at)
             }),
         ]);
-        assert!(super::take_offer(&mut offers, "Hyperion", 800).is_none());
-        assert!(super::take_offer(&mut offers, "Ring of the Century", 800).is_some());
+        let no_own = |_: &str| false;
+        assert!(super::take_offer(&mut offers, "Hyperion", 800, no_own).is_none());
+        assert!(super::take_offer(&mut offers, "Ring of the Century", 800, no_own).is_some());
         assert!(offers.is_empty());
+
+        // Neither Coflnet nor our own finder writes Hypixel's icon: 12-27 15:15.
+        for finder in [None, Some("BAF_FINDER".to_string())] {
+            let (mut flip, _, at, _) = entry("Candy Artifact", 0);
+            flip.finder = finder;
+            let price = flip.starting_bid;
+            offers.insert("an auction".to_string(), (flip, at));
+            let name = "\u{e068} Candy Artifact";
+            assert!(super::take_offer(&mut offers, name, price + 1, no_own).is_none());
+            assert!(super::take_offer(&mut offers, name, price, no_own).is_some());
+        }
+        // Its buy price is found by either name, for the 5% loss limit. A fragged
+        // item is another one, its sign is no icon.
+        let bought = HashMap::from([
+            ("\u{e068} candy artifact".to_string(), entry("Candy Artifact", 800)),
+            ("bonzo's staff".to_string(), entry("Bonzo's Staff", 900)),
+        ]);
+        let price = |name: &str| super::tracker_entry(&bought, name).map(|e| e.1);
+        assert_eq!(price("Candy Artifact"), Some(800));
+        assert_eq!(price("\u{e068} Candy Artifact"), Some(800));
+        assert_eq!((price("Bonzo's Staff"), price("⚚ Bonzo's Staff")), (Some(900), None));
 
         let held = |n: usize| -> Vec<HeldItem> {
             (0..n)
@@ -9185,6 +9474,78 @@ mod tests {
         assert!(!super::is_only_copy(&held(2), Some("[]"), name));
         assert!(!super::is_only_copy(&held(1), Some(listed), name));
         assert!(!super::is_only_copy(&held(1), None, name));
+    }
+
+    /// A full house: a good auction is only cancelled for a flip that goes up then.
+    #[test]
+    fn no_place_is_made_for_what_would_not_go_up() {
+        use frikadellen_baf::{ah_ledger, ah_slot_swap::WaitingListing};
+        let inventory = |goods: &[(usize, &str, u32)]| {
+            let mut slots = vec![serde_json::Value::Null; 46];
+            for (slot, name, count) in goods {
+                slots[*slot] = serde_json::json!({"displayName": name, "count": count});
+            }
+            serde_json::json!({ "slots": slots }).to_string()
+        };
+        let slot = |goods: &[(usize, &str, u32)], price: u64| {
+            let flip = WaitingListing {
+                item_name: "Swap Test Flower!".to_string(),
+                starting_bid: price,
+                duration_hours: 48,
+                item_id: None,
+                noted_at_ms: 0,
+            };
+            super::waiting_slot(&inventory(goods), &flip)
+        };
+        ah_ledger::record_buy("Swap Test Flower", 9_000_000, Some(17_000_000));
+        let single = (12, "§6Swap Test Flower", 1);
+        assert_eq!(slot(&[(11, "Swap Test Bow", 1), single], 16_900_000), Some(12));
+        assert_eq!(slot(&[(11, "Swap Test Bow", 1)], 16_900_000), None, "it is gone");
+        assert_eq!(slot(&[(13, "Swap Test Flower", 32)], 16_900_000), None, "a stack");
+        // The price may be that of the stack beside it.
+        assert_eq!(slot(&[single, (13, "Swap Test Flower", 32)], 16_900_000), None);
+        // Over 3 times its worth, the listing would be refused.
+        assert_eq!(slot(&[single], 51_000_000), Some(12));
+        assert_eq!(slot(&[single], 51_000_001), None);
+    }
+
+    /// The own finder and Coflnet offer the same item at the same price in the same
+    /// second: the bought one gets its own target, and the other stays an offer.
+    #[test]
+    fn two_offers_of_one_second_do_not_swap_their_targets() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let frikadellen_baf::types::CommandType::PurchaseAuction { flip } = test_buy() else {
+            unreachable!()
+        };
+        let now = Instant::now();
+        let offer = |uuid: &str, finder: &str, target: u64, after: u64| {
+            let mut flip = flip.clone();
+            flip.item_name = "Titanium Relic".to_string();
+            flip.uuid = Some(uuid.to_string());
+            flip.finder = Some(finder.to_string());
+            flip.target = target;
+            (uuid.to_string(), (flip, now + Duration::from_millis(after)))
+        };
+        // Whichever came first.
+        for (own_at, cofl_at) in [(0, 300), (300, 0)] {
+            let both = || {
+                HashMap::from([
+                    offer("own", "BAF_FINDER", 14_000_000, own_at),
+                    offer("cofl", "SNIPER_MEDIAN", 12_000_000, cofl_at),
+                ])
+            };
+            let price = flip.starting_bid;
+            let mut offers = both();
+            let paid = |uuid: &str| uuid == "own";
+            let first = super::take_offer(&mut offers, "Titanium Relic", price, paid);
+            assert_eq!(first.map(|(f, _)| f.target), Some(14_000_000));
+            let second = super::take_offer(&mut offers, "Titanium Relic", price, |_| false);
+            assert_eq!(second.map(|(f, _)| f.target), Some(12_000_000));
+            // Hypixel took no coins for the own one: it was Coflnet's.
+            let first = super::take_offer(&mut both(), "Titanium Relic", price, |_| false);
+            assert_eq!(first.map(|(f, _)| f.target), Some(12_000_000));
+        }
     }
 
     /// A rest break restarts the process, so the purchase baseline behind
@@ -9275,6 +9636,8 @@ mod tests {
         assert!(super::holds_for_ah_flip_window(&CommandType::ClaimPurchasedItem));
         let page = CommandType::Supercraft { recipe: "CATACOMBS_GOBBLER".into(), click: true };
         assert!(super::holds_for_ah_flip_window(&page));
+        assert!(super::holds_for_ah_flip_window(&CommandType::NpcSell));
+        assert!(super::holds_for_ah_flip_window(&CommandType::Books { visit: 1 }));
         assert!(!super::holds_for_ah_flip_window(&CommandType::SendChat { message: "/cofl delay".into() }));
         assert!(!super::holds_for_ah_flip_window(&CommandType::ManageOrders { cancel_open: false, target_item: None }));
     }
