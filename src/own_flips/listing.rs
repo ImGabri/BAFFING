@@ -74,6 +74,11 @@ impl Good {
         uuid.is_some_and(crate::bot::is_unauctionable)
     }
 
+    /// Whether it needs no place in the auction house: kept back, or nobody can list it.
+    fn stays_here(&self) -> bool {
+        self.held || self.is_refused()
+    }
+
     /// The chat names a stack with its count ("15x Golemheart"), the inventory
     /// without.
     fn is_called(&self, name: &str) -> bool {
@@ -131,7 +136,7 @@ pub(super) fn waiting(lots: &[AhLot], goods: Option<&[Good]>, now: u64) -> Waiti
     for (lot, good) in unlisted(lots, goods.unwrap_or_default()) {
         let wanted = usize::from(wants_a_place(lot, now));
         match good {
-            Some(good) if good.held => {}
+            Some(good) if good.stays_here() => {}
             Some(_) => found.for_a_place += wanted,
             None if goods.is_none() => found.for_a_place += wanted,
             None if now.saturating_sub(lot.touched_unix) < CLAIM_SECS => {
@@ -155,7 +160,7 @@ fn would_leave(lot: &AhLot) -> Option<i64> {
 /// How many goods in the inventory wait for a place and would leave more than `lot`.
 fn dearer(lot: &AhLot, lots: &[AhLot], goods: &[Good], now: u64) -> usize {
     let waits = |(other, good): &(&AhLot, Option<&Good>)| {
-        good.is_some_and(|good| !good.held)
+        good.is_some_and(|good| !good.stays_here())
             && wants_a_place(other, now)
             && would_leave(other) > would_leave(lot)
     };
@@ -1029,6 +1034,27 @@ mod tests {
             serde_json::from_str(sent["data"].as_str().unwrap()).unwrap();
         assert!(left["slots"][9].is_null(), "the hat is gone");
         assert_eq!(left["slots"][10]["tag"], "PET_HOUND", "the pet stays");
+    }
+
+    /// An Espresso Machine for 199,998 that Hypixel refused would have taken one of the
+    /// two waiting places for a day.
+    #[test]
+    fn a_refused_good_does_not_wait_for_a_place() {
+        let refused = "0c1d2e3f-0000-4000-8000-0000000cafe1";
+        let goods = goods_of(&[(9, "Pocket Espresso Machine", Some(refused), "ESPRESSO")]);
+        let unlisted = |name: &str, cost: u64, target: u64| AhLot {
+            target: Some(target),
+            ..lot(name, cost, None)
+        };
+        let lots = [unlisted("Pocket Espresso Machine", 199_998, 5_000_000)];
+        let mine = unlisted(NAME, 10_000_000, 14_000_000);
+        let count = || {
+            let waiting = waiting(&lots, Some(&goods), NOW).for_a_place;
+            (waiting, dearer(&mine, &lots, &goods, NOW))
+        };
+        assert_eq!(count(), (1, 1), "nothing refused yet");
+        crate::bot::mark_unauctionable(refused);
+        assert_eq!(count(), (0, 0));
     }
 
     /// Coflnet must not get another item's slot wrong: the others stay where they are.

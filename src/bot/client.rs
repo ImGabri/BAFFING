@@ -1324,6 +1324,35 @@ fn own_flip_view_ok(slots: &[azalea_inventory::ItemStack]) -> bool {
     !own_flips::checks_view() || own_flips::view_refusal(&read_auction_view(slots)).is_none()
 }
 
+/// What an auction view shows, for the log. Without the seller's name.
+fn shown_in_view(slots: &[azalea_inventory::ItemStack], view: &own_flips::View) -> String {
+    let lore = |i: usize| {
+        let mut lines = slots
+            .get(i)
+            .map(get_item_lore_from_slot)
+            .unwrap_or_default();
+        lines.retain(|line| !line.contains("Seller:"));
+        lines
+    };
+    let (item, button) = (lore(13), lore(31));
+    format!("{view:?} | item lore {item:?} | button lore {button:?}")
+}
+
+/// The view of a flip of Coflnet's that is being bought: logs whether the check of an
+/// own flip would have read it right.
+fn rehearse_own_flip_view(bot: &Client) {
+    let Ok(menu) = bot.menu() else { return };
+    let slots = menu.slots();
+    let view = read_auction_view(&slots);
+    // The next window can be there already, or the item not yet.
+    if view.button.is_none() || view.item.is_none() {
+        return;
+    }
+    if let Some(verdict) = own_flips::rehearse(&view) {
+        info!("[OwnFlip] Rehearsal: {} | {}", verdict, shown_in_view(&slots, &view));
+    }
+}
+
 /// The same for the Event::Packet handler, which closes a refused view: gives an
 /// item that comes a packet after the button a moment, and logs a refusal with
 /// what the view showed.
@@ -1340,20 +1369,10 @@ async fn own_flip_view_refused(bot: &Client) -> bool {
         let Some(why) = own_flips::view_refusal(&view) else {
             return false;
         };
-        let lore = |i: usize| {
-            let mut lines = slots
-                .get(i)
-                .map(get_item_lore_from_slot)
-                .unwrap_or_default();
-            lines.retain(|line| !line.contains("Seller:"));
-            lines
-        };
         warn!(
-            "[OwnFlip] The auction view is not the flip: {} | {:?} | item lore {:?} | button lore {:?}",
+            "[OwnFlip] The auction view is not the flip: {} | {}",
             why,
-            view,
-            lore(13),
-            lore(31)
+            shown_in_view(&slots, &view)
         );
         own_flips::note_refused(&view, &why);
         return true;
@@ -3443,9 +3462,8 @@ async fn event_handler(bot: Client, event: Event, state: BotClientState) -> Resu
                     // The bid is only known when WE asked for this cancel; a
                     // hand-cancelled auction reports 0 rather than a wrong number.
                     let requested = state.cancel_auction_item_name.read().clone();
-                    let ours = !requested.is_empty()
-                        && remove_mc_colors(&requested).to_lowercase()
-                            == remove_mc_colors(&item).to_lowercase();
+                    let cancelling = *state.bot_state.read() == BotState::CancellingAuction;
+                    let ours = is_requested_cancel(&requested, &item, cancelling);
                     // Done: Hypixel closes the auction view before this line, so
                     // don't sit out the 2 s "no follow-up window" wait (a flip
                     // waited 1.8 s behind it). With a window still open the wait
@@ -5418,6 +5436,7 @@ async fn execute_command(bot: &Client, command: &QueuedCommand, state: &BotClien
             *state.bin_view_open_time.write() = None;
 
             send_raw_chat_command(bot, &chat_command);
+            own_flips::note_opened(flip);
 
             // The bot's own reaction time: flip arrived → /viewauction sent.
             // Everything after this is network + Hypixel, already covered by
@@ -6225,6 +6244,13 @@ async fn handle_window_interaction(
                     && !state.fast_buy_clicked.swap(true, Ordering::AcqRel)
                 {
                     slot_31_kind = "not the flip".to_string();
+                }
+                // Only behind the buy click, so that it costs no time.
+                if slot_31_kind.contains("gold_nugget")
+                    && !own_flips::checks_view()
+                    && state.fast_buy_clicked.load(Ordering::Acquire)
+                {
+                    rehearse_own_flip_view(bot);
                 }
 
                 if slot_31_kind.contains("bed") {
@@ -12844,7 +12870,15 @@ fn parse_purchased_message(msg: &str) -> Option<(String, u64)> {
     Some((item_name, price))
 }
 
-/// Parse "[Auction] <buyer> bought <item> for <price> coins" → (buyer, item_name, price)
+/// Whether the cancelled `item` of the chat line is the one this bot was asked to cancel.
+/// While it is `cancelling`, a part of the name is enough, as for the search in the
+/// window: the request can come without icon and stars.
+fn is_requested_cancel(requested: &str, item: &str, cancelling: bool) -> bool {
+    let clean = |name: &str| remove_mc_colors(name).trim().to_lowercase();
+    let (requested, item) = (clean(requested), clean(item));
+    !requested.is_empty() && (requested == item || (cancelling && item.contains(&requested)))
+}
+
 /// Pull the item name out of Hypixel's cancel confirmation, e.g.
 /// `You canceled your auction for [Lvl 100] Hedgehog!`.
 ///
@@ -14014,6 +14048,20 @@ mod tests {
         assert!(!is_terminal_purchase_failure_message(
             "Putting coins in escrow..."
         ));
+    }
+
+    /// Real case, 2027-01-02 03:01:40: asked for without icon and stars, as the window
+    /// search takes it, the cancel passed for somebody else's: "@ 0 coins", and 1.8 s
+    /// of waiting for a window that never comes. 17 of 76 cancels.
+    #[test]
+    fn a_cancel_is_ours_without_its_stars_too() {
+        let (asked, chat) = ("Ancient Necron's Chestplate", "✿ Ancient Necron's Chestplate ✪✪✪✪✪");
+        assert!(is_requested_cancel(asked, chat, true));
+        assert!(is_requested_cancel("§6Hyperion", "Hyperion", false));
+        // Later, by hand: only the very same name.
+        assert!(!is_requested_cancel(asked, chat, false));
+        assert!(!is_requested_cancel("Hyperion", "Midas Staff", true));
+        assert!(!is_requested_cancel("", "Midas Staff", true));
     }
 
     #[test]

@@ -547,8 +547,10 @@ fn own_flip_scene(
         break_at: Some(stealth::session_end_unix()).filter(|at| *at > 0),
         short_pause: stealth::micro_pause_active(),
         cleanup: bazaar_cleanup::is_active(),
+        // Before the startup pass the bot is in the lobby, and no state says so.
         login: bot.is_startup_in_progress()
-            || bot.state() == frikadellen_baf::types::BotState::Startup,
+            || bot.state() == frikadellen_baf::types::BotState::Startup
+            || !bazaar_cleanup::IN_GAME.load(Ordering::Relaxed),
         limbo: bot.in_limbo(),
         // A full auction house is no reason: the goods wait for a place.
         listing_blocked: bot.is_auction_slot_blocked(),
@@ -9075,8 +9077,12 @@ mod tests {
         let bot = frikadellen_baf::bot::BotClient::new();
         let (yes, no) = (AtomicBool::new(true), AtomicBool::new(false));
 
-        // AH flips on, intake not paused, playing.
+        // Spawned, the startup pass not done yet.
         bot.set_state(BotState::Idle);
+        assert!(super::own_flip_scene(&bot, &yes, &no, 5).login);
+        frikadellen_baf::bazaar_cleanup::IN_GAME.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // AH flips on, intake not paused, playing.
         let scene = super::own_flip_scene(&bot, &yes, &no, 5);
         assert!(!scene.ah_flips_off && !scene.on_break && !scene.login);
         assert!(!scene.short_pause && !scene.cleanup && !scene.limbo);

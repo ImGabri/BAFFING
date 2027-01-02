@@ -1296,6 +1296,41 @@ fn check_view(view: &View, wanted: &Wanted) -> Option<String> {
         .map(|shown| format!("the price is {}", coins(shown)))
 }
 
+/// The flip of Coflnet's whose `/viewauction` went out last, for [`rehearse`].
+static OPENED_LAST: Mutex<Option<Wanted>> = parking_lot::const_mutex(None);
+/// How many more views [`rehearse`] looks at before the next start.
+static REHEARSALS: AtomicU64 = AtomicU64::new(40);
+
+/// The `/viewauction` of `flip` went out.
+pub fn note_opened(flip: &Flip) {
+    if REHEARSALS.load(Ordering::Relaxed) > 0 {
+        *OPENED_LAST.lock() = Some(Wanted::of(flip, None));
+    }
+}
+
+/// What the check of an own flip says to the view of a flip of Coflnet's: whether it
+/// reads real views right shows before an own flip depends on it. None = enough seen.
+pub fn rehearse(view: &View) -> Option<String> {
+    let wanted = OPENED_LAST.lock().take()?;
+    REHEARSALS.fetch_sub(1, Ordering::Relaxed);
+    Some(verdict(view, wanted))
+}
+
+fn verdict(view: &View, wanted: Wanted) -> String {
+    let limits = Limits {
+        skip: Vec::new(),
+        ..Limits::from_config(&Config::default())
+    };
+    let wanted = Wanted {
+        limits: Some(Arc::new(limits)),
+        ..wanted
+    };
+    match check_view(view, &wanted) {
+        None => "it would be bought".to_string(),
+        Some(why) => format!("it would be refused, {}", why),
+    }
+}
+
 /// The window shows a name plain. Coflnet writes it with colour codes, also
 /// between two stars, and with a count or marks of its own.
 fn same_item(a: &str, b: &str) -> bool {
@@ -1453,6 +1488,29 @@ mod tests {
             &quiet(),
             lots,
         )
+    }
+
+    #[test]
+    fn a_flip_of_coflnets_rehearses_the_check() {
+        let view = |button: &str, price: u64| View {
+            item: Some("Pulse Artifact".to_string()),
+            count: 1,
+            item_price: Some(price),
+            button: Some(button.to_string()),
+            button_price: Some(price),
+            ..View::default()
+        };
+        let asked = || Wanted::of(&flip("§6Pulse Artifact", 8_000_000), None);
+        let say = |view: View| verdict(&view, asked());
+        assert_eq!(say(view(BUY_BUTTON, 8_000_000)), "it would be bought");
+        assert_eq!(
+            say(view("Buy it now", 8_000_000)),
+            "it would be refused, the button is \"Buy it now\""
+        );
+        assert_eq!(
+            say(view(BUY_BUTTON, 9_000_000)),
+            "it would be refused, the price is 9,000,000"
+        );
     }
 
     #[test]
