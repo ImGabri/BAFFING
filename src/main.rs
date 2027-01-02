@@ -1560,11 +1560,7 @@ async fn main() -> Result<()> {
                 use futures::{SinkExt, StreamExt};
                 let mut backoff = 5u64;
                 loop {
-                    let full_url = if token.is_empty() {
-                        finder_url.clone()
-                    } else {
-                        format!("{}?token={}", finder_url.trim_end_matches('/'), token)
-                    };
+                    let full_url = frikadellen_baf::own_flips::feed_address(&finder_url, &token);
                     match tokio_tungstenite::connect_async(&full_url).await {
                         Ok((stream, _)) => {
                             info!("[FinderWS] Connected to flip finder: {}", finder_url);

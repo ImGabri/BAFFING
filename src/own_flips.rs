@@ -108,6 +108,17 @@ pub fn feeds(config: &Config) -> Vec<String> {
     feeds
 }
 
+/// What to connect to for the finder at `url`. Always with a path: without one the
+/// request would begin with "GET ?token=…", which no HTTP server takes.
+pub fn feed_address(url: &str, token: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if token.is_empty() {
+        format!("{url}/")
+    } else {
+        format!("{url}/?token={token}")
+    }
+}
+
 // ── Limits ──────────────────────────────────────────────────────────────────
 
 /// The `finder_*` limits of the config.
@@ -1460,6 +1471,25 @@ mod tests {
         assert_eq!(feeds_of(both), ["ws://127.0.0.1:1"]);
         // And with an address nothing is bought before the switch is on.
         assert!(!Limits::from_config(&Config::default()).on);
+    }
+
+    /// Real case, 2027-01-01: "GET ?token=… HTTP/1.1" is no HTTP request, and the finder
+    /// hung up on the bot 205 times ("Handshake not finished").
+    #[test]
+    fn the_finder_is_asked_with_a_path() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::handshake::client::generate_request;
+        for (url, token, line) in [
+            ("ws://127.0.0.1:1", "x", "GET /?token=x HTTP/1.1"),
+            ("ws://127.0.0.1:1/", "x", "GET /?token=x HTTP/1.1"),
+            ("ws://127.0.0.1:1/feed", "x", "GET /feed/?token=x HTTP/1.1"),
+            ("ws://127.0.0.1:1", "", "GET / HTTP/1.1"),
+        ] {
+            let request = feed_address(url, token).into_client_request().expect("an address");
+            let (bytes, _) = generate_request(request).expect("a request");
+            let text = String::from_utf8(bytes).expect("text");
+            assert_eq!(text.lines().next(), Some(line), "{url}");
+        }
     }
 
     #[test]

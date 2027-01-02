@@ -22,7 +22,8 @@
 //! Coflnet asks for one good per upload, and again for the same one as long as it
 //! is there: an item kept back by `ah_hold.json` hid all goods behind it. So the
 //! ones listed here are left out of the uploads, and with `ah_hide_held_goods` the
-//! held ones too ([`without_hidden_goods`]).
+//! held ones too ([`without_hidden_goods`]). The same goes for what Hypixel refused
+//! to auction: on 01-01 a hat of 12k coins hid goods of 20M for half an hour.
 
 use std::collections::BTreeMap;
 
@@ -66,6 +67,13 @@ pub(super) struct Good {
 }
 
 impl Good {
+    /// Whether Hypixel already refused to auction it ("You may only auction common
+    /// items at 5x their NPC sell price!"): then nobody can list it.
+    fn is_refused(&self) -> bool {
+        let uuid = self.item.uuid.as_deref();
+        uuid.is_some_and(crate::bot::is_unauctionable)
+    }
+
     /// The chat names a stack with its count ("15x Golemheart"), the inventory
     /// without.
     fn is_called(&self, name: &str) -> bool {
@@ -372,7 +380,7 @@ pub fn without_hidden_goods(message: &str) -> Option<String> {
     let ours = our_slots(&BOOK.lock(), &lots, &goods, &TRIES.lock(), &limits, now);
     let held = goods
         .iter()
-        .filter(|good| good.held && limits.hide_held)
+        .filter(|good| (good.held && limits.hide_held) || good.is_refused())
         .map(|good| good.item.slot);
     let left_out = leave_out(inventory, held.chain(ours))?;
     message["data"] = left_out.into();
@@ -1003,6 +1011,24 @@ mod tests {
         // Just bought, junk still needs its slot in the inventory.
         let fresh = waiting(&[lot("Scavenger Talisman", 1_000, None)], Some(&goods), NOW);
         assert_eq!((fresh.for_a_place, fresh.unclaimed), (0, 1));
+    }
+
+    #[test]
+    fn goods_that_hypixel_refused_are_hidden_from_coflnet() {
+        let refused = "0c1d2e3f-0000-4000-8000-00000000hat1";
+        let items = [
+            (9, "Netherrack-Looking Sunshade", Some(refused), "NETHERRACK_LOOKING_SUNSHADE"),
+            (10, "[Lvl 25] Hound", Some(OTHER), "PET_HOUND"),
+        ];
+        let upload = json!({"type": "uploadInventory", "data": inventory(&items)}).to_string();
+        assert_eq!(without_hidden_goods(&upload), None, "nothing refused yet");
+        crate::bot::mark_unauctionable(refused);
+        let sent = without_hidden_goods(&upload).expect("left out");
+        let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        let left: serde_json::Value =
+            serde_json::from_str(sent["data"].as_str().unwrap()).unwrap();
+        assert!(left["slots"][9].is_null(), "the hat is gone");
+        assert_eq!(left["slots"][10]["tag"], "PET_HOUND", "the pet stays");
     }
 
     /// Coflnet must not get another item's slot wrong: the others stay where they are.

@@ -7552,6 +7552,9 @@ async fn handle_window_interaction(
                         "[CancelAuction] Found matching auction '{}' at slot {} (price: {:?})",
                         display_name, i, price
                     );
+                    if let Some(price) = price.and_then(|p| u64::try_from(p).ok()) {
+                        crate::ah_ledger::expect_cancel(&remove_mc_colors(&display_name), price);
+                    }
                     click_window_slot(bot, &state.last_window_id, window_id, i as i16).await;
                     found = true;
                     break;

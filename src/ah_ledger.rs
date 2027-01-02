@@ -38,6 +38,8 @@ const MAX_LOT_AGE_SECS: u64 = 30 * 24 * 3600;
 /// How long the name in "BIN Auction started for X!" waits for its listing
 /// event, which follows in the same chat handler.
 const LISTED_NAME_TTL: Duration = Duration::from_secs(10);
+/// How long a cancel takes at most from its first click to Hypixel's chat line.
+const CANCELLING_TTL: Duration = Duration::from_secs(30);
 
 // ── Fees ────────────────────────────────────────────────────────────────────
 
@@ -466,10 +468,12 @@ impl Ledger {
         lot.touched_unix = now;
     }
 
-    /// The item is back in the inventory. Returns whether a lot changed.
-    fn unlist(&mut self, name: &str) -> bool {
+    /// The item is back in the inventory: the listing at `price` when that is known,
+    /// else the oldest one. Returns whether a lot changed.
+    fn unlist(&mut self, name: &str, price: Option<u64>) -> bool {
         let key = lot_key(name);
-        match self.find(&key, |l| l.listed_price.is_some()) {
+        let at_price = price.and_then(|p| self.find(&key, |l| l.listed_price == Some(p)));
+        match at_price.or_else(|| self.find(&key, |l| l.listed_price.is_some())) {
             Some(i) => {
                 let lot = &mut self.lots[i];
                 lot.target = lot.listed_price.take();
@@ -567,6 +571,9 @@ static DIRTY: AtomicBool = AtomicBool::new(false);
 static WRITE_LOCK: Mutex<()> = parking_lot::const_mutex(());
 /// Name from the last "BIN Auction started for X!".
 static LISTED_NAME: Mutex<Option<(String, Instant)>> = parking_lot::const_mutex(None);
+
+/// Name and price of the listing the bot is taking down, see [`expect_cancel`].
+static CANCELLING: Mutex<Option<(String, u64, Instant)>> = parking_lot::const_mutex(None);
 
 /// Thread that writes the file; `unpark` it after a change.
 static WRITER: Lazy<Option<std::thread::Thread>> = Lazy::new(|| {
@@ -706,6 +713,20 @@ pub fn record_listing(name: &str, price: u64, count: u32) {
     mark_dirty();
 }
 
+/// The bot is about to take down its listing of `name` at `price`. Hypixel's chat line
+/// names only the item, and two of the same can be up at different prices.
+pub fn expect_cancel(name: &str, price: u64) {
+    *CANCELLING.lock() = Some((name.to_string(), price, Instant::now()));
+}
+
+/// The price [`expect_cancel`] named for `name`, once.
+fn cancelled_price(name: &str) -> Option<u64> {
+    let (_, price, at) = CANCELLING
+        .lock()
+        .take_if(|(expected, ..)| lot_key(expected) == lot_key(name))?;
+    (at.elapsed() < CANCELLING_TTL).then_some(price)
+}
+
 /// Feed one colour-stripped chat line. Returns the booked sale for a "You
 /// collected" line.
 pub fn observe_chat_line(clean: &str) -> Option<CollectReport> {
@@ -720,7 +741,8 @@ pub fn observe_chat_line(clean: &str) -> Option<CollectReport> {
             None
         }
         AhChatLine::Returned { item } => {
-            let changed = LEDGER.lock().unlist(&item);
+            let price = cancelled_price(&item);
+            let changed = LEDGER.lock().unlist(&item, price);
             if changed {
                 mark_dirty();
             }
@@ -873,7 +895,7 @@ mod tests {
                 assert_eq!(unprofitable_flip_price(20_000_000, paid, fees, Some(21_000_000)), floor);
                 assert_eq!(unprofitable_flip_price(20_000_000, paid, fees, Some(20_600_000)), 20_000_000);
             }
-            l.unlist("Catacombs Gobbler");
+            l.unlist("Catacombs Gobbler", None);
         }
     }
 
@@ -908,7 +930,7 @@ mod tests {
         let mut l = Ledger::default();
         l.buy("Midas' Sword", 9_000_000, Some(24_000_000), NOW);
         l.list("Midas' Sword", 20_000_000, 1, NOW); // fee 400,000
-        assert!(l.unlist("Midas' Sword"));
+        assert!(l.unlist("Midas' Sword", None));
         l.list("Midas' Sword", 18_000_000, 1, NOW); // fee 360,000
         let r = l.collect("Midas' Sword", 17_820_000); // 18M − 1%
         assert_eq!(r.fees, 760_000);
@@ -949,7 +971,7 @@ mod tests {
             let before = l.lots[0].fees;
             l.list("Reassembled Golemheart", price, 15, NOW);
             assert_eq!((l.lots.len(), l.lots[0].fees - before), (1, fee));
-            assert!(price == 3_675_000 || l.unlist("Reassembled Golemheart"));
+            assert!(price == 3_675_000 || l.unlist("Reassembled Golemheart", None));
         }
         let sale = l.collect("Reassembled Golemheart", 3_638_250);
         assert_eq!((sale.cost, sale.fees), (Some(1_800_000), 1_477_200));
@@ -976,13 +998,41 @@ mod tests {
         assert_eq!((lot.fees, lot.listed_price), (380_000, Some(19_000_000)));
 
         // It comes back as a stack, one more is bought, and all four go up.
-        assert!(l.unlist(name));
+        assert!(l.unlist(name, None));
         l.buy(name, 6_000_000, Some(8_000_000), NOW + 10);
         l.list(name, 24_000_000, 4, NOW + 11);
         let sale = l.collect(name, after_claim_tax(24_000_000));
         assert_eq!((sale.cost, sale.fees), (Some(33_600_000), 860_000));
         assert_eq!(sale.profit, Some(23_760_000 - 33_600_000 - 860_000));
         assert_eq!((l.lots.len(), l.session.sales), (2, 1));
+    }
+
+    /// Real case, 2027-01-01 23:03: two Carmine Dyes were up, the dearer buy at 213.6M
+    /// came down and went up again at 197.9M. The ledger took the other one.
+    #[test]
+    fn a_cancelled_listing_is_the_one_at_that_price() {
+        let name = "Carmine Dye";
+        let mut l = Ledger::default();
+        l.buy(name, 175_000_000, Some(215_800_000), NOW);
+        l.list(name, 215_800_000, 1, NOW);
+        l.buy(name, 180_000_000, Some(213_600_000), NOW);
+        l.list(name, 213_600_000, 1, NOW);
+        assert!(l.unlist(name, Some(213_600_000)));
+        l.list(name, 197_900_000, 1, NOW);
+        let sale = l.collect(name, after_claim_tax(197_900_000));
+        assert_eq!(sale.cost, Some(180_000_000));
+        assert_eq!(l.lots[0].listed_price, Some(215_800_000));
+        // A price that no listing has: the oldest, as without one.
+        assert!(l.unlist(name, Some(1)));
+        assert_eq!(l.lots[0].listed_price, None);
+    }
+
+    #[test]
+    fn the_price_of_a_cancel_counts_once_and_for_that_item() {
+        expect_cancel("Test Dye Of Nobody", 213_600_000);
+        assert_eq!(cancelled_price("Another Dye"), None);
+        assert_eq!(cancelled_price("Test Dye Of Nobody"), Some(213_600_000));
+        assert_eq!(cancelled_price("Test Dye Of Nobody"), None);
     }
 
     #[test]
@@ -1088,7 +1138,7 @@ mod tests {
         l.buy("15x Reassembled Golemheart", 1_800_000, Some(4_000_000), NOW);
         assert!(!refused(&l, name, 343_000 * 15, 15));
         l.list(name, 5_145_000, 15, NOW);
-        assert!(l.unlist(name));
+        assert!(l.unlist(name, None));
         // The script meant 4,630,000 for all of them.
         for price in [4_630_000 * 15, 62_500_000 * 15, 843_750_000 * 15] {
             assert!(refused(&l, name, price, 15), "{price}");
@@ -1122,7 +1172,7 @@ mod tests {
         let (mut price, mut listed) = (40_000_000, 0);
         while !refused(&l, "Omelette", price, 3) {
             l.list("Omelette", price, 3, NOW);
-            assert!(l.unlist("Omelette"));
+            assert!(l.unlist("Omelette", None));
             price = price * 9 / 10 * 3;
             listed += 1;
         }
@@ -1141,7 +1191,7 @@ mod tests {
         )
         .unwrap();
         let name = "Wilted Berberis Bunch";
-        assert!(l.unlist(name));
+        assert!(l.unlist(name, None));
         assert_eq!((l.lots[1].target, l.worth(name, 24)), (Some(107_760_000), Some(4_537_124)));
         assert!(refused(&l, name, 96_980_000, 24) && !refused(&l, name, 4_490_000, 24));
         l.list(name, 4_490_000, 24, NOW);
@@ -1195,7 +1245,7 @@ mod tests {
         let r = l.collect("Chopper", after_claim_tax(21_100_000));
         assert_eq!(r.cost, Some(15_700_000));
         // The cancelled copy is found again by its last price.
-        assert!(l.unlist("Chopper"));
+        assert!(l.unlist("Chopper", None));
         l.list("Chopper", 53_380_000, 1, NOW + 5);
         let r = l.collect("Chopper", after_claim_tax(53_380_000));
         assert_eq!(r.cost, Some(35_000_000));

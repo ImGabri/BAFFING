@@ -606,7 +606,7 @@ Flips of your own flip finder (`finder_ws_url`). Coflnet's blacklist, minimum pr
 | `own_flips_list_percent` | number | `98.5` | The bot lists its goods at this many percent of the finder's target (80 to 100) |
 | `finder_day_stop_loss` | integer | `15000000` | No more buys for 24 hours once its sales of the last 24 hours, plus the losses its unsold ones would bring at their list price, reach this many coins |
 | `finder_stop_after_losses` | integer | `3` | The same after this many losing buys in a row: sold at a loss, listed under cost, or still unsold 24 hours after the first listing. Any other unsold one doesn't count and doesn't end the row |
-| `ah_hide_held_goods` | boolean | `false` | Leave items held back by `ah_hold.json` out of the inventory sent to Coflnet |
+| `ah_hide_held_goods` | boolean | `false` | Leave items held back by `ah_hold.json` out of the inventory sent to Coflnet, which asks for one item at a time and would ask for a held one again and again. Items Hypixel refused to auction are always left out |
 | `finder_auto_list` | boolean | `false` | Finder-only mode (no Coflnet): list the inventory at the finder's prices, never under the 5% loss limit. Ignored next to Coflnet |
 | `finder_report_purse` | boolean | `false` | Tell the finder the purse, so it can size its flips. Never sent to Coflnet |
 
